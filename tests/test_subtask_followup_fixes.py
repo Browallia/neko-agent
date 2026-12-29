@@ -108,7 +108,7 @@ def test_codex_midrun_followup_preserves_primary_report_and_avoids_duplicate_bub
 ):
     root = _init_env(monkeypatch, tmp_path)
     tid_uuid = str(uuid.uuid4())
-    long_body = "## 一、核心结论\n\n" + ("首轮完整交付分析正文，包含核心发现与证据。" * 60)
+    long_body = "## 一、核心结论\n\n" + ("首轮完整交付分析正文，包含核心发现与证据。" * 80)
     script = tmp_path / "codex"
     script.write_text(
         f"""#!{sys.executable}
@@ -237,7 +237,7 @@ def test_completed_subtask_resume_preserves_attempt1_report_and_old_callback_chi
     # Attempt 1 finishes with a long report
     with storage.database() as db:
         db.execute("UPDATE subtasks SET status='running' WHERE id=?", (tid,))
-    report1 = "## 核心结论\n\n第一轮核心结论明确。\n\n## 详细依据\n\n" + ("第一轮详细分析正文。" * 120)
+    report1 = "## 核心结论\n\n第一轮核心结论明确。\n\n## 详细依据\n\n" + ("第一轮详细分析正文。" * 160)
     subtasks.finish(tid, 1, "done", result=report1)
 
     with storage.database() as db:
@@ -249,7 +249,7 @@ def test_completed_subtask_resume_preserves_attempt1_report_and_old_callback_chi
     assert attempt1_file == f"subtask-{tid}-attempt-1-report.md"
     assert turn1["subtask_report_path"] == attempt1_file
 
-    # Resume with a SHORT follow-up (Attempt 2 < 900 chars) from main chat
+    # Resume with a SHORT follow-up (Attempt 2 ≤ 1500 chars) from main chat
     subtasks.send_message(tid, "确认一下结论 A", mode="queue", source="main_chat", anchor_message_id=mid2)
     with storage.database() as db:
         db.execute("UPDATE subtasks SET status='running' WHERE id=?", (tid,))
@@ -267,11 +267,11 @@ def test_completed_subtask_resume_preserves_attempt1_report_and_old_callback_chi
     assert turn1_after_short["subtask_report_path"] == attempt1_file
     assert turn2_short["subtask_report_path"] is None
 
-    # Resume AGAIN with a LONG follow-up (Attempt 3 > 900 chars)
+    # Resume AGAIN with a LONG follow-up (Attempt 3 > 1500 chars)
     subtasks.send_message(tid, "写一份第二版长报告", mode="queue", source="main_chat", anchor_message_id=mid2)
     with storage.database() as db:
         db.execute("UPDATE subtasks SET status='running' WHERE id=?", (tid,))
-    report3 = "## 核心结论\n\n第三轮新报告结论。\n\n## 详细依据\n\n" + ("第三轮完整分析内容。" * 120)
+    report3 = "## 核心结论\n\n第三轮新报告结论。\n\n## 详细依据\n\n" + ("第三轮完整分析内容。" * 160)
     subtasks.finish(tid, 3, "done", result=report3)
 
     with storage.database() as db:

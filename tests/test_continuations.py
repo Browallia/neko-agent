@@ -707,14 +707,19 @@ def test_cancel_continuation_releases_deferred_callback_and_submits_review(sourc
     reviews = _record_released_reviews(monkeypatch)
     first, second = task(source), task(source)
     plans = [schedule(source, first, second, instruction=label) for label in ("汇报", "核查")]
+    old_report = subtasks._save_report(first, 1, "历史报告。")
     with storage.database() as db:
-        db.execute("UPDATE subtasks SET task_mode='design' WHERE id=?", (first,))
-    finish(first, result="独立前置交付")
+        db.execute("UPDATE subtasks SET task_mode='design', report_path=?, report_chars=5 WHERE id=?", (old_report, first))
+    body = "独立前置交付。\n\n完整正文不得因延迟交付而被摘要替换。"
+    finish(first, result=body + "\n\n<closeout>\nstatus: done\nanswer: 前置完成。\n</closeout>")
     continuations.cancel(plans[0]["id"])
     assert not callbacks(first) and not reviews
     continuations.cancel(plans[1]["id"])
     [callback] = callbacks(first)
-    assert callback["reply"] == "独立前置交付"
+    assert callback["reply"] == body
+    with storage.database() as db:
+        assert storage.fetch_turn(db, callback["id"])["subtask_report_path"] is None
+    assert subtasks.detail(first)["report_path"] == old_report
     assert reviews == [(first, callback["id"])]
     assert "按推荐方案派发实现" in callback["decision"]
     continuations.recover()

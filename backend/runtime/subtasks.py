@@ -103,7 +103,7 @@ _ENV_EXPLICIT = re.compile(
 )
 FAILURE_QUESTION = "后台任务未完成，接下来希望怎么处理？"
 FAILURE_CHOICES = "可用当前模型重试（也可指定其他模型），或暂不处理。"
-REPORT_LIMIT = 400
+REPORT_LIMIT = 1500
 DEPENDENCY_DIGEST_LIMIT = 8000
 _UNSET = object()
 
@@ -1020,9 +1020,7 @@ def _read_report(tid: int, file: str | None, *, limit: int | None = None):
 
 
 def _long_report(text: str) -> bool:
-    return len(text) > REPORT_LIMIT or (
-        len(text) > 350 and len(re.findall(r"(?m)^#{2,3} ", text)) >= 3
-    )
+    return len(text) > REPORT_LIMIT
 
 
 def _save_report(tid: int, attempt: int, text: str) -> str:
@@ -1128,6 +1126,8 @@ def _redact_subtask_item(item: dict[str, Any]) -> dict[str, Any]:
     if runner_meta := item.get("runner_meta"):
         public_meta = _json_object(runner_meta)
         item["resumed_from_subtask_id"] = public_meta.get("resumed_from_subtask_id")
+        if "delivery_report_path" in public_meta:
+            item["delivery_report_path"] = public_meta["delivery_report_path"]
         public_meta.pop("callback_deliveries", None)
         public_meta.pop("deferred_delivery_completed", None)
         _clear_deferred(public_meta)
@@ -2263,16 +2263,27 @@ def has_live_deferred_delivery(db, row):
     return row["delivery_mode"] == "callback" and has_deferred_delivery(meta) and _has_live_delivery_owner(db, row, meta)
 
 
+def _delivery_reply(data, result, *, report_path, task_status, sandbox):
+    if task_status == "done" and result and not report_path:
+        # The visible body (or the full structured fallback) is the delivery.
+        # Keep any risk notice, but never replace the body with a receipt.
+        notice = closeout.delivery_notice(data, result, task_status=task_status, sandbox=sandbox)
+        return f"{result}\n\n{notice}" if notice else result
+    if data or report_path:
+        return closeout.format_closeout_receipt(
+            data, result, has_report=bool(report_path), task_status=task_status, sandbox=sandbox,
+        )
+    return result
+
+
 def _write_deferred_callback(db, row, meta, *, review=False):
     _clear_deferred(meta)
     data = meta.get("closeout") or {}
-    result = row["result"] or f"子任务未完成：{row['error'] or row['status']}"
-    reply = (
-        closeout.format_closeout_receipt(
-            data, result, has_report=bool(row["report_path"]), task_status=row["status"],
-            sandbox=task_sandbox(row, meta=meta),
-        )
-        if data or row["report_path"] else result
+    # A previous attempt's report stays downloadable but does not belong on this receipt.
+    report_path = meta.get("delivery_report_path", row["report_path"])
+    reply = _delivery_reply(
+        data, row["result"] or f"子任务未完成：{row['error'] or row['status']}",
+        report_path=report_path, task_status=row["status"], sandbox=task_sandbox(row, meta=meta),
     )
     fallback = _json_object(row["retry_context"]).get("fallback")
     if fallback and (row["target_provider"], row["target_model"]) == (fallback["to_provider"], fallback["to_model"]):
@@ -2281,7 +2292,7 @@ def _write_deferred_callback(db, row, meta, *, review=False):
     status = callback_status(row, data)
     reply, decision = _failure_receipt(db, row, status, reply)
     mid, _ = _write_callback(
-        db, row, meta, status, reply, row["report_path"], row["report_chars"], decision,
+        db, row, meta, status, reply, report_path, row["report_chars"] if report_path else None, decision,
         review=review and row["status"] == "done" and status != "waiting_auth" and decision is None,
     )
     return mid
@@ -2714,16 +2725,10 @@ def finish(
         merged_meta = _json_object(row["runner_meta"])
         if isinstance(meta, dict):
             merged_meta.update({k: v for k, v in meta.items() if k != "resumed_from_subtask_id"})
-        if parsed_closeout or new_report_path:
-            delivery_reply = closeout.format_closeout_receipt(
-                parsed_closeout or {},
-                visible_result or (f"子任务失败：{error}" if status != "done" else ""),
-                has_report=bool(new_report_path),
-                task_status=status,
-                sandbox=task_sandbox(row, meta=merged_meta),
-            )
-        else:
-            delivery_reply = result or f"子任务失败：{error}"
+        delivery_reply = _delivery_reply(
+            parsed_closeout or {}, result or (f"子任务失败：{error}" if status != "done" else ""),
+            report_path=new_report_path, task_status=status, sandbox=task_sandbox(row, meta=merged_meta),
+        ) or f"子任务失败：{error}"
         delivery_reply = safe_detail(delivery_reply, workdir) or delivery_reply
 
         texts = (

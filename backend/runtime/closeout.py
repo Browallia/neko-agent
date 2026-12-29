@@ -730,7 +730,9 @@ def format_closeout_receipt(
     limit = _REPORT_RECEIPT_LIMIT if has_report and not full else _SUMMARY_LIMIT
     answer = ""
     if raw_answer and "[已隐藏" not in raw_answer and not is_process_only(raw_answer):
-        answer = _space_long_answer(raw_answer if len(raw_answer) <= limit else _excerpt(raw_answer, limit=limit))
+        answer = raw_answer if full else _space_long_answer(
+            raw_answer if len(raw_answer) <= limit else _excerpt(raw_answer, limit=limit)
+        )
     did = _clean_value(closeout.get("did") or "")
     if did == "[已隐藏]":
         did = ""

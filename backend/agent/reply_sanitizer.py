@@ -11,7 +11,7 @@ from backend.core import config, i18n, storage
 from backend.runtime.step_summary import redact_sensitive
 
 MAX_MAIN_REPORT_BYTES = 512 * 1024
-MAIN_CHAT_REPORT_LIMIT = 3000
+MAIN_CHAT_REPORT_LIMIT = 2000
 CHAT_REPORT_PREVIEW_LIMIT = 250
 
 _CODE_FENCE_RE = re.compile(

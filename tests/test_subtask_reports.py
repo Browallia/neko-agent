@@ -94,7 +94,7 @@ def test_long_report_summary_authenticated_read_and_safe_path(monkeypatch, tmp_p
     storage.init()
     storage.init()
     tid = _task()
-    full = "## 核心结论摘要\n\n- 第一条明确结论\n- 第二条明确结论\n\n## 详细正文\n\n" + "研究依据与讨论。" * 120
+    full = "## 核心结论摘要\n\n- 第一条明确结论\n- 第二条明确结论\n\n## 详细正文\n\n" + "研究依据与讨论。" * 200
     subtasks.finish(tid, 1, "done", result=full)
     with storage.database() as db:
         task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
@@ -141,7 +141,7 @@ def test_short_reply_keeps_inline_result(monkeypatch, tmp_path):
     assert not (root / "reports").exists()
 
 
-def test_medium_report_keeps_details_out_of_callback(monkeypatch, tmp_path):
+def test_medium_result_keeps_full_details_in_callback(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -153,8 +153,9 @@ def test_medium_report_keeps_details_out_of_callback(monkeypatch, tmp_path):
     with storage.database() as db:
         task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         reply = storage.fetch_turn(db, task["result_message_id"])["reply"]
-    assert answer in reply and len(reply) <= 250
-    assert (tmp_path / "reports" / task["report_path"]).read_text() == report.strip()
+    assert reply == report.strip()
+    assert not task["report_path"]
+    assert not (tmp_path / "reports").exists()
 
 
 @pytest.fixture
@@ -181,7 +182,7 @@ def test_research_report_delivers_real_conclusions_with_or_without_review(
         "## 调研背景\n\n" + "以下为调研范围及方式。" * 20
         + "\n\n```md\n## 摘要\n伪造的代码示例结论。\n```"
         + f"\n\n## 一、核心结论\n\n{findings}\n\n## 详细正文\n\n"
-        + "路径、依据与讨论。" * 125
+        + "路径、依据与讨论。" * 165
     )
     subtasks.finish(
         tid, 1, "done",
@@ -227,7 +228,7 @@ def test_code_delivery_prefers_takeaways_and_shows_only_material_risks(
     tid = _task()
     report = "## 结论\n\n缓存键已更新。"
     if has_report:
-        report += "\n\n## 详细正文\n\n" + "修改说明与测试过程。" * 125
+        report += "\n\n## 详细正文\n\n" + "修改说明与测试过程。" * 170
     subtasks.finish(
         tid, 1, "done", result=report + (
             f"\n\n<closeout>\nstatus: {status}\n"
@@ -245,9 +246,12 @@ def test_code_delivery_prefers_takeaways_and_shows_only_material_risks(
         turn = storage.fetch_turn(db, task["result_message_id"])
         reply = turn["reply"]
     assert bool(task["report_path"]) is has_report
-    assert "缓存键包含租户 ID，隔离各租户的分页数据。" in reply
-    assert "\n- 分页过滤条件也纳入缓存键。" in reply
-    assert "缓存键已更新" not in reply
+    if has_report:
+        assert "缓存键包含租户 ID，隔离各租户的分页数据。" in reply
+        assert "\n- 分页过滤条件也纳入缓存键。" in reply
+        assert "缓存键已更新" not in reply
+    else:
+        assert reply == report
     assert all(note not in reply for note in ("待核实", "临时目录", "弃用提示", "真机"))
     assert "ruff check 通过" not in reply
     assert turn["callback_meta"]["verified"] == ["ruff check 通过"]
@@ -312,7 +316,7 @@ def test_review_upgrades_generic_report_fallback_only_with_substantive_summary(
     delivery_root, monkeypatch,
 ):
     tid = _task()
-    code_only_report = "```python\n" + "x = 1\n" * 200 + "```"
+    code_only_report = "```python\n" + "x = 1\n" * 320 + "```"
     subtasks.finish(
         tid, 1, "done",
         result=code_only_report + "\n\n<closeout>\nstatus: done\ndid: 完成代码梳理\n</closeout>",

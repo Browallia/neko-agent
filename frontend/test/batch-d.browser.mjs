@@ -67,6 +67,8 @@ async function setup(t) {
         }
         if (path === "/api/messages") return send({ ...stats(), messages: [...sources, ...(state.replyTurns || []), turn(40, "别忘了周日出发", { steer_status: "done", ...state.archive }), brief()] });
         if (path === "/api/messages/40/report") return send(state.report);
+        if (path === "/api/subtasks/51/report" || path === "/api/subtasks/52/report")
+          return send(state.subtaskReports[Number(path.split("/")[3])]);
         if (path === "/api/messages/41") return send(brief());
         const source = sources.find(item => path === `/api/messages/${item.id}`);
         if (source) return send(source);
@@ -227,7 +229,7 @@ test("chat defers pending restart", async t => {
 
 test("new and historical reports show only a preview until the report drawer opens", async t => {
   const { state, open, errors } = await setup(t);
-  for (const repeat of [80, 900]) {
+  for (const repeat of [80, 410]) {
     const reply = "分段报告。\n\n" + "详细说明。".repeat(repeat) +
       "\n\n|项目|结果|\n|---|---|\n|校验|通过|\n\n```txt\ncode-tail\n```\n\n已到正文末尾。";
     const filename = "message-40-report.md";
@@ -258,7 +260,8 @@ test("chat folds medium replies and long user messages; code and tables fit at 3
   const fence = count => ["```txt", code(count), "```"].join("\n");
   const shortReply = ["## 验证结果", fence(22), fence(13), fence(3), // 13 lines >260px with padding
     [row("移动端宽列表头"), row("---"), row("通过")].join("\n")].join("\n\n");
-  const mediumReply = "这是较长的 Markdown 正文。\n\n".repeat(120) + "## 回复结尾";
+  const ending = "\n\n## 回复结尾";
+  const mediumReply = "这是较长的 Markdown 正文。\n\n".repeat(100).slice(0, 2000 - ending.length) + ending;
   const userEnd = "用户消息结尾。";
   const userText = ("这是一段由用户发送的长消息。\n").repeat(60).slice(0, 900 - userEnd.length) + userEnd;
   state.replyTurns = [turn(38, "请看代码和表格", { reply: shortReply }), turn(39, userText, { reply: mediumReply })];
@@ -307,6 +310,43 @@ test("chat folds medium replies and long user messages; code and tables fit at 3
     await shot(page, `reply-medium-${phone ? 390 : 1440}-${theme}`);
     assert.equal(await page.locator("#turn39 .subtask-report-chip").count(), 0);
     await page.close();
+  }
+  assert.deepEqual(errors, []);
+});
+
+
+test("short subtask callbacks show the full body and execution steps without a report chip", async t => {
+  const { state, open, errors } = await setup(t);
+  const body = "这是完整子任务正文。\n\n";
+  const ending = "\n\n## 子任务正文末尾";
+  const long = size => body.repeat(200).slice(0, size - ending.length) + ending;
+  const short = long(1500);
+  state.subtaskReports = {};
+  state.replyTurns = [turn(36, "", { reply: short, callback_subtask_id: 50, callback_status: "done" })];
+  for (const [index, size] of [1501, 500].entries()) {
+    const id = 51 + index;
+    const filename = `subtask-${id}-attempt-1-report.md`;
+    state.subtaskReports[id] = { filename, title: `任务 ${id} 完整报告`, chars: size, content: long(size) };
+    state.replyTurns.push(turn(37 + index, "", {
+      reply: "报告摘要。", callback_subtask_id: id, callback_status: "done",
+      subtask_report_path: filename, subtask_report_chars: size,
+    }));
+  }
+  const page = await open(true, "dark");
+  const inline = page.locator("#turn36");
+  await inline.getByRole("heading", { name: "子任务正文末尾" }).waitFor();
+  await inline.getByRole("button", { name: "查看执行步骤" }).waitFor();
+  assert.equal(await inline.getByRole("button", { name: /阅读完整报告/ }).count(), 0);
+  assert.equal(await inline.locator(".content-fold-message").count(), 0);
+  for (const [index, id] of [51, 52].entries()) {
+    const report = page.locator(`#turn${37 + index}`);
+    await report.getByText("报告摘要。").waitFor();
+    await report.getByRole("button", { name: "查看执行步骤" }).waitFor();
+    await report.getByRole("button", { name: /阅读完整报告/ }).click();
+    const dialog = page.getByRole("dialog", { name: `任务 ${id} 完整报告` });
+    await dialog.getByRole("heading", { name: "子任务正文末尾" }).waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
   }
   assert.deepEqual(errors, []);
 });

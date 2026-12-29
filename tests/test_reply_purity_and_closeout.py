@@ -165,7 +165,8 @@ def test_partial_child_notifies_once_and_next_attempt_does_not_inherit_it(monkey
     assert subtask_review.review_subtask(tid, cb_mid, use_llm=False) is None
     with storage.database() as db:
         msg = db.execute("SELECT reply, decision FROM messages WHERE id=?", (cb_mid,)).fetchone()
-    assert "**部分完成**：尚待部署确认。" in msg["reply"]
+    assert "配置已经更新。" in msg["reply"]
+    assert "尚待部署确认。" in msg["reply"]
     assert msg["decision"] is None
     [(event, data)] = delivered
     assert event == "subtask.completed"
@@ -385,11 +386,11 @@ def test_preview_falls_back_to_complete_sentence_within_budget():
     )
 
 
-@pytest.mark.parametrize("size", [1500, 1501, 3000, 3001])
-def test_auto_archive_uses_strict_3000_character_threshold(size):
+@pytest.mark.parametrize("size", [1500, 1501, 2000, 2001])
+def test_auto_archive_uses_strict_2000_character_threshold(size):
     headings = "## 一\n段落\n## 二\n段落\n## 三\n段落\n"
     body = headings + "字" * (size - len(headings))
-    assert reply_sanitizer.should_archive_main_reply(body) == (size > 3000)
+    assert reply_sanitizer.should_archive_main_reply(body) == (size > 2000)
 
 
 @pytest.mark.parametrize("has_final", [True, False])
@@ -475,9 +476,12 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_preserves_markdown(
 ):
     root = _init_env(monkeypatch, tmp_path, token="main-report-token")
 
-    long_clean = (_RESEARCH_ANSWER + "\n### 安装体验\n\n" + "安装入口随后可从菜单访问。" * 400 + "\n\n|项目|结果|\n|---|---|\n|验证|通过|\n\n```txt\n完整代码\n```\n尾声").strip()
+    lead = _RESEARCH_ANSWER + "\n### 安装体验\n\n"
+    tail = "\n\n|项目|结果|\n|---|---|\n|验证|通过|\n\n```txt\n完整代码\n```\n尾声"
+    filler = ("安装入口随后可从菜单访问。" * 200)[:2001 - len(lead) - len(tail)]
+    long_clean = lead + filler + tail
     leaked_long = _RESEARCH_DRAFT + long_clean
-    assert len(long_clean) > reply_sanitizer.MAIN_CHAT_REPORT_LIMIT
+    assert len(long_clean) == 2001
     args = {
         "body": leaked_long, "question": "下一阶段怎么推进？",
         "options": [{"label": "先验证", "recommended": True}, {"label": "稍后处理"}],
@@ -590,8 +594,8 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_preserves_markdown(
     assert client.get(url, headers=headers).status_code == 404
 
 
-@pytest.mark.parametrize("size", [22, 1500, 1501, 3000])
-def test_main_chat_reply_up_to_3000_is_sent_and_stored_without_report(monkeypatch, tmp_path, size):
+@pytest.mark.parametrize("size", [22, 1500, 1501, 2000])
+def test_main_chat_reply_up_to_2000_is_sent_and_stored_without_report(monkeypatch, tmp_path, size):
     root = _init_env(monkeypatch, tmp_path, token="short-token")
 
     text = ("## 核对结果\n\n" + "无待办。" * size)[:size]
@@ -674,6 +678,64 @@ def _seed_subtask(workdir: str, title: str, prompt: str, *, status: str = "runni
         ).lastrowid
 
 
+@pytest.mark.parametrize("mode", ["callback", "inline"])
+@pytest.mark.parametrize("size", [480, 1500, 1501])
+def test_subtask_report_threshold_preserves_visible_markdown(monkeypatch, tmp_path, size, mode):
+    root = _init_env(monkeypatch, tmp_path)
+    tid = _seed_subtask(str(tmp_path), "核验结果", "列出全部结果")
+    lead = "## 结论\n\n核验通过。\n\n## 结果\n\n"
+    tail = "\n\n## 末尾\n\n保留全文结尾。"
+    body = lead + "字" * (size - len(lead) - len(tail)) + tail
+    close = "\n\n<closeout>\nstatus: done\nanswer: 核验结论已确认。\n</closeout>"
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET delivery_mode=? WHERE id=?", (mode, tid))
+    subtasks.finish(tid, 1, "done", result=body + close)
+    with storage.database() as db:
+        task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        reply = storage.fetch_turn(db, task["result_message_id"] if mode == "callback" else task["message_id"])
+    assert task["result"] == body
+    if size <= 1500:
+        assert reply["reply"] == body
+        assert not reply["subtask_report_path"] and not reply["report_path"] and not task["report_path"]
+        assert not (root / "reports").exists()
+    else:
+        report = task["report_path"]
+        assert report and task["report_chars"] == size
+        assert reply["reply"] == "核验结论已确认。"
+        if mode == "callback":
+            assert reply["subtask_report_path"] == report
+        assert (root / "reports" / report).read_text() == body
+
+
+def test_metadata_only_closeout_retains_long_answer_under_report_threshold(monkeypatch, tmp_path):
+    _init_env(monkeypatch, tmp_path)
+    tid = _seed_subtask(str(tmp_path), "核验结果", "列出全部结果")
+    answer = "核验通过。" * 280 + "全文结尾。"
+    subtasks.finish(tid, 1, "done", result=f"<closeout>\nstatus: done\nanswer: {answer}\n</closeout>")
+    with storage.database() as db:
+        task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        turn = storage.fetch_turn(db, task["result_message_id"])
+    assert turn["reply"] == answer
+    assert not turn["subtask_report_path"]
+
+
+def test_historical_subtask_report_under_new_limit_is_still_readable(monkeypatch, tmp_path):
+    _init_env(monkeypatch, tmp_path, token="legacy-report-token")
+    tid = _seed_subtask(str(tmp_path), "旧报告", "核验结果")
+    original = "历史报告。" * 120
+    subtasks.finish(tid, 1, "done", result=original)
+    filename = subtasks._save_report(tid, 1, original)
+    with storage.database() as db:
+        mid = db.execute("SELECT result_message_id FROM subtasks WHERE id=?", (tid,)).fetchone()[0]
+        db.execute("UPDATE subtasks SET report_path=?, report_chars=? WHERE id=?", (filename, len(original), tid))
+        db.execute("UPDATE messages SET report_path=NULL WHERE id=?", (mid,))  # legacy fallback
+        assert storage.fetch_turn(db, mid)["subtask_report_path"] == filename
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
+    response = client.get(f"/api/subtasks/{tid}/report", headers={"Authorization": "Bearer legacy-report-token"})
+    assert response.status_code == 200
+    assert response.json()["content"] == original
+
+
 def test_closeout_parse_finish_persistence_receipt_and_graceful_fallback(monkeypatch, tmp_path):
     _init_env(monkeypatch, tmp_path, token="closeout-token")
     repo_dir = str(tmp_path / "repo-a")
@@ -706,8 +768,9 @@ def test_closeout_parse_finish_persistence_receipt_and_graceful_fallback(monkeyp
     # Visible result strips raw <closeout> XML tags
     assert "<closeout>" not in task["result"]
     assert "已完成缓存键修复" in task["result"]
-    # Main-chat callback receipt is high-density structured summary
-    assert "**结论**：修复了分页查询缓存键缺少过滤条件导致串页的问题" in callback["reply"]
+    # The short callback keeps the visible body; metadata still powers the execution drawer.
+    assert callback["reply"] == raw_output.split("\n\n<closeout>")[0]
+    assert callback["subtask_report_path"] is None
     assert "**产物**" not in callback["reply"]
     assert "**验证**" not in callback["reply"]
     assert callback["callback_status"] == "done"
@@ -728,7 +791,6 @@ def test_closeout_parse_finish_persistence_receipt_and_graceful_fallback(monkeyp
         "pending_wrapup": False,
     }
     assert "SQLite WAL" not in callback["reply"]
-    assert "**可选下一步**：可在灰度环境观察" in callback["reply"]
 
     # Execution API exposes closeout cleanly
     client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))

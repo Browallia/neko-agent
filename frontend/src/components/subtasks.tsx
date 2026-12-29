@@ -131,6 +131,7 @@ export type Subtask = TaskLineage & {
   status: keyof typeof statusLabels;
   result: string | null;
   report_path?: string | null;
+  delivery_report_path?: string | null;
   report_chars?: number | null;
   error: string | null;
   attempt: number;
@@ -715,6 +716,8 @@ export function TaskCard({
     {board && task.report_path && <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} compact />}
   </>;
   const hasActionLine = status !== "done" && status !== "queued" || task.progress || pendingApprovals.length > 0;
+  // The chat capsule describes this attempt; the board and execution drawer can still show older reports.
+  const reportPath = !board && task.delivery_report_path !== undefined ? task.delivery_report_path : task.report_path;
   const actionText = board
     ? [board.relationship, status === "failed" && task.error ? actionLine : ""].filter(Boolean).join(" · ")
     : hasActionLine ? actionLine : "";
@@ -765,8 +768,8 @@ export function TaskCard({
       )}
 
       {task.workspace && <TaskWorkspace workspace={task.workspace} />}
-      {!board && task.report_path &&
-        <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} footer />}
+      {!board && reportPath &&
+        <ReportChip id={task.id} filename={reportPath} chars={task.report_chars} json={json} footer />}
       {expanded && createPortal(
         <ExecutionDrawer id={task.id} source={task} json={json} api={api} subscribe={subscribe} act={act} blocked={blocked}
           close={() => setExpanded(false)} onLocate={onLocate}

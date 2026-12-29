@@ -14,6 +14,8 @@ POLISHED = (
     "- **回归结果**：已用 12 个用例核验缓存隔离。"
 )
 
+ARCHIVED_BODY = "缓存隔离验证通过，分页顺序正确。\n" * 110
+
 
 @pytest.fixture
 def task(monkeypatch, tmp_path):
@@ -134,7 +136,7 @@ def test_unsafe_or_weak_polish_preserves_receipt(task, monkeypatch, reply):
 
 
 def test_polished_fyi_has_no_decision(task, monkeypatch):
-    subtasks.finish(task, 1, "done", result=f"<closeout>\nstatus: done\nanswer: {P0}\n</closeout>")
+    subtasks.finish(task, 1, "done", result=f"{ARCHIVED_BODY}\n<closeout>\nstatus: done\nanswer: {P0}\n</closeout>")
     monkeypatch.setattr(aux_llm, "routes", lambda: [("configured", "fast")])
     monkeypatch.setattr(aux_llm, "complete", lambda *args, **kwargs: {
         "reply": POLISHED, "options_prompt": "", "options": [],
@@ -148,7 +150,7 @@ def test_polished_fyi_has_no_decision(task, monkeypatch):
 def test_polish_keeps_material_risk_and_caps_choices(task, monkeypatch):
     risk = "尚未在集成环境确认旧缓存键的淘汰行为。"
     subtasks.finish(task, 1, "done", result=(
-        f"<closeout>\nstatus: partial\nanswer: {P0}\nrisk: {risk}\n</closeout>"
+        f"{ARCHIVED_BODY}\n<closeout>\nstatus: partial\nanswer: {P0}\nrisk: {risk}\n</closeout>"
     ))
     monkeypatch.setattr(aux_llm, "routes", lambda: [("configured", "fast")])
     monkeypatch.setattr(aux_llm, "complete", lambda *args, **kwargs: {
@@ -208,7 +210,7 @@ def test_scheduled_wrapup_without_user_action_stays_quiet(task, monkeypatch, mod
 
 
 def test_polish_keeps_prose_after_redacting_private_details(task, monkeypatch):
-    subtasks.finish(task, 1, "done", result=f"<closeout>\nstatus: done\nanswer: {P0}\n</closeout>")
+    subtasks.finish(task, 1, "done", result=f"{ARCHIVED_BODY}\n<closeout>\nstatus: done\nanswer: {P0}\n</closeout>")
     monkeypatch.setattr(aux_llm, "routes", lambda: [("configured", "fast")])
     monkeypatch.setattr(aux_llm, "complete", lambda *a, **kw: {
         "reply": POLISHED + "\n\n报告 /home/example/repo/report.md，联系 qa@example.org。密码是 Abc!9xK2mP7q。",
@@ -232,7 +234,8 @@ def test_readonly_pytest_skip_alone_does_not_raise_attention_or_create_review_ca
     initial = _fetch(task)
     assert initial["callback_meta"]["delivery_status"] == "done"
     assert initial["callback_meta"]["verification_summary"] == "有验证记录"
-    assert initial["reply"] == P0
+    assert initial["reply"].startswith(P0)
+    assert "无法启动 pytest" in initial["reply"]
     with storage.database() as db:
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (task,)).fetchone()
         data = subtasks._json_object(row["runner_meta"])["closeout"]
@@ -272,8 +275,10 @@ def test_async_restart_does_not_surface_review_options(task, tmp_path, monkeypat
     })
     [delivery] = deliveries
     result = subtask_review.review_subtask(task, initial["id"], delivery=delivery if use_snapshot else None)
-    assert result and result["summary"] == POLISHED and result["decision"] is None
-    assert _fetch(task)["decision"] is None
+    assert result is None
+    final = _fetch(task)
+    assert final["reply"] == initial["reply"]
+    assert final["decision"] is None
 
 
 def _finish_in_mode(tid, mode, answer=P0, fields="", *, closeout_status="done"):
@@ -318,7 +323,7 @@ def test_empty_model_options_preserves_deterministic_default_card(
     calls = _stub_review(monkeypatch, POLISHED)
     subtask_review.review_subtask(task, initial["id"])
     final = _fetch(task)
-    assert final["reply"].startswith(POLISHED)
+    assert final["reply"] == initial["reply"]
     assert _card_labels(final)[0] == first_label
     [(_, payload)] = calls
     assert payload["verification_summary"] == initial["callback_meta"]["verification_summary"] == summary

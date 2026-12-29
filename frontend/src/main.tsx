@@ -3640,8 +3640,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   const preview = !isSummary && t.report_path ? t.reply_preview : undefined;
                   const reply = preview || t.reply;
                   const inlineTask = isInlineOnlySubtask ? turnSubtasks[0] : undefined;
+                  const inlineReport = inlineTask?.delivery_report_path === undefined
+                    ? inlineTask?.report_path : inlineTask.delivery_report_path;
                   const inlineReply = preview || (inlineTask?.status === "done" && inlineTask.result
-                    ? (inlineTask.report_path ? t.reply : inlineTask.result) : "");
+                    ? (inlineReport ? t.reply : inlineTask.result) : "");
 
                   return (
                     <article
@@ -3686,7 +3688,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {isInlineOnlySubtask ? (
                             <>
                               <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
-                              {inlineReply && <ChatMarkdown text={inlineReply} preview={!!preview} />}
+                              {inlineReply && <ChatMarkdown text={inlineReply} unfolded />}
                             </>
                           ) : (
                             <>
@@ -3696,7 +3698,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                 </CatThinking>
                               ) : reply ? (
-                                <ChatMarkdown text={reply} preview={!!preview} />
+                                <ChatMarkdown text={reply} unfolded={!!preview || isCallback} />
                               ) : t.decision || t.reply_media?.length ? null : (
                                 tr("回复已中断")
                               )}

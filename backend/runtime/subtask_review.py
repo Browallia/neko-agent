@@ -503,9 +503,10 @@ def review_subtask(
         return None
     attempt = message["attempt"]
     revision = message["callback_revision"]
+    task_meta = subtasks._json_object(message["runner_meta"])
     meta = None
     if delivery is None:
-        meta = subtasks._json_object(message["runner_meta"])
+        meta = task_meta
         published = (meta.get("callback_deliveries") or {}).get(str(cb_message_id), {})
         if published.get("attempt", attempt) != attempt:
             return None
@@ -572,8 +573,12 @@ def review_subtask(
             except Exception as exc:
                 logger.debug("子任务 #%s Router 润色跳过 (%s)", tid, type(exc).__name__)
 
-    can_polish = not waiting_auth and _should_replace_reply(body, review_reply)
-    if can_polish and allow_options:
+    # Unarchived closeouts can still receive reviewed next-step options, but must
+    # not lose their full text when asynchronous review finishes.
+    full_delivery = status == "done" and "delivery_report_path" in task_meta and not task_meta["delivery_report_path"]
+    useful_review = not waiting_auth and _should_replace_reply(body, review_reply)
+    can_polish = useful_review and not full_delivery
+    if useful_review and allow_options:
         options = _model_options(model_data) or options
 
     decision_card = None
