@@ -633,7 +633,7 @@ def enqueue_for_message(
                     else budget_guard.pipeline_for_task(db, row))
         row = db.execute("UPDATE subtasks SET pipeline_key=?,fresh_session=? WHERE id=? RETURNING *",
                          (pipeline, fresh_session, row["id"])).fetchone()
-        if project:
+        if project or event_pipeline:
             messages = _isolated_messages(row)
         else:
             exp_digest = closeout.recall_experience_digest(
@@ -3599,12 +3599,15 @@ def _isolated_messages(task):
 
 def task_messages(db, task):
     owner = task["owner"] if "owner" in task.keys() else "main"
-    snapshot = db.execute(
+    # Earlier versions could snapshot main-chat history on event tasks. Ignore
+    # that snapshot altogether, including on retry; only task-local turns follow.
+    event_task = owner == "main" and "dispatch_key" in task.keys() and (task["dispatch_key"] or "").startswith("event:")
+    snapshot = None if event_task else db.execute(
         "SELECT messages FROM subtask_context WHERE subtask_id=?", (task["id"],)
     ).fetchone()
     if snapshot:
         base = json.loads(snapshot["messages"])
-    elif owner != "main" or ("local_analysis" in task.keys() and task["local_analysis"]):
+    elif event_task or owner != "main" or ("local_analysis" in task.keys() and task["local_analysis"]):
         base = _isolated_messages(task)
     else:
         # Tasks queued before the migration have no snapshot.

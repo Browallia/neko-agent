@@ -729,16 +729,24 @@ def format_closeout_receipt(
     limit = REPORT_PREVIEW_CHARS if has_report else LONG_REPLY_REPORT_CHARS
     answer = ""
     if raw_answer and "[已隐藏" not in raw_answer and not is_process_only(raw_answer):
-        answer = raw_answer if full else _space_long_answer(
-            raw_answer if len(raw_answer) <= limit else _excerpt(raw_answer, limit=limit)
-        )
+        answer = raw_answer
+        if not full:
+            if len(answer) > limit:
+                answer = _excerpt(answer, limit=limit)
+            spaced = _space_long_answer(answer)
+            if not has_report or len(spaced) <= limit:
+                answer = spaced
     did = _clean_value(closeout.get("did") or "")
     if did == "[已隐藏]":
         did = ""
     if not answer and has_report:
         answer = summarize_report(clean_result, limit=limit)
-    if not answer and did and (full or (not is_process_only(did) and len(did) <= limit)):
-        answer = f"**结论**：{did}"
+    if not answer and did and (full or not is_process_only(did)):
+        prefix = "**结论**："
+        if not full and has_report and len(prefix + did) > limit:
+            did = _excerpt(did, limit=limit - len(prefix))
+        if did and (full or len(did) <= limit):
+            answer = prefix + did
     if not answer:
         answer = _GENERIC_REPORT_FALLBACK if has_report else (clean_result or did)
 
@@ -747,16 +755,16 @@ def format_closeout_receipt(
         if has_report:
             # Keep risk/blocked notices even when the preview already fills the budget.
             room = max(0, REPORT_PREVIEW_CHARS - len(notice) - 2)
-            lines = [answer[:room].rstrip()] if room else []
-            notice = notice[:REPORT_PREVIEW_CHARS]
+            if len(answer) > room:
+                trimmed = _excerpt(answer, limit=room)
+                lines = [trimmed] if trimmed else []
         lines.append(notice)
     if not full:
         if not has_report:
             next_step = _clean_value(closeout.get("next") or "")
             if next_step and next_step != "[已隐藏]":
                 lines.append(_NEXT_PREFIX + next_step)
-        receipt = "\n\n".join(lines) or "后台任务已完成。"
-        return receipt[:REPORT_PREVIEW_CHARS] if has_report else receipt
+        return "\n\n".join(lines) or "后台任务已完成。"
 
     details: list[str] = []
     for key, label in (

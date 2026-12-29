@@ -334,34 +334,44 @@ def _curate(now, scope):
 
 
 def _weekly_wiki(now):
-    wiki_archive.maintain(now)
-    _curate(now, "weekly")
+    audit = wiki_archive.maintain(now)
+    curation = _curate(now, "weekly")
+    if audit.get("archived") and curation and (curation.get("merged") or curation.get("pruned")):
+        # Undo both mutations from the pre-archive snapshot, not just the merge.
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            key = dreaming_schedule.LAST_WIKI_CURATION_KEY
+            archive = dreaming_schedule.get(db, key)
+            if archive and archive["rollback_sha"] == audit["rollback_sha"]:
+                dreaming_schedule.put(db, key, {**archive, "timestamp": max(archive["timestamp"], curation["timestamp"]),
+                    "merged": curation["merged"], "pruned": curation["pruned"]})
     wiki_engine.WikiGitRepo().compact()
 
 
-def _weekly_storage(now):
+def _weekly_storage(now, chat_busy):
     try:
-        storage_maintenance.maintain(now)
+        storage_maintenance.maintain(now, rebuild_allowed=lambda db: not dreaming_schedule.busy(db, chat_busy))
     finally:
         dreaming_health.inspect_weekly(now)
 
 
-def _weekly_maintenance(sid, now, manual):
+def _weekly_maintenance(sid, now, manual, chat_busy):
     run = job_runs.current()
+    day = now.date().isoformat()
     if not manual:
         # Claim before doing expensive work; never spin/replay W1-W3 after a W4 failure.
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             job = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
-            if not job or not _due(job, now):
+            if not job or not _due(job, now) or dreaming_schedule.busy(db, chat_busy):
                 return
+            day = dreaming.briefing_day_for(now, job["at"], db)
             db.execute("UPDATE schedules SET last_scheduled_day=? WHERE id=?", (now.date().isoformat(), sid))
     with budget_guard.dreaming_run() as budget:
-        day = (now.date() + timedelta(days=1)).isoformat()
         run.stage("skills", lambda: dreaming.discover_skills(day, now=now), budget=budget)
         run.stage("preferences", lambda: dreaming.review_preferences(now), budget=budget)
         run.stage("wiki_maintenance", lambda: _weekly_wiki(now))
-        run.stage("storage_health", lambda: _weekly_storage(now), required=True, timeout=600)
+        run.stage("storage_health", lambda: _weekly_storage(now, chat_busy), required=True, timeout=600)
     with database() as db:
         return dict(db.execute("""UPDATE schedules SET last_run=?,result=NULL,
             last_scheduled_day=CASE WHEN ? THEN last_scheduled_day ELSE ? END WHERE id=? RETURNING *""",
@@ -442,6 +452,8 @@ def run(sid, manual=False, now=None, *, chat_busy=None):
                 return
         elif not manual and not _due(probe, now):
             return
+        if not manual and probe["kind"] == "weekly_maintenance" and dreaming_schedule.busy(db, chat_busy):
+            return  # Do not consume the slot; the next idle tick can claim it.
         if probe["kind"] == "custom_watch":
             raise HTTPException(422, "盯梢使用独立运行入口")
 
@@ -462,7 +474,7 @@ def run(sid, manual=False, now=None, *, chat_busy=None):
             try:
                 with job_runs.record(probe["kind"], sid):
                     if maintenance:
-                        return _weekly_maintenance(sid, now, manual)
+                        return _weekly_maintenance(sid, now, manual, chat_busy)
                     return _run(sid, manual, now, probe, is_dream, is_weekly, slot=slot, chat_busy=chat_busy)
             finally:
                 _maintenance_lock.release()

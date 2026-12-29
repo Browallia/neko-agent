@@ -1,18 +1,31 @@
 """Low-frequency maintenance. Never remove the last copy of a user artifact."""
 
+import logging
 import os
 import shutil
 import sqlite3
+import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 from backend.core import storage
 
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _maintenance_db():
+    with storage.database() as db:
+        db.execute("PRAGMA busy_timeout=250")
+        yield db
+
 
 def clear_redundant_attachments(now):
-    cursor = cleared = 0
+    cursor = cleared = retries = 0
     cutoff = (now - timedelta(days=1)).isoformat()
-    with storage.database() as db:
+    with _maintenance_db() as db:
         while True:
+            storage.check_stage_deadline()
             # Legacy attachments share their owning message's creation timestamp.
             rows = db.execute(
                 """SELECT a.id,a.file_path,length(a.data) AS size
@@ -26,7 +39,7 @@ def clear_redundant_attachments(now):
             version = db.execute("PRAGMA data_version").fetchone()[0]
             verified = []
             for row in rows:
-                cursor = row["id"]
+                aid = row["id"]
                 path = storage.upload_path(row["file_path"])
                 if path is None:
                     continue
@@ -39,21 +52,31 @@ def clear_redundant_attachments(now):
                             continue
                         # Compare contents as well: equal lengths do not imply redundant data.
                         with db.blobopen(
-                            "attachments", "data", cursor, readonly=True
+                            "attachments", "data", aid, readonly=True
                         ) as blob:
                             if any(
                                 chunk != disk.read(len(chunk))
                                 for chunk in iter(lambda: blob.read(65536), b"")
                             ):
                                 continue
-                    verified.append((path, info, cursor))
+                    verified.append((path, info, aid))
                 except (OSError, ValueError, sqlite3.OperationalError):
                     continue
             storage.check_stage_deadline()
-            db.execute("BEGIN IMMEDIATE")
+            if not verified:
+                cursor, retries = rows[-1]["id"], 0
+                continue
+            if _when_unlocked(db, "BEGIN IMMEDIATE") is None:
+                return cleared
             if db.execute("PRAGMA data_version").fetchone()[0] != version:
                 db.rollback()
-                continue  # Concurrent writer: retry this batch during the next sweep.
+                # A racing write could have replaced a BLOB with different bytes of the
+                # same size. Re-read this page, but never spin on a perpetually hot DB.
+                if retries < 3:
+                    retries += 1
+                else:
+                    cursor, retries = rows[-1]["id"], 0
+                continue
             for path, info, aid in verified:
                 try:
                     with storage.open_upload(path) as fh:
@@ -72,16 +95,17 @@ def clear_redundant_attachments(now):
                         (aid, str(path), info.st_size),
                     ).rowcount
             db.commit()
+            cursor, retries = rows[-1]["id"], 0
 
 
 def prune_finished_subtask_details(retain_days=7, *, now=None):
     if retain_days < 7:
         raise ValueError("Execution details must be retained for at least seven days")
     cutoff = ((now or datetime.now(UTC)) - timedelta(days=retain_days)).isoformat()
-    with storage.database() as db:
+    with _maintenance_db() as db:
         while True:
-            storage.check_stage_deadline()
-            db.execute("BEGIN IMMEDIATE")
+            if _when_unlocked(db, "BEGIN IMMEDIATE") is None:
+                return
             ids = db.execute(
                 """SELECT id FROM subtasks WHERE status IN ('done','cancelled','failed')
                 AND julianday(finished_at)<julianday(?) AND details_pruned_attempt IS NOT attempt
@@ -98,16 +122,46 @@ def prune_finished_subtask_details(retain_days=7, *, now=None):
             db.commit()
 
 
-def maintain(now):
+def _when_unlocked(db, sql):
+    """Routine space reclamation never outranks another SQLite client."""
+    storage.check_stage_deadline()
+    try:
+        return db.execute(sql).fetchall()
+    except sqlite3.OperationalError as exc:
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in (
+            sqlite3.SQLITE_BUSY,
+            sqlite3.SQLITE_LOCKED,
+        ):
+            raise
+        logger.warning("Weekly SQLite maintenance deferred (busy): %s", sql)
+        return None
+
+
+def maintain(now, *, rebuild_allowed=None):
     clear_redundant_attachments(now)
     prune_finished_subtask_details(now=now)
-    with storage.database() as db:
-        db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-        if db.execute("PRAGMA auto_vacuum").fetchone()[0] == 0:
+    with _maintenance_db() as db:
+        checkpoint = _when_unlocked(db, "PRAGMA wal_checkpoint(TRUNCATE)")
+        if (
+            checkpoint
+            and checkpoint[0][0] == 0
+            and (mode := _when_unlocked(db, "PRAGMA auto_vacuum"))
+            and mode[0][0] == 0
+        ):
             # Existing NONE databases need a one-time rebuild to acquire pointer maps.
             size = (storage.ROOT / "agent.sqlite3").stat().st_size
-            if shutil.disk_usage(storage.ROOT).free > size * 3:
-                db.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                db.execute("VACUUM")
-        db.execute("PRAGMA incremental_vacuum(4096)").fetchall()
-        db.execute("PRAGMA optimize")
+            if shutil.disk_usage(storage.ROOT).free > size * 3 and (
+                not rebuild_allowed or rebuild_allowed(db)
+            ):
+                deadline = storage.stage_deadline.get()
+                db.set_progress_handler(
+                    lambda: int(deadline is not None and time.monotonic() >= deadline),
+                    1000,
+                )
+                try:
+                    if _when_unlocked(db, "PRAGMA auto_vacuum=INCREMENTAL") is not None:
+                        _when_unlocked(db, "VACUUM")
+                finally:
+                    db.set_progress_handler(None, 0)
+        _when_unlocked(db, "PRAGMA incremental_vacuum(4096)")
+        _when_unlocked(db, "PRAGMA optimize")

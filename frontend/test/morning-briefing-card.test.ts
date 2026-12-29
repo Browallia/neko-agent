@@ -49,6 +49,7 @@ const loader = registerHooks({
 const { MorningBriefingCard } = await import("../src/components/morning-briefing-card.tsx");
 const { ScheduleTimeEditor } = await import("../src/components/schedule-time-editor.tsx");
 const { DreamReportView } = await import("../src/components/dream-report.tsx");
+const { useSystemHealth } = await import("../src/components/system-health.tsx");
 loader.deregister();
 
 const empty: MorningBriefing = { date: "2026-12-19", sections: [] };
@@ -508,6 +509,12 @@ test("wiki section renders pages, opens page detail, deletes with two-step confi
   await act(async () => { confirmRb!.click(); });
   assert.deepEqual(rolledBackShas, ["abc1234"]);
   assert.equal(container.querySelector(".morning-wiki-done-tag")?.textContent, "已撤销");
+
+  // A cached v2 snapshot can arrive before the deleted page is removed server-side.
+  render(createElement(MorningBriefingCard, {...actions, briefing: {...briefing, layout_version: 2}}));
+  assert.doesNotMatch(container.textContent!, /LLM Wiki 准入架构/);
+  assert.match(container.textContent!, /美债收益率框架/);
+
 });
 
 test("removeWikiFromBriefings and clearWikiCurationFromBriefings sync local turn state cleanly", () => {
@@ -781,4 +788,49 @@ test("new daily layout groups actions and caps combined progress at five, with d
   act(() => sections[1].querySelector("button")!.click());
   assert.deepEqual(visited, [1]);
   assert.match(container.querySelector("footer")?.textContent ?? "", /Dreaming/);
+});
+
+test("compact actions open echoes or ask about untargeted events; all plugin highlights survive", t => {
+  const {container, render} = mount(t);
+  const echo = t.mock.fn(), open = t.mock.fn(), ask = t.mock.fn();
+  const briefing: MorningBriefing = {...empty, layout_version: 2, sections: [
+    {kind:"watch_digest", schema_version:2, actionable:[
+      {source_kind:"echo", item_kind:"echo", title:"Review choice", target:{kind:"echo",id:7}},
+      {source_kind:"decision", item_kind:"decision", title:"New status"},
+    ], watches:[], overnight:{completed_count:0,recovered_count:0,dismissed_stale_count:0,items:[],overflow_count:0}, overflow_count:0},
+    {kind:"todos", items: Array.from({length:5}, (_,i) => ({id: i+1,content:`todo ${i+1}`,done:false,due_at:null}))},
+    {kind:"wiki",items:[],curation:{rollback_sha:"abc1234",merged_count:1,pruned_count:0}},
+    {kind:"plugin_sections",items:["First digest","Second digest"].map((title,i) => ({plugin_id:`demo-${i}`,section_id:"daily",title}))},
+  ]};
+  render(createElement(MorningBriefingCard,{...actions,briefing, openEcho:echo, openBriefingTarget:open, askWatch:ask, rollbackWiki:async()=>true}));
+  const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("button"));
+  assert.ok(buttons.every(b => b.type === "button"));
+  assert.doesNotMatch(container.textContent!, /另有.*未列出/);
+  assert.match(container.textContent!, /First digest.*Second digest/);
+  act(() => buttons.find(b => b.textContent === "Review choice")!.click());
+  act(() => buttons.find(b => b.textContent === "New status")!.click());
+  assert.deepEqual(echo.mock.calls[0].arguments, [7]);
+  assert.equal(open.mock.callCount(), 0);
+  assert.match(ask.mock.calls[0].arguments[0], /New status/);
+});
+
+test("system diagnostics follow app readiness, without requiring a stored agent token", async t => {
+  const {container, render} = mount(t);
+  const reads: string[] = [], signals: AbortSignal[] = [];
+  const read = async (path: string, signal?: AbortSignal) => {
+    reads.push(path); signals.push(signal!);
+    return {issues:[{code:"free_pages"}], last_deep_check:null};
+  };
+  function Probe({ready}: {ready:boolean}) {
+    const health = useSystemHealth(read, ready, false);
+    return createElement("span", null, health?.issues[0]?.code ?? "unavailable");
+  }
+  render(createElement(Probe,{ready:false}));
+  assert.deepEqual(reads, []);
+  await act(async () => { render(createElement(Probe,{ready:true})); });
+  assert.deepEqual(reads, ["system/health"]);
+  assert.equal(container.textContent, "free_pages");
+  render(createElement(Probe,{ready:false}));
+  assert.ok(signals[0].aborted);
+  assert.equal(container.textContent, "unavailable");
 });

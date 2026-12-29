@@ -549,3 +549,27 @@ def test_feed_only_morning_publish_preserves_schedule_and_skips_push(client, mon
         assert not db.execute(
             "SELECT 1 FROM settings WHERE key=?", (storage.MORNING_MANUAL_DAY_KEY,)
         ).fetchone()
+
+
+@pytest.mark.parametrize('bad', ['truncated','list','missing','malformed_topic','symlink'])
+def test_corrupt_report_pointer_does_not_break_briefing(client, monkeypatch, bad):  # noqa: F811
+    import json
+
+    freeze_briefing(monkeypatch, NOW)
+    day = NOW.date().isoformat()
+    path = storage.MEM / 'dreams' / f'{day}.json'
+    valid = dict(day=day, headline='not safe to display', topics=[], stats=dict(active_topics=0, open_todos=0))
+    with storage.database() as db:
+        dreaming.queue_summary(db, day, '', {'report_day':day}, [], [])
+    if bad == 'symlink':
+        other = storage.ROOT / 'other.json'
+        other.write_text(json.dumps(valid))
+        path.symlink_to(other)
+    else:
+        path.write_text({'truncated':'{', 'list':'[]', 'missing':json.dumps({'day':day}),
+            'malformed_topic':json.dumps({**valid, 'topics':[{}]})}[bad])
+    assert client.get('/api/briefing').status_code == 200
+    with storage.database() as db:
+        assert all(card['kind'] != 'dreaming' for card in dreaming.hub_cards(db, NOW, ready=True))
+        assert dreaming.morning_message(db, NOW)['date'] == day
+        dreaming.save_daily_briefing_snapshot(db, NOW)

@@ -797,7 +797,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     [api],
   );
   const diagnosticsOpen = panel === "模型与额度";
-  const health = useSystemHealth(json, locked, diagnosticsOpen);
+  const ready = Boolean(stats) && !locked;
+  const health = useSystemHealth(json, ready, diagnosticsOpen);
   const refreshContext = useCallback(async () => {
     const generation = authGeneration.current;
     const request = ++contextRequest.current;
@@ -818,7 +819,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       })).json(),
     [api],
   );
-  const ready = Boolean(stats) && !locked;
   useEffect(() => {
     if (!ready || !chat) return;
     const timer = window.setInterval(() => {

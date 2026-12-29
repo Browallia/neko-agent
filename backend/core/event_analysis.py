@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
@@ -43,7 +44,7 @@ class Dispatch(Action):
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1800)
     ]
     task_mode: Literal["review", "research"]
-    event_ref: Annotated[str, Field(min_length=1, max_length=512)] | None = None
+    event_ref: Annotated[str, Field(max_length=512)] | None = None
 
 
 class Options(Action):
@@ -140,6 +141,7 @@ async def prefetch(task, cancel):
         return None
     host = manager.host()
     pid = source["plugin_id"]
+
     def granted():
         with storage.database() as db:
             return _has_grant(db, host, pid)
@@ -312,7 +314,11 @@ def apply_decision(mid, decision):
         source = authorized_source(db, mid)
         if isinstance(action, Dispatch):
             reference = choose_reference(source, action.event_ref)
-            if reference is None and json.loads(source["refs_json"]):
+            if (
+                action.task_mode == "review"
+                and reference is None
+                and json.loads(source["refs_json"])
+            ):
                 raise ValueError("Ambiguous event reference")
     if isinstance(action, Dispatch):
         task = subtasks.enqueue_for_message(
@@ -353,6 +359,20 @@ def apply_decision(mid, decision):
     return {"delta": text} if text else {}
 
 
+_JSON_FENCE = re.compile(
+    r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE
+)
+
+
+def _parse_triage_json(content: str) -> EventTriageDecision:
+    if len(content) > 8192:
+        raise ValueError("Oversized triage decision")
+    text = content.strip()
+    if match := _JSON_FENCE.fullmatch(text):
+        text = match[1].strip()
+    return EventTriageDecision.model_validate_json(text)
+
+
 def triage(turn, prompt, meta):
     from backend.agent import runtime_chat
     from backend.core import telemetry
@@ -391,9 +411,7 @@ def triage(turn, prompt, meta):
             )
     if turn["_execution"].cancel_token.is_cancelled:
         return
-    if len(content) > 8192:
-        raise ValueError("Oversized triage decision")
-    decision = EventTriageDecision.model_validate_json(content)
+    decision = _parse_triage_json(content)
     if result := apply_decision(turn["id"], decision):
         yield result
 

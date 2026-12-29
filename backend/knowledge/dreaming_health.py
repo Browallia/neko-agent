@@ -35,10 +35,9 @@ def _readonly_local_db(path):
     shm = path.with_name(path.name + "-shm")
     if any(candidate.is_symlink() for candidate in (path, wal, shm)):
         raise OSError("SQLite path contains a symlink")
-    # SQLite may create a shared-memory sidecar even in mode=ro.
-    return storage.readonly_database(
-        path.parent, timeout=0.25, immutable=not (wal.is_file() and shm.is_file())
-    )
+    # Missing sidecars are normal immediately after a checkpoint. This is a
+    # live database: even a read-only quick_check needs SQLite's WAL locks.
+    return storage.readonly_database(path.parent, timeout=0.25)
 
 
 def _sqlite(path, *, deep=False):
@@ -64,7 +63,12 @@ def _sqlite(path, *, deep=False):
             deadline = time.monotonic() + 60
             db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
             row = db.execute("PRAGMA quick_check(1)").fetchone()
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as exc:
+        if deep and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (
+            sqlite3.SQLITE_BUSY,
+            sqlite3.SQLITE_LOCKED,
+        ):
+            return None  # No integrity verdict; retain the previous completed check.
         return [{"code": "sqlite_unavailable", "bytes": size}]
     return (
         [] if row and row[0] == "ok" else [{"code": "sqlite_integrity", "bytes": size}]
@@ -229,12 +233,16 @@ def check(now=None):
 def inspect_weekly(now):
     live = check(now)
     items = _sqlite(config.ROOT / "agent.sqlite3", deep=True)
+    if items is None:
+        return
     with storage.database() as db:
         db.execute(
             "INSERT OR REPLACE INTO settings VALUES(?,?)",
             (
                 "internal:dreaming:weekly-health",
-                json.dumps({"at": now.isoformat(), "issues": items, "observations": live}),
+                json.dumps(
+                    {"at": now.isoformat(), "issues": items, "observations": live}
+                ),
             ),
         )
 

@@ -192,7 +192,8 @@ def test_wiki_gc_threshold_under_mirror_lock(
     monkeypatch.setattr(repo, "_git", "git")
     commands = []
 
-    def run(*args):
+    def run(*args, timeout=10):
+        assert timeout == (120 if "gc" in args else 10)
         assert held
         commands.append(args)
         return CompletedProcess(args, 0, f"count: {loose}\n", "")
@@ -226,14 +227,268 @@ def test_weekly_merges_an_older_fully_covered_page(memory_trust_home, monkeypatc
             "UPDATE wiki_pages SET updated_at=?",
             ((NOW - timedelta(days=10)).isoformat(),),
         )
+        # Both archive and merge must be covered by the single default undo action.
+        cold = wiki.compile_to_wiki(
+            db,
+            space_slug="work",
+            title="Old note",
+            content="Archived text.",
+            source="turn",
+        )
+        db.execute(
+            "UPDATE wiki_pages SET updated_at=? WHERE id=?",
+            ((NOW - timedelta(days=95)).isoformat(), cold["id"]),
+        )
     src, dst = (p["id"] for p in pages)
     plan = {"merges": [{"source_id": src, "target_id": dst}]}
     monkeypatch.setattr(routines.aux_llm, "routes", lambda: [("fake", "fake")])
     monkeypatch.setattr(routines.aux_llm, "complete", lambda *a, **kw: plan)
     assert not routines._curate(NOW, "recent")["merged"]
-    result = routines._curate(NOW, "weekly")
+    routines._weekly_wiki(NOW)
+    with storage.database() as db:
+        result = routines.dreaming._latest_wiki_curation(db, routines.dreaming.meta())
+        assert result["archived"] == 1
     assert result["rollback_sha"] and [m["source_id"] for m in result["merged"]] == [
         src
     ]
     with storage.database() as db:
         assert wiki.page(db, dst)["conclusions"] == pages[1]["conclusions"]
+        assert not db.execute(
+            "SELECT 1 FROM wiki_pages WHERE id IN (?,?)", (src, cold["id"])
+        ).fetchone()
+    routines.dreaming.rollback_dreaming_wiki()
+    with storage.database() as db:
+        assert wiki.page(db, src)["conclusions"] == pages[0]["conclusions"]
+        assert wiki.page(db, cold["id"])["conclusions"] == cold["conclusions"]
+        assert not db.execute("SELECT 1 FROM wiki_archives").fetchone()
+
+
+@pytest.mark.parametrize("busy_kind", ["chat", "task"])
+def test_weekly_wake_defers_without_consuming_slot(
+    memory_trust_home, monkeypatch, busy_kind
+):
+    wake = NOW.replace(hour=12)
+    with storage.database() as db:
+        sid = db.execute(
+            "SELECT id FROM schedules WHERE kind='weekly_maintenance'"
+        ).fetchone()[0]
+        if busy_kind == "task":
+            db.execute(
+                """INSERT INTO subtasks(title,prompt,target_provider,target_model,status,created_at)
+                          VALUES ('busy','p','p','m','running',?)""",
+                (wake.isoformat(),),
+            )
+    assert routines.run(sid, now=wake, chat_busy=lambda: busy_kind == "chat") is None
+    with storage.database() as db:
+        assert (
+            db.execute(
+                "SELECT last_scheduled_day FROM schedules WHERE id=?", (sid,)
+            ).fetchone()[0]
+            is None
+        )
+        assert not db.execute("SELECT 1 FROM job_runs").fetchone()
+        db.execute("UPDATE subtasks SET status='done'")
+    monkeypatch.setattr(routines.aux_llm, "routes", lambda: [])
+    assert (
+        routines.run(sid, now=wake + timedelta(seconds=30))["last_scheduled_day"]
+        == wake.date().isoformat()
+    )
+
+
+@pytest.mark.parametrize(
+    ("at", "manual", "offset"),
+    [("03:30", False, 0), ("13:00", False, 1), ("13:00", True, 0)],
+)
+def test_weekly_skill_uses_next_briefing_slot(
+    memory_trust_home, monkeypatch, at, manual, offset
+):
+    with storage.database() as db:
+        sid = db.execute(
+            "UPDATE schedules SET at=? WHERE kind='weekly_maintenance' RETURNING id",
+            (at,),
+        ).fetchone()[0]
+        db.execute("INSERT INTO schedules(kind,at) VALUES('morning','09:00')")
+    days = []
+    monkeypatch.setattr(
+        routines.dreaming, "discover_skills", lambda day, **kw: days.append(day)
+    )
+    monkeypatch.setattr(routines.aux_llm, "routes", lambda: [])
+    routines.run(sid, now=NOW.replace(hour=13), manual=manual)
+    assert days == [(NOW.date() + timedelta(days=offset)).isoformat()]
+
+
+@pytest.mark.parametrize(
+    "contention", ["reader", "racing_writer", "existing_writer", "busy_app"]
+)
+def test_weekly_vacuum_defers_and_finishes_housekeeping(
+    memory_trust_home, monkeypatch, contention
+):
+    from contextlib import contextmanager
+
+    with storage.database() as db:
+        db.execute("PRAGMA auto_vacuum=NONE")
+        db.execute("VACUUM")
+    original = storage.database
+    statements = []
+    with original() as concurrent:
+        if contention == "existing_writer":
+            concurrent.execute("BEGIN IMMEDIATE")
+        if contention == "reader":
+            concurrent.execute("BEGIN")
+            concurrent.execute("SELECT count(*) FROM settings").fetchone()
+            with original() as db:
+                db.execute("INSERT INTO settings VALUES('race','1')")
+
+        def trace(sql):
+            statements.append(sql)
+            if sql == "VACUUM" and contention == "racing_writer":
+                concurrent.execute("BEGIN IMMEDIATE")
+
+        @contextmanager
+        def traced():
+            with original() as db:
+                db.set_trace_callback(trace)
+                yield db
+
+        monkeypatch.setattr(storage, "database", traced)
+        storage_maintenance.maintain(
+            NOW, rebuild_allowed=lambda db: contention != "busy_app"
+        )
+        assert ("VACUUM" in statements) == (contention == "racing_writer")
+        assert (
+            "PRAGMA incremental_vacuum(4096)" in statements
+            and "PRAGMA optimize" in statements
+        )
+        assert concurrent.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+
+def test_weekly_rebuild_interruptible_on_stage_deadline(memory_trust_home, monkeypatch):
+    import sqlite3
+    import time
+    from types import SimpleNamespace
+
+    with storage.database() as db:
+        db.execute("PRAGMA auto_vacuum=NONE")
+        db.execute("VACUUM")
+        db.executemany(
+            "INSERT INTO settings(key,value) VALUES(?,?)",
+            ((f"k{i}", "data") for i in range(4000)),
+        )
+    deadline = time.monotonic() + 60
+    token = storage.stage_deadline.set(deadline)
+    try:
+        # Only the VACUUM's VM callback sees expiry; other deadline checks use the real clock.
+        monkeypatch.setattr(
+            storage_maintenance, "time", SimpleNamespace(monotonic=lambda: deadline + 1)
+        )
+        with pytest.raises(sqlite3.OperationalError) as exc:
+            storage_maintenance.maintain(NOW)
+        assert exc.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+    finally:
+        storage.stage_deadline.reset(token)
+    with storage.database() as db:
+        assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+        assert (
+            db.execute(
+                "SELECT count(*) FROM settings WHERE key GLOB 'k[0-9]*'"
+            ).fetchone()[0]
+            == 4000
+        )
+
+
+def test_deep_check_pins_wal_snapshot_during_concurrent_commit(
+    memory_trust_home, monkeypatch
+):
+    from contextlib import contextmanager
+
+    original = storage.readonly_database
+    modes = []
+
+    @contextmanager
+    def instrument(*args, **kwargs):
+        modes.append(kwargs.get("immutable", False))
+        with original(*args, **kwargs) as db:
+
+            def interleave(sql):
+                if sql == "PRAGMA quick_check(1)":
+                    with storage.database() as writer:
+                        writer.execute(
+                            "INSERT INTO settings VALUES('during-deep-check','ok')"
+                        )
+
+            db.execute("BEGIN")
+            db.execute("SELECT count(*) FROM settings").fetchone()
+            db.set_trace_callback(interleave)
+            yield db
+
+    with storage.database() as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert not (memory_trust_home / "agent.sqlite3-wal").exists()
+    monkeypatch.setattr(storage, "readonly_database", instrument)
+    dreaming_health.inspect_weekly(NOW)
+    assert modes and not any(modes)
+    assert dreaming_health.diagnostics()["issues"] == []
+    with storage.database() as db:
+        assert (
+            db.execute(
+                "SELECT value FROM settings WHERE key='during-deep-check'"
+            ).fetchone()[0]
+            == "ok"
+        )
+
+
+@pytest.mark.parametrize("change", ["unrelated", "same_size_blob", "always_busy"])
+def test_attachment_batch_reverified_after_commit(
+    memory_trust_home, monkeypatch, change
+):
+    from contextlib import contextmanager
+
+    with storage.database() as db:
+        mid = message(db, timedelta(days=2))
+        storage.save_attachments(
+            db, mid, [("a.bin", "application/octet-stream", b"one")]
+        )
+        db.execute("UPDATE attachments SET data=?", (b"one",))
+    original = storage.open_upload
+    checks = []
+
+    @contextmanager
+    def interleave(path):
+        with original(path) as fh:
+            yield fh
+        if change == "always_busy" or not checks:
+            with storage.database() as writer:
+                if change == "same_size_blob":
+                    writer.execute("UPDATE attachments SET data=?", (b"two",))
+                else:
+                    writer.execute(
+                        "INSERT OR REPLACE INTO settings VALUES('heartbeat',?)",
+                        (str(len(checks)),),
+                    )
+            checks.append(path)
+
+    monkeypatch.setattr(storage, "open_upload", interleave)
+    assert storage_maintenance.clear_redundant_attachments(NOW) == (
+        change == "unrelated"
+    )
+    assert len(checks) == (4 if change == "always_busy" else 1)
+    with storage.database() as db:
+        assert (
+            db.execute("SELECT data FROM attachments").fetchone()[0]
+            == {"unrelated": b"", "same_size_blob": b"two", "always_busy": b"one"}[
+                change
+            ]
+        )
+
+
+def test_busy_integrity_check_retains_last_completed_verdict(memory_trust_home):
+    dreaming_health.inspect_weekly(NOW)
+    with storage.database() as writer:
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("BEGIN EXCLUSIVE")
+        dreaming_health.inspect_weekly(NOW + timedelta(days=7))
+        writer.rollback()
+    assert dreaming_health.diagnostics() == {
+        "issues": [],
+        "last_deep_check": NOW.isoformat(),
+    }

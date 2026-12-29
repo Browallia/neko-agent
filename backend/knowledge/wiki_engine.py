@@ -1029,7 +1029,7 @@ class WikiGitRepo:
     def available(self) -> bool:
         return bool(self._git)
 
-    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _run(self, *args: str, timeout: float = 10) -> subprocess.CompletedProcess[str]:
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         for key in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
             if key in os.environ:
@@ -1042,7 +1042,7 @@ class WikiGitRepo:
             env=env,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=timeout,
             check=False,
         )
 
@@ -1095,7 +1095,7 @@ class WikiGitRepo:
             count.check_returncode()
             loose = re.search(r"^count: (\d+)$", count.stdout, re.MULTILINE)
             if loose and int(loose[1]) > 500:
-                self._run("-c", "gc.autoDetach=false", "gc", "--prune=now").check_returncode()
+                self._run("-c", "gc.autoDetach=false", "gc", "--prune=now", timeout=120).check_returncode()
 
     def snapshots(self, limit: int = 20) -> list[dict[str, str]]:
         if not self._git or not (self.root / ".git").exists():

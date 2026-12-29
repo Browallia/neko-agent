@@ -1,15 +1,14 @@
 import { useEffect, useState } from "react";
 import { tr } from "../i18n/index.ts";
-import { readAgentToken } from "../lib/agent-token.ts";
 import { SettingsSection } from "./settings-section";
 
 type Issue = { code: string; errors?: number; critical?: number; count?: number; area?: string; bytes?: number; pages?: number };
 type Diagnostics = { issues: Issue[]; last_deep_check: string | null };
 
-export function useSystemHealth(read: (path: string, signal?: AbortSignal) => Promise<Diagnostics>, locked: boolean, open: boolean) {
+export function useSystemHealth(read: (path: string, signal?: AbortSignal) => Promise<Diagnostics>, ready: boolean, open: boolean) {
   const [health, setHealth] = useState<Diagnostics | null>(null);
   useEffect(() => {
-    if (locked || !readAgentToken()) { setHealth(null); return; }
+    if (!ready) { setHealth(null); return; }
     const controller = new AbortController();
     const refresh = () => read("system/health", controller.signal).then(data => {
       if (!controller.signal.aborted) setHealth(Array.isArray(data?.issues) ? data : null);
@@ -17,7 +16,7 @@ export function useSystemHealth(read: (path: string, signal?: AbortSignal) => Pr
     void refresh();
     const timer = window.setInterval(refresh, 30 * 60 * 1000);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [read, locked, open]);
+  }, [read, ready, open]);
   return health;
 }
 

@@ -736,3 +736,63 @@ async def test_prefetch_degrades_when_plugin_raises_http_exception(source, monke
     monkeypatch.setattr(manager.host(), "perform", perform, raising=False)
     monkeypatch.setattr(event_analysis, "_task_source", lambda _: {"plugin_id": "mail", "reference": "repo:1"})
     assert await event_analysis.prefetch({}, asyncio.Event()) is None
+
+
+@pytest.mark.parametrize('wrapper', ['```json\n{}\n```','  ```JSON\t\r\n{}\r\n```\n','```\n{}\n```'])
+def test_event_triage_accepts_single_outer_fence(source, monkeypatch, wrapper):
+    def infer(*args, **kwargs):
+        assert not kwargs['allow_tools'] and kwargs['isolated']
+        yield {'round_end': {'content':wrapper.format('{"decision":"silent"}')}}
+    configure(monkeypatch, infer)
+    async def run():
+        assert inbox(source).analyze('notice', revision=1, title='Notification', summary='Update')
+        turn = await drain(SimpleNamespace(state=SimpleNamespace()))
+        assert turn['context_kind'] == 'silent_event' and not turn['reply']
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('content', [
+    'prose {"decision":"silent"}', '```json\n{"decision":"silent"}\n``` after',
+    '```yaml\n{"decision":"silent"}\n```', '```json\n{}\n```\n```json\n{"decision":"silent"}\n```',
+    '```json\n{"decision":"silent", "extra":1}\n```', ' ' * 8192 + '{"decision":"silent"}',
+])
+def test_event_parser_does_not_extract_arbitrary_prose(content):
+    with pytest.raises(ValueError):
+        event_analysis._parse_triage_json(content)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(('mode','refs','ref','expected'), [
+    ('review', [], '', None), ('review', ['one'], '', 'one'), ('review', ['one','two'], None, 'ambiguous'),
+    ('research', ['one','two'], '', None), ('research', ['one','two'], 'one', 'one'),
+    ('research', ['one','two'], 'unlisted', 'invalid'),
+])
+async def test_event_reference_and_private_task_context(source, monkeypatch, mode, refs, ref, expected):
+    from backend.runtime import subtasks
+
+    with storage.database() as db:
+        db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES('private history','private answer',?,0)", (attention.now(),))
+    assert inbox(source).analyze('item', revision=1, title='Changes', summary='', facts={'context_refs':refs})
+    mid = event_analysis.claim()[0]['id']
+    monkeypatch.setattr(subtasks, 'resolve_route', lambda *a, **kw: ('deepseek','test',None))
+    def no_private_input(*args, **kwargs):
+        pytest.fail('event task accessed main-chat context or experience')
+    monkeypatch.setattr(subtasks.closeout, 'recall_experience_digest', no_private_input)
+    monkeypatch.setattr(subtasks, 'context_messages', no_private_input)
+    decision = event_analysis.EventTriageDecision.model_validate(dict(decision='dispatch', task_mode=mode, event_ref=ref,
+        title='Check update', prompt='Review the supplied information.'))
+    if expected in ('ambiguous','invalid'):
+        with pytest.raises(ValueError, match='Ambiguous|event_ref'):
+            event_analysis.apply_decision(mid, decision)
+        return
+    event_analysis.apply_decision(mid, decision)
+    with storage.database() as db:
+        row = db.execute('SELECT * FROM subtasks WHERE message_id=?', (mid,)).fetchone()
+        selection = db.execute('SELECT reference FROM event_context_selections WHERE subtask_id=?', (row['id'],)).fetchone()
+        assert (selection and selection[0]) == expected
+        saved = db.execute('SELECT messages FROM subtask_context WHERE subtask_id=?',(row['id'],)).fetchone()[0]
+        assert json.loads(saved) == subtasks._isolated_messages(row)
+        db.execute('UPDATE subtask_context SET messages=?', (json.dumps([{'role':'user','content':'private history'}]),))
+        assert 'private history' not in str(subtasks.task_messages(db, row))
+        db.execute('DELETE FROM subtask_context WHERE subtask_id=?', (row['id'],))
+        assert subtasks.task_messages(db, row)[-1] == {'role':'user', 'content':row['prompt']}

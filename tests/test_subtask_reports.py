@@ -460,3 +460,24 @@ def test_callback_status_and_details_survive_retry(delivery_root):
     assert new["callback_status"] == "waiting_auth"
     assert new["callback_meta"]["executor"] == "claude"
     assert not new["callback_meta"]["artifacts"]
+
+
+@pytest.mark.parametrize('markup', ['**{}**', '`{}`', '[{}](https://example.org)'])
+def test_bounded_receipt_keeps_whole_markup_and_risk(markup):
+    lead = 'The read-only check finished.'
+    answer = lead + '\n\n' + markup.format('word' * 64)
+    risk = 'Verification failed on the remaining items.'
+    reply = closeout.format_closeout_receipt({'answer':answer,'risk':risk,'status':'partial'}, has_report=True)
+    assert reply == f'{lead}\n\n> **部分完成**：{risk.rstrip(".")}' or reply == f'{lead}\n\n> **部分完成**：{risk}'
+    assert len(reply) <= 320
+    only_notice = closeout.format_closeout_receipt({'answer':markup.format('x'*295),'risk':risk,'status':'partial'}, has_report=True)
+    assert only_notice.startswith('> **部分完成**：') and len(only_notice) <= 320
+
+
+def test_report_did_prefix_and_inserted_paragraphs_fit_budget():
+    did = 'Verified the configuration. ' + '**' + 'x'*286 + '**'
+    reply = closeout.format_closeout_receipt({'did': did}, has_report=True)
+    assert reply == '**结论**：Verified the configuration.'
+    answer = ('x'*98 + '。') * 3 + 'y'*22
+    assert len(answer) <= 320 < len(closeout._space_long_answer(answer))
+    assert closeout.format_closeout_receipt({'answer':answer}, has_report=True) == answer

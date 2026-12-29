@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 from datetime import UTC, date, datetime, timedelta
 from datetime import date as _date
@@ -123,11 +124,24 @@ def hub_cards(db, now, *, ready=None):
     if ref := highlights.get("report_day"):
         try:
             report_day = date.fromisoformat(ref)
-            report = json.loads((storage.MEM / "dreams" / f"{report_day}.json").read_text(encoding="utf8"))
-        except (OSError, ValueError, TypeError):
+            path = storage.MEM / "dreams" / f"{report_day}.json"
+            if path.parent.is_symlink() or not path.is_file():
+                return result
+            with open(path, encoding="utf8", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
+                report = json.load(file)
+            if not isinstance(report, dict) or report["day"] != ref or not isinstance(report["headline"], str):
+                return result
+            highlights = report_highlights(report, report.get("manual", False))
+            if not isinstance(highlights["language"], str) or not isinstance(highlights["stats"], dict):
+                return result
+            if not all(isinstance(highlights["stats"].get(k), int) for k in ("active_topics", "open_todos")):
+                return result
+            if any(type(t["topic_id"]) is not int or not all(isinstance(t[k], str) for k in
+                   ("title", "space_slug", "space_name", "status")) for t in highlights["top_topics"]):
+                return result
+            row = dict(row, summary=report["headline"], conflicts=json.dumps(report.get("conflict_data", [])))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return result
-        row = dict(row, summary=report["headline"], conflicts=json.dumps(report.get("conflict_data", [])))
-        highlights = report_highlights(report, report.get("manual", False))
     if not ready and not highlights.get("manual"):
         return result
     lang = highlights.get("language", i18n.DEFAULT_LANGUAGE)
@@ -161,11 +175,13 @@ def hub_cards(db, now, *, ready=None):
         })
         parts[1] = summary["headline"]
     conflicts = json.loads(row["conflicts"])
-    if conflicts:
+    if isinstance(conflicts, list) and len(conflicts) == 2 and isinstance(conflicts[1], list):
         source = storage.read_behavior()
-        if wiki.digest(source) == conflicts[0]:
+        lines = memory_lines(source)
+        if wiki.digest(source) == conflicts[0] and all(isinstance(pair, list) and len(pair) == 2 and
+                all(type(n) is int and n in lines for n in pair) for pair in conflicts[1]):
             summary["conflicts_text"] = topics.strip_markdown_plain(
-                conflict_text(conflicts[1], memory_lines(source)), 400
+                conflict_text(conflicts[1], lines), 400
             )
             if summary["conflicts_text"]:
                 parts.append(i18n.t("dream.conflicts", lang) + summary["conflicts_text"])
