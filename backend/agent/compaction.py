@@ -30,6 +30,7 @@ PROVIDER_LABELS = {
     "agy": "AGY",
     "codex": "Codex",
     "claude": "Claude Code",
+    "copilot": "GitHub Copilot",
     "dsh": "DSH",
     "deepseek": "DeepSeek",
     "ollama": "Ollama",
@@ -119,7 +120,7 @@ def context_window(provider: str, model: str) -> int:
             return window
     return {
         "ollama": 8192, "agy": 128_000, "codex": 128_000,
-        "claude": 200_000, "dsh": 128_000, "deepseek": 128_000,
+        "claude": 200_000, "copilot": 128_000, "dsh": 128_000, "deepseek": 128_000,
     }.get(provider, 128_000 if runtime_registry.get(provider) else 8192)
 
 
@@ -618,8 +619,10 @@ def compact_session(
     # Codex rotates the thread in the same process: _advance_epoch clears
     # persisted native IDs. ACP still requires a full retirement.
     from backend.runtime.adapters import agy_resident, claude_resident, dsh_acp
+    from backend.runtime.adapters import copilot as copilot_acp
 
     dsh_acp.retire_main_session()
+    copilot_acp.retire_main_session()
     claude_resident.retire_main_session()
     agy_resident.retire_main_session()
     return {
@@ -753,8 +756,10 @@ def prepare_turn_rotation(
     # Codex rotates the thread in the same process: _advance_epoch clears
     # persisted native IDs. ACP still requires a full retirement.
     from backend.runtime.adapters import agy_resident, claude_resident, dsh_acp
+    from backend.runtime.adapters import copilot as copilot_acp
 
     dsh_acp.retire_main_session()
+    copilot_acp.retire_main_session()
     claude_resident.retire_main_session()
     agy_resident.retire_main_session()
     return {"compacted": bool(result), "compaction": result}
@@ -969,8 +974,10 @@ def finish_handoff():
         codex_resident,
         dsh_acp,
     )
+    from backend.runtime.adapters import copilot as copilot_acp
 
     dsh_acp.retire_main_session()
+    copilot_acp.retire_main_session()
     codex_resident.retire_main_session()
     claude_resident.retire_main_session()
     agy_resident.retire_main_session()

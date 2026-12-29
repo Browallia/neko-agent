@@ -76,13 +76,13 @@ export function Gauges({
   }, [data]);
   const sources = quotaProviders(models, routes, data, providers);
   const extras = Object.keys(data ?? {}).filter(key => data?.[key].kind === "extra");
-  const keys = new Set(["agy", "codex", ...sources, ...extras, "dsh", "deepseek", "ollama"]);
+  const keys = new Set(["agy", "codex", ...sources, ...extras, "dsh", "copilot", "deepseek", "ollama"]);
   return (
     <>
       {[...keys].map((key) => {
         const info = data?.[key];
         const meta = resolveProviderMeta(key, providers);
-        const service = key === "agy" || key === "codex" || key === "deepseek" ? key : undefined;
+        const service = key === "agy" || key === "codex" || key === "copilot" || key === "deepseek" ? key : undefined;
         const status = info?.badge_status ?? "error";
         const link = info?.kind === "extra" && localLink(info.manage_url);
         const local = key === "ollama";

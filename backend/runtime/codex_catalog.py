@@ -466,6 +466,10 @@ def supported_efforts(provider: str, model: str = "default") -> tuple[str, ...]:
         from backend.runtime import dsh_catalog
 
         return dsh_catalog.efforts(m)
+    if prov == "copilot":
+        from backend.runtime import copilot_catalog
+
+        return copilot_catalog.efforts(m)
     if not _MODEL_EMBEDDED_EFFORT_RE.search(m):
         return cli_effort_levels(prov)
     return ()
@@ -484,6 +488,10 @@ def all_supported_efforts(routes: dict[str, list[str]]) -> dict[str, dict[str, l
         }
     if "dsh" in routes:
         capabilities["dsh"] = {model: list(supported_efforts("dsh", model)) for model in routes["dsh"]}
+    if "copilot" in routes:
+        capabilities["copilot"] = {
+            model: list(supported_efforts("copilot", model)) for model in routes["copilot"]
+        }
     if "codex" in routes:
         codex_models = choices()
         capabilities["codex"] = {

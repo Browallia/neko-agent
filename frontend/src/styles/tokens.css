@@ -49,6 +49,7 @@
   --brand-agy: #00944a;
   --brand-claude: #d97757;
   --brand-codex: #3941ff;
+  --brand-copilot: #6e40c9;
   --brand-deepseek: #4d6bfe;
 }
 :root[data-resolved-theme="dark"] {
@@ -56,6 +57,7 @@
   --brand-agy: #00b95c;
   --brand-claude: #d97757;
   --brand-codex: #7a9dff;
+  --brand-copilot: #a371f7;
   --brand-deepseek: #779bff;
 }
 
@@ -423,6 +425,8 @@
   --brand-codex-track: color-mix(in srgb, var(--brand-codex) 20%, transparent);
   --brand-claude-soft: color-mix(in srgb, var(--brand-claude) 12%, transparent);
   --brand-claude-track: color-mix(in srgb, var(--brand-claude) 20%, transparent);
+  --brand-copilot-soft: color-mix(in srgb, var(--brand-copilot) 12%, transparent);
+  --brand-copilot-track: color-mix(in srgb, var(--brand-copilot) 20%, transparent);
   --brand-deepseek-soft: color-mix(in srgb, var(--brand-deepseek) 12%, transparent);
   --brand-deepseek-track: color-mix(in srgb, var(--brand-deepseek) 20%, transparent);
   --brand-ollama-soft: color-mix(in srgb, var(--brand-ollama) 12%, transparent);

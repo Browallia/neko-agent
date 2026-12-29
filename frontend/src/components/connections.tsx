@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import "../styles/connections.css";
 
-export type Service = "agy" | "codex" | "deepseek";
+export type Service = "agy" | "codex" | "copilot" | "deepseek";
 type State = {
   status: "not_installed" | "ready" | "logged_out" | "unconfigured" | "unavailable";
   pending?: boolean;
@@ -52,7 +52,7 @@ export function useConnections(
       const state = await (await api("providers/auth")).json();
       if (n !== sequence.current) return;
       setAuth(state);
-      if (!state.agy.pending && !state.codex.pending) await refresh();
+      if (!state.agy.pending && !state.codex.pending && !state.copilot?.pending) await refresh();
     } catch {
       if (n === sequence.current) setError(true);
     } finally {
@@ -98,7 +98,7 @@ export function useConnections(
       !enabled ||
       checking ||
       error ||
-      !(auth?.agy.pending || auth?.codex.pending)
+      !(auth?.agy.pending || auth?.codex.pending || auth?.copilot?.pending)
     )
       return;
     const timer = setTimeout(() => void latest.current(), 4000);
@@ -351,7 +351,7 @@ export function Connection({
                   >
                     {tr("免浏览器授权")}
                   </button>
-                ) : (
+                ) : service === "codex" ? (
                   <details>
                     <summary>{tr("使用 OpenAI 密钥绑定")}</summary>
                     <p>{tr("密钥将由本机的 Codex 安全保存。")}</p>
@@ -362,7 +362,7 @@ export function Connection({
                       submit={(value) => submit("api_key", value)}
                     />
                   </details>
-                )}
+                ) : null}
               </>
             )}
             <div className="row">

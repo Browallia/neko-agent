@@ -21,10 +21,11 @@ from backend.runtime.adapters import (
     dsh_acp,
     dsh_config,
 )
+from backend.runtime.adapters import copilot as copilot_adapter
 
 api = APIRouter(prefix="/api/providers")
 
-Provider = Literal["agy", "codex"]
+Provider = Literal["agy", "codex", "copilot"]
 KEY = "DEEPSEEK_API_KEY"
 _credentials = Lock()
 _LOGIN_TIMEOUT = 180
@@ -134,7 +135,11 @@ def unbind(response: Response):
 
 
 def binary(provider):
-    return config.AGY_BIN if provider == "agy" else config.CODEX_BIN
+    if provider == "agy":
+        return config.AGY_BIN
+    if provider == "copilot":
+        return copilot_adapter.copilot_binary()
+    return config.CODEX_BIN
 
 
 def cli_env():
@@ -144,11 +149,34 @@ def cli_env():
     return env
 
 
+async def probe_copilot_async(*, budget_sec: float = 25.0) -> dict:
+    status = {"command": "copilot login", "status": "not_installed"}
+    if not binary("copilot"):
+        return status
+    try:
+        health = await copilot_adapter.probe_isolated_health(timeout=budget_sec)
+        if health.available:
+            status["status"] = "ready"
+        elif health.status == "not_logged_in":
+            status.update(status="logged_out", notice=health.detail)
+        else:
+            status.update(status="unavailable", notice=health.detail)
+    except (OSError, ValueError, RuntimeError):
+        status.update(status="unavailable", notice="未能完成检测，请稍后重试")
+    return status
+
+
 def probe(provider, *, timeout=5, check_app_server=True):
     exe = binary(provider)
     status = {"command": f"{provider} login", "status": "not_installed"}
     if not exe:
         return status
+    if provider == "copilot":
+        try:
+            return asyncio.run(probe_copilot_async(budget_sec=min(float(timeout), 30.0)))
+        except (OSError, ValueError, RuntimeError):
+            status.update(status="unavailable", notice="未能完成检测，请稍后重试")
+            return status
     if provider == "codex" and check_app_server:
         from backend.runtime.adapters import get_adapter
 
@@ -190,7 +218,7 @@ class Session:
 
 
 _sessions: dict[str, Session] = {}
-_locks = {name: asyncio.Lock() for name in ("agy", "codex")}
+_locks = {name: asyncio.Lock() for name in ("agy", "codex", "copilot")}
 
 
 async def stop(proc):
@@ -232,9 +260,10 @@ async def shutdown():
 @api.get("/auth")
 async def auth(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    agy, codex, deepseek, dsh = await asyncio.gather(
+    agy, codex, copilot, deepseek, dsh = await asyncio.gather(
         asyncio.to_thread(probe, "agy"),
         asyncio.to_thread(probe, "codex"),
+        probe_copilot_async(),
         asyncio.to_thread(check_deepseek),
         dsh_config.probe_health(refresh=True),
     )
@@ -242,6 +271,7 @@ async def auth(response: Response):
     return {
         "agy": dict(agy, pending="agy" in _sessions),
         "codex": dict(codex, pending="codex" in _sessions),
+        "copilot": dict(copilot, pending="copilot" in _sessions),
         "deepseek": deepseek,
         "dsh": {
             "status": dsh.status, "notice": dsh.detail, "command": dsh_config.INSTALL,

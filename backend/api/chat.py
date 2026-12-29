@@ -276,7 +276,7 @@ class ChatScheduler:
                 or ((selected or (execution is not None and not self.coalesce)) and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
                 or (count and execution is not None and (
-                    not (meta.provider in ("codex", "dsh") or runtime_registry.is_profile(meta.provider))
+                    not (meta.provider in ("codex", "copilot", "dsh") or runtime_registry.is_profile(meta.provider))
                     or not runtime_registry.supports_vision(meta.provider, meta.model)
                 ))
             ):
@@ -390,7 +390,7 @@ class ChatScheduler:
         if allow_steer is None:
             allow_steer = self.coalesce
         if allow_steer and not meta.decision and (
-            runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
+            runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "copilot", "dsh")
             or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
         ):
             execution.steer_hook = MidLoopSteerHook(

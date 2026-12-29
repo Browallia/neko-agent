@@ -285,6 +285,7 @@ const providers: Record<string, string> = {
   agy: "AGY",
   codex: "Codex",
   claude: "Claude",
+  copilot: "GitHub Copilot",
   dsh: "DeepSeek DSH",
   get local() { return tr("本地规则"); },
   deepseek: "DeepSeek",
@@ -2996,6 +2997,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       agy: allSubtaskRoutes.agy || [],
       codex: allSubtaskRoutes.codex || [],
       claude: allSubtaskRoutes.claude || [],
+      copilot: allSubtaskRoutes.copilot || [],
       dsh: allSubtaskRoutes.dsh || [],
       deepseek: stats?.deepseek_models?.length
         ? stats.deepseek_models

@@ -25,6 +25,7 @@ from backend.runtime import (
     closeout,
     codex_catalog,
     codex_deepseek,
+    copilot_catalog,
     dsh_catalog,
     mcp_tools,
 )
@@ -95,6 +96,9 @@ def _builtin_routes() -> dict[str, list[str]]:
     if claude_adapter is not None and claude_adapter.is_configured():
         claude_models = [config.CLAUDE_DEFAULT_MODEL, "claude-sonnet-4-6", "claude-opus-4-6"]
         models["claude"] = list(dict.fromkeys(filter(None, claude_models)))
+    copilot_adapter = adapters.get_adapter("copilot")
+    if copilot_adapter is not None and copilot_adapter.is_configured():
+        models["copilot"] = copilot_catalog.choices()
     if (dsh := adapters.get_adapter("dsh")) is not None and dsh.is_configured():
         models["dsh"] = dsh_catalog.choices()
     return models | http_routes()
@@ -919,13 +923,27 @@ async def run_claude(
     provider = task.get("target_provider", "claude")
     adapter = adapters.get_adapter(provider)
     is_dsh = provider == "dsh"
-    label = "DeepSeek DSH" if is_dsh else "Claude Code"
+    is_copilot = provider == "copilot"
+    label = (
+        "DeepSeek DSH"
+        if is_dsh
+        else "GitHub Copilot"
+        if is_copilot
+        else "Claude Code"
+    )
     if adapter is None or (not is_dsh and not adapter.is_configured()):
         return RunnerResult(text=None, error=f"未配置 {label}")
     started = time.monotonic()
     prompt, fallback_prompt, language_rule = _native_worker_prompt(task, context_messages)
 
-    model = (task.get("target_model") or "").strip() or (dsh_catalog.choices()[0] if is_dsh else config.CLAUDE_DEFAULT_MODEL)
+    default_model = (
+        dsh_catalog.choices()[0]
+        if is_dsh
+        else copilot_catalog.choices()[0]
+        if is_copilot
+        else config.CLAUDE_DEFAULT_MODEL
+    )
+    model = (task.get("target_model") or "").strip() or default_model
     raw_effort = (task.get("target_effort") or "").strip()
     effort = ""
     if raw_effort:
@@ -970,7 +988,11 @@ async def run_claude(
             )
         ),
     )
-    meta: dict[str, Any] = {"workdir": workdir, "sandbox": sandbox, "adapter": "dsh" if is_dsh else "claude-bare"}
+    meta: dict[str, Any] = {
+        "workdir": workdir,
+        "sandbox": sandbox,
+        "adapter": "dsh" if is_dsh else "copilot-acp" if is_copilot else "claude-bare",
+    }
     completed_turns: list[str] = []
     chunks: list[str] = []
     tokens: int | None = None
@@ -1536,9 +1558,11 @@ async def run_subtask(
     lead: LeadTurn | None = task.get("_lead")
     if _event_task(task):
         # No plugin grants, user worktree, persistent thread or external MCP for event workers.
-        native = provider in ("agy", "codex", "claude", "dsh") or runtime_registry.is_profile(provider)
-        runner = ({"agy": run_agy, "claude": run_claude, "dsh": run_claude}.get(provider, run_codex)
-                  if native else run_api_model)
+        native = provider in ("agy", "codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)
+        runner = (
+            {"agy": run_agy, "claude": run_claude, "copilot": run_claude, "dsh": run_claude}.get(provider, run_codex)
+            if native else run_api_model
+        )
         with tempfile.TemporaryDirectory(prefix="event-worker-") as cwd:
             isolated = dict(task, workdir=cwd, native_session_id="", require_session=False)
             for key in ("_plugin_mcp", "_lead", "_isolated_checkout", "_checkout_git_dir", "_event_evidence"):
@@ -1568,7 +1592,7 @@ async def run_subtask(
                 )
             return await runner(isolated, context_messages, on_progress, cancel_event,
                                 on_step=on_step, on_delta=on_delta, control=control)
-    if lead and provider in ("agy", "claude", "dsh"):
+    if lead and provider in ("agy", "claude", "copilot", "dsh"):
         return RunnerResult(text=None, error="项目负责人需要支持工具的 API 模型或 Codex")
     if provider == "agy":
         return await run_agy(
@@ -1580,7 +1604,7 @@ async def run_subtask(
             on_delta=on_delta,
             control=control,
         )
-    if provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider):
+    if provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider):
         runner = run_codex if provider == "codex" or runtime_registry.is_profile(provider) else run_claude
         options = dict(on_step=on_step, on_delta=on_delta, control=control)
         dsh_readonly = provider == "dsh" and dsh_subtask_sandbox(task) == "read-only"

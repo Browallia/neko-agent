@@ -153,6 +153,7 @@ from backend.runtime.adapters import (
     dsh_acp,
     dsh_config,
 )
+from backend.runtime.adapters import copilot as copilot_acp
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.request_errors import request_error_key
 from backend.safety.broker import get_approval_broker
@@ -287,7 +288,7 @@ async def lifespan(app):
     try:
         async with (
             codex_resident.resident_scope(), claude_resident.resident_scope(),
-            dsh_acp.resident_scope(), agy_resident.resident_scope(),
+            copilot_acp.resident_scope(), dsh_acp.resident_scope(), agy_resident.resident_scope(),
         ):
             workers = []
             try:
@@ -847,7 +848,7 @@ def chat_stats():
                     )
                     if k in routes
                     else None
-                    for k in ("agy", "codex", "claude", "dsh")
+                    for k in ("agy", "codex", "claude", "copilot", "dsh")
                 },
                 "deepseek": current_ds_model if config.DEEPSEEK_API_KEY else None,
                 "ollama": FAST or STRONG,
@@ -1397,7 +1398,7 @@ def generate_events(turn, cloud, provider, *, images=()):
     local_model = bool(
         (text or images) and not offline(provider) and effective_provider == "ollama"
     )
-    if cloud or custom or effective_provider in ("agy", "codex", "claude", "dsh") or local_model:
+    if cloud or custom or effective_provider in ("agy", "codex", "claude", "copilot", "dsh") or local_model:
         answer = ""
         tool_calls_trace: list[dict] = []
         pending_tools = {}
@@ -2054,10 +2055,10 @@ def respond(
         raise HTTPException(400, '未知或不可用的主聊执行器')
     if provider == "dsh" and not (health := dsh_config.health()).available:
         raise HTTPException(400, health.detail)
-    if provider in ("agy", "codex", "claude", "dsh") and provider == selection()[0]:
+    if provider in ("agy", "codex", "claude", "copilot", "dsh") and provider == selection()[0]:
         validate_rules({"main": selection()})
     if (
-        provider in ("agy", "codex", "claude", "dsh")
+        provider in ("agy", "codex", "claude", "copilot", "dsh")
         and provider not in subtasks.routes()
         or provider == "deepseek"
         and not config.DEEPSEEK_API_KEY

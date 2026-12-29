@@ -175,10 +175,30 @@ def custom_codex_quotas() -> dict[str, dict]:
     return cards
 
 
+def copilot():
+    from backend.runtime import copilot_catalog
+    from backend.runtime.adapters import copilot as copilot_adapter
+
+    if not copilot_adapter.copilot_binary():
+        return {}
+    stats = copilot_catalog.read_usage_stats()
+    rings = []
+    if (credits := stats.get("ai_credits")) and credits > 0:
+        rings.append({"label": "AI Credits", "amount": f"{credits:g}"})
+    if (premium := stats.get("premium_requests")) and premium > 0:
+        rings.append({"label": "Premium", "amount": f"{premium:g}"})
+    return {
+        "source": "GitHub Copilot · ACP 本地订阅",
+        "rings": rings,
+        "usage": stats,
+    }
+
+
 def fetch(key):
     fn, configured = {
         "agy": (agy, config.AGY_BIN),
         "codex": (codex, config.CODEX_BIN),
+        "copilot": (copilot, config.COPILOT_BIN),
         "deepseek": (deepseek, config.DEEPSEEK_API_KEY),
     }[key]
     if not configured:
@@ -204,6 +224,7 @@ def fetch(key):
 _lock = Lock()
 _refreshing = False
 _QUOTA_SOURCES = ("agy", "codex", "deepseek")
+_SNAPSHOT_SOURCES = ("agy", "codex", "copilot", "deepseek")
 _cache = {}
 _generation = 0
 
@@ -218,7 +239,7 @@ def invalidate():
 
 def _probe_quotas():
     # ThreadPoolExecutor joins its workers at interpreter exit, even from a daemon.
-    probes = [(fetch, (key,)) for key in _QUOTA_SOURCES] + [(custom_codex_quotas, ())]
+    probes = [(fetch, (key,)) for key in _SNAPSHOT_SOURCES] + [(custom_codex_quotas, ())]
     results = []
     workers = []
 
@@ -239,7 +260,7 @@ def _probe_quotas():
         for worker in workers:
             worker.join()
     *sources, extras = results
-    data = dict(zip(_QUOTA_SOURCES, (result.result() for result in sources), strict=True))
+    data = dict(zip(_SNAPSHOT_SOURCES, (result.result() for result in sources), strict=True))
     data.update(extras.result())
     return data
 

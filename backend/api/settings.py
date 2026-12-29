@@ -149,6 +149,7 @@ class SettingsPatch(BaseModel):
     agy_model: str | None = None
     codex_model: str | None = None
     claude_model: str | None = None
+    copilot_model: str | None = None
     dsh_model: str | None = None
     context_rotate_max_tokens: int | None = Field(None, ge=4096)
     context_idle_rotate_hours: int | None = Field(None, ge=0, le=8760)
@@ -210,7 +211,7 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
                 or entry.descriptor.default_model or next((m.id for m in entry.models), 'default'))
     if provider == "deepseek":
         return override or settings.get("deepseek_model") or config.DEEPSEEK_MODEL
-    if provider in ("agy", "codex", "claude", "dsh"):
+    if provider in ("agy", "codex", "claude", "copilot", "dsh"):
         routes = subtasks.routes() if routes is None else routes
         return (
             override
@@ -325,7 +326,7 @@ def _update_settings(body, db):
         if "\x00" in model:
             raise HTTPException(400, "无效模型名称")
         patch["deepseek_model"] = model
-    for key in ("agy", "codex", "claude", "dsh"):
+    for key in ("agy", "codex", "claude", "copilot", "dsh"):
         value = getattr(body, key + "_model")
         if value is not None:
             validate_rules({"main": (key, value)})

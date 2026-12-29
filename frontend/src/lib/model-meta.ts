@@ -13,6 +13,7 @@ export type ProviderMeta = {
 
 export const PROVIDER_ORDER: ProviderKey[] = [
   "auto",
+  "copilot",
   "agy",
   "codex",
   "claude",
@@ -56,6 +57,15 @@ export const PROVIDER_META: Record<ProviderKey, ProviderMeta> = {
     color: "var(--brand-claude)",
     soft: "var(--brand-claude-soft)",
     track: "var(--brand-claude-track)",
+    multiModel: true,
+  },
+  copilot: {
+    key: "copilot",
+    name: "GitHub Copilot",
+    get tagline() { return tr("本机运行 · 原生 Copilot ACP 协议与实时纠偏"); },
+    color: "var(--brand-copilot)",
+    soft: "var(--brand-copilot-soft)",
+    track: "var(--brand-copilot-track)",
     multiModel: true,
   },
   dsh: {
@@ -143,6 +153,15 @@ export function formatModelDisplay(
 }
 
 function describeModel(provider: string, raw: string): ModelDisplay {
+  if (provider === "copilot" && raw === "auto") {
+    return {
+      title: tr("Copilot 自动路由"),
+      tier: tr("自动"),
+      tierTone: "default",
+      description: tr("由 GitHub Copilot 根据任务自动挑选最合适的模型"),
+      raw: "auto",
+    };
+  }
   if (!raw || raw === "default") {
     const pName =
       PROVIDER_META[provider as ProviderKey]?.name || provider.toUpperCase();
@@ -225,7 +244,7 @@ export function mainPluginModels(dynamic?: DynamicProviders, notices?: Record<st
 }
 
 export function subtaskProviders(dynamic?: DynamicProviders) {
-  return ["agy", "codex", "claude", "dsh", "deepseek", "ollama",
+  return ["agy", "codex", "claude", "copilot", "dsh", "deepseek", "ollama",
     ...Object.keys(dynamic || {}).filter(key => dynamic![key].capabilities.supports_subtasks)];
 }
 
@@ -241,7 +260,7 @@ export function quotaProviders(
   quotas: Record<string, { source: string; rings?: unknown[]; kind?: "extra" }> = {},
   providers: DynamicProviders = {},
 ) {
-  const keys = new Set(["agy", "codex", "claude", "dsh", "codex_provider", ...Object.keys(routes),
+  const keys = new Set(["agy", "codex", "claude", "copilot", "dsh", "codex_provider", ...Object.keys(routes),
     ...Object.keys(models), ...Object.keys(quotas), ...Object.keys(providers)]);
   return [...keys].filter(key => {
     if (["auto", "local", "ollama", "deepseek"].includes(key)) return false;

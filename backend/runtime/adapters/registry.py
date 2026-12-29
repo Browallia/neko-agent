@@ -10,6 +10,7 @@ from backend.runtime.adapters.agy import AgyAdapter
 from backend.runtime.adapters.base import RuntimeAdapter
 from backend.runtime.adapters.claude import ClaudeBareAdapter
 from backend.runtime.adapters.codex import CodexAppServerAdapter
+from backend.runtime.adapters.copilot import CopilotAcpAdapter
 from backend.runtime.adapters.dsh import DshAdapter
 from backend.runtime.adapters.openai_compat import OllamaAdapter, OpenAICompatAdapter
 from backend.runtime.provider_registry import registry
@@ -18,6 +19,7 @@ _ADAPTERS: dict[str, Any] = {
     "agy": AgyAdapter(),
     "codex": CodexAppServerAdapter(),
     "claude": ClaudeBareAdapter(),
+    "copilot": CopilotAcpAdapter(),
     "deepseek": OpenAICompatAdapter(),
     "dsh": DshAdapter(),
     "ollama": OllamaAdapter(),
@@ -67,12 +69,16 @@ def resolve_auto_provider(
     )
     if toml_runtime == "codex" and config.CODEX_BIN:
         return "codex"
+    if toml_runtime == "copilot" and _ADAPTERS["copilot"].is_configured():
+        return "copilot"
     if toml_runtime == "claude" and _ADAPTERS["claude"].is_configured():
         return "claude"
     if toml_runtime == "dsh" and _ADAPTERS["dsh"].is_configured():
         return "dsh"
     if config.CODEX_BIN:
         return "codex"
+    if _ADAPTERS["copilot"].is_configured():
+        return "copilot"
     if _ADAPTERS["claude"].is_configured():
         return "claude"
     if config.AGY_BIN:
