@@ -3,23 +3,25 @@
   <name>Neko Agent</name>
   <description>Neko Personal Agent single-process local backend (FastAPI + SQLite + PWA)</description>
   <executable>%NEKO_REPO%\.venv\Scripts\python.exe</executable>
-  <arguments>-m backend.ops.server_runner --host 0.0.0.0 --port 8000</arguments>
+  <startarguments>-m backend.ops.server_runner --host 0.0.0.0 --port 8000</startarguments>
+  <stopexecutable>%NEKO_REPO%\.venv\Scripts\python.exe</stopexecutable>
+  <stoparguments>-m backend.ops.server_ctl service-stop</stoparguments>
   <workingdirectory>%NEKO_REPO%</workingdirectory>
   <env name="PERSONAL_AGENT_HOME" value="%NEKO_DATA%" />
   <env name="PYTHONUTF8" value="1" />
-  <env name="NEKO_RESTART_MODE" value="standalone" />
+  <env name="NEKO_SERVICE_MANAGER" value="winsw" />
+  <env name="NEKO_RESTART_CMD" value="&quot;%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;Restart-Service -Name neko-agent -ErrorAction Stop&quot;" />
   <env name="NEKO_NO_BANNER" value="1" />
-  <!--
-    IMPORTANT for Windows Service mode: uncomment and set your Windows account so Neko can
-    access strict user-only NTFS ACL files under %NEKO_DATA% and GitHub Copilot CLI auth:
-    <serviceaccount>
-      <username>.\YourWindowsUsername</username>
-      <password>YourWindowsPassword</password>
-      <allowservicelogon>true</allowservicelogon>
-    </serviceaccount>
-  -->
+  <serviceaccount>
+    <username>%NEKO_SERVICE_USER%</username>
+    <!-- Remove the empty password element for WinSW 3 console prompting. -->
+    <password />
+    <prompt>console</prompt>
+    <allowservicelogon>true</allowservicelogon>
+  </serviceaccount>
+  <securityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCSWRPWP;;;%NEKO_SERVICE_SID%)</securityDescriptor>
   <startmode>Automatic</startmode>
-  <stoptimeout>20 sec</stoptimeout>
+  <stoptimeout>30 sec</stoptimeout>
   <onfailure action="restart" delay="3 sec" />
   <onfailure action="restart" delay="10 sec" />
   <resetfailure>1 hour</resetfailure>

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import os
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -685,6 +687,84 @@ def test_real_server_runner_startup_health_pair_and_graceful_stop(tmp_path):
             proc.wait(timeout=5)
 
 
+@windows
+def test_external_manager_restart_handoff_and_authenticated_service_stop(tmp_path):
+    """Act as the external manager, never allowing the helper to spawn its own server."""
+    import shlex
+    import socket
+
+    import httpx
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    home = tmp_path / "data"
+    signal = tmp_path / "restart requested"
+    env = {
+        **os.environ, "PERSONAL_AGENT_HOME": str(home), "NEKO_NO_BANNER": "1",
+        "NEKO_SERVICE_MANAGER": "winsw", "PYTHONUTF8": "1",
+        "NEKO_RESTART_CMD": shlex.join([
+            sys.executable, "-c", "import sys,pathlib; pathlib.Path(sys.argv[1]).touch()", str(signal),
+        ]),
+    }
+    for key in ("AGENT_TOKEN", "PERSONAL_AGENT_TOKEN", "AGENT_LAN", "NEKO_ROLLBACK_CMD"):
+        env.pop(key, None)
+    common = {"cwd": runtime.PROJECT_ROOT, "env": env, "stdin": subprocess.DEVNULL}
+    ctl = [sys.executable, "-m", "backend.ops.server_ctl"]
+    processes = []
+    registration = home / "runtime" / "server.json"
+
+    def start():
+        proc = subprocess.Popen([
+            sys.executable, "-m", "backend.ops.server_runner", "--host", "127.0.0.1",
+            "--port", str(port), "--timeout-graceful-shutdown", "5",
+        ], **common, stdout=subprocess.DEVNULL, **process_control.subprocess_isolation_kwargs())
+        processes.append(proc)
+        deadline = time.monotonic() + 20
+        with httpx.Client(timeout=1, trust_env=False) as client:
+            while time.monotonic() < deadline and proc.poll() is None:
+                if registration.is_file():
+                    record = runtime.read_json(registration)
+                    health = server_ctl.probe(client, record, home)
+                    if runtime.same_instance(health, record):
+                        assert record["policy"][0] == "hook" and record["managed_by"] == "external"
+                        assert process_control.is_same_or_descendant(record["pid"], proc.pid)
+                        return proc, record["pid"]
+                time.sleep(0.1)
+        pytest.fail(f"server failed to start: {proc.poll()}")
+
+    def stop(proc):
+        subprocess.run([*ctl, "service-stop"], **common, check=True, timeout=10)
+        assert proc.wait(timeout=10) == 0
+        assert not registration.exists()
+
+    try:
+        first, old_pid = start()
+        restart = subprocess.Popen(
+            [*ctl, "restart", "--wait-idle", "12", "--timeout", "20"], **common,
+            stdout=subprocess.PIPE, text=True,
+        )
+        processes.append(restart)
+        deadline = time.monotonic() + 20
+        while not signal.exists() and restart.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert signal.exists(), server_ctl.restart_status(home / "runtime")
+        assert first.poll() is None
+        stop(first)
+        replacement, new_pid = start()
+        output, _ = restart.communicate(timeout=25)
+        status = json.loads(output.splitlines()[-1])
+        assert restart.returncode == 0 and status["status"] == "verified", status
+        assert status["old_pid"] == old_pid != new_pid == status["new_pid"]
+        assert not (home / "runtime" / "restart.handoff.json").exists()
+        stop(replacement)
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                process_control.terminate_process_tree(proc.pid, force=True)
+                proc.wait(timeout=5)
+
+
 def test_create_private_temp_file_has_owner_only_acl_before_write(tmp_path):
     """P0 regression: private temp file must already have restricted ACL/mode at creation time."""
     fd, temp_path = fs_security.create_private_temp_file(tmp_path, prefix=".sec-")
@@ -713,16 +793,36 @@ def test_terminate_process_tree_falls_back_when_job_not_assigned(monkeypatch):
         job.close()
 
 
-def test_install_ps1_rejects_windows_path_traversal_and_reserved_names(tmp_path):
-    """P0 regression: Windows installer unpack() must reject drive letters, backslashes, and reserved names."""
-    import io
-    import tarfile
-
+def _windows_installer():
     ps1 = (runtime.PROJECT_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
     start = ps1.index("$script = @'\n") + len("$script = @'\n")
     end = ps1.index("\n'@\n\n$script | & $pythonCmd.Source")
     ns: dict = {}
     exec(compile(ps1[start:end], "install.ps1", "exec"), ns)
+    return ns
+
+
+def _powershell(command, *args, check=True):
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", command, *args],
+        env={
+            **os.environ, "PYTHONUTF8": "1", "PIP_NO_INDEX": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+        },
+        cwd=runtime.PROJECT_ROOT, text=True, encoding="utf-8", errors="replace",
+        capture_output=True, timeout=90, check=False,
+    )
+    if check:
+        assert result.returncode == 0, result.stderr
+    return result
+
+
+def test_install_ps1_rejects_windows_path_traversal_and_reserved_names(tmp_path):
+    """P0 regression: Windows installer unpack() must reject drive letters, backslashes, and reserved names."""
+    import io
+    import tarfile
+
+    ns = _windows_installer()
 
     for bad_name in ("C:/outside/evil.txt", r"..\outside\evil.txt", "sub/CON.txt", "sub/file.. "):
         buf = io.BytesIO()
@@ -736,6 +836,148 @@ def test_install_ps1_rejects_windows_path_traversal_and_reserved_names(tmp_path)
         dest.mkdir(exist_ok=True)
         with pytest.raises(ValueError, match="unsafe|escapes"):
             ns["unpack"](archive, dest)
+
+
+@pytest.fixture
+def short_install_root():
+    import tempfile
+
+    # Leave room for a 64-character dependency hash and pip packages on
+    # hosts without the Windows long-path policy enabled.
+    with tempfile.TemporaryDirectory(dir=runtime.PROJECT_ROOT, prefix="install & ") as folder:
+        yield Path(folder)
+
+
+@windows
+def test_powershell_offline_install_lock_and_interrupted_swap_recovery(tmp_path, short_install_root):
+    import hashlib
+    import io
+    import tarfile
+
+    ns = _windows_installer()
+    root = short_install_root
+    tag = "v1.0.0"
+    archive = tmp_path / f"neko-agent-{tag}.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        for name, content in (("start.ps1", b"exit 0"), ("requirements.txt", b"")):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(content)
+            tar.addfile(entry, io.BytesIO(content))
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    url = "https://release.example/" + archive.name
+    manifest = {
+        "schema_version": 1, "tag": tag, "version": tag[1:], "min_python": "3.11",
+        "deps_sha256": hashlib.sha256(b"").hexdigest(), "tarball_url": url, "sha256": digest,
+        "artifact": {"url": url, "size": archive.stat().st_size, "sha256": digest},
+    }
+    (tmp_path / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+    install = ["-File", r".\scripts\install.ps1", "-InstallDir", str(root), "-Archive", str(archive)]
+    with ns["install_lock"](root):
+        blocked = _powershell(*install, check=False)
+        assert blocked.returncode and "installation lock" in blocked.stderr
+        assert not (root / "releases").exists()
+    _powershell(*install)
+    current = root / "current"
+    slot = root / "releases" / tag
+    assert ns["_junction"](current) and current.resolve() == slot
+    python = current / ".venv" / "Scripts" / "python.exe"
+    subprocess.run([python, "-I", "-c", "import sys; assert sys.version_info >= (3,11)"], check=True, timeout=10)
+    current.rename(root / ".current.prev.42.interrupted")
+    # Recovery must happen at startup, even when the next archive is unusable.
+    failed = _powershell(*install[:-1], str(tmp_path / "missing.tar.gz"), check=False)
+    assert failed.returncode and current.resolve() == slot and python.is_file()
+    _powershell(*install)
+    assert (current / "start.ps1").is_file()
+    assert not list(root.glob(".current.prev.*"))
+
+
+@windows
+def test_slot_switch_validates_before_and_after_publish_and_rolls_back(tmp_path, monkeypatch):
+    ns = _windows_installer()
+    current = tmp_path / "current"
+    old, new = tmp_path / "old", tmp_path / "new"
+    for slot in (old, new):
+        (slot / ".venv" / "Scripts").mkdir(parents=True)
+        (slot / "start.ps1").touch()
+    (old / ".venv" / "Scripts" / "python.exe").touch()
+    ns["_switch_junction_safely"](current, old)
+    with pytest.raises(ValueError, match="Incomplete"):
+        ns["_switch_junction_safely"](current, new)
+    assert current.resolve() == old
+    (new / ".venv" / "Scripts" / "python.exe").touch()
+    usable = ns["_usable"]
+
+    def invalidate_published(path, link):
+        if path == current and current.resolve() == new:
+            backups = list(tmp_path.glob(".current.prev.*"))
+            assert len(backups) == 1 and backups[0].resolve() == old
+            return False
+        return usable(path, link)
+
+    monkeypatch.setitem(ns, "_usable", invalidate_published)
+    with pytest.raises(ValueError, match="verification failed"):
+        ns["_switch_junction_safely"](current, new)
+    assert current.resolve() == old
+    assert not list(tmp_path.glob(".current.*"))
+
+
+@windows
+def test_powershell_winsw_and_task_definitions(tmp_path, monkeypatch):
+    import _winapi
+
+    root = tmp_path / "A&B"
+    (root / ".venv").mkdir(parents=True)
+    _winapi.CreateJunction(str(Path(sys.executable).parent), str(root / ".venv" / "Scripts"))
+    monkeypatch.setenv("NEKO_TEST_ROOT", str(root))
+    script = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$root = $env:NEKO_TEST_ROOT
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$installer = '.\scripts\windows\install-service.ps1'
+$params = @{RepoRoot=$root; AgentHome=(Join-Path $root 'data & logs'); ServiceUser=$user}
+foreach ($bad in @('', 'LocalSystem', 'NT AUTHORITY\SYSTEM')) {
+    $refused = $false
+    try { & $installer -Manager winsw -RepoRoot $root -ServiceUser $bad | Out-Null }
+    catch { $refused = $true }
+    if (-not $refused) { throw 'Unsafe service account accepted' }
+}
+[xml]$service = & $installer -Manager winsw @params -BindHost 127.0.0.1 -Port 8111
+[xml]$task = & $installer -Manager startup-task @params -TaskXml
+$release = & .\scripts\install.ps1 -DryRun -InstallDir $root -Service winsw -ServiceUser $user
+if ($LASTEXITCODE -ne 0) { throw 'Installer dry run failed' }
+[xml]$example = ($release -join "`n").Substring(($release -join "`n").IndexOf('<service>'))
+foreach ($config in @($service, $example)) {
+    if ($config.service.serviceaccount.username -ne $user) { throw 'Wrong service account' }
+    $null = [Security.AccessControl.RawSecurityDescriptor]::new($config.service.securityDescriptor)
+}
+@{service=$service.OuterXml; example=$example.OuterXml; task=$task.Task.OuterXml} | ConvertTo-Json -Compress
+"""
+    result = _powershell("-Command", script, check=False)
+    assert result.returncode == 0, result.stderr
+    definitions = json.loads(result.stdout)
+    for key in ("service", "example"):
+        service = ET.fromstring(definitions[key])
+        assert "A&amp;B" in definitions[key]
+        assert service.findtext("serviceaccount/username")
+        assert service.find("serviceaccount/password") is not None
+        assert service.findtext("serviceaccount/allowservicelogon") == "true"
+        assert service.findtext("serviceaccount/prompt") == "console"
+        assert service.findtext("stoparguments") == "-m backend.ops.server_ctl service-stop"
+        assert service.findtext("executable") == service.findtext("stopexecutable")
+        env = {el.attrib["name"]: el.attrib["value"] for el in service.findall("env")}
+        assert env["NEKO_SERVICE_MANAGER"] == "winsw"
+        assert env.get("NEKO_RESTART_MODE") != "standalone"
+        monkeypatch.setenv("NEKO_RESTART_CMD", os.path.expandvars(env["NEKO_RESTART_CMD"]))
+        mode, argv = runtime.launch_policy(tmp_path)
+        assert mode == "hook" and Path(argv[0]).is_file()
+        assert argv[-1] == "Restart-Service -Name neko-agent -ErrorAction Stop"
+    task = ET.fromstring(definitions["task"])
+    assert task.find(".//{*}BootTrigger") is not None
+    assert task.findtext(".//{*}RestartOnFailure/{*}Count") == "255"
+    assert task.findtext(".//{*}RestartOnFailure/{*}Interval") == "PT1M"
+    assert task.findtext(".//{*}Principal/{*}LogonType") == "Password"
 
 
 def test_build_release_includes_windows_launch_scripts():

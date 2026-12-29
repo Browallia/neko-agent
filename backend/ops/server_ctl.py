@@ -297,6 +297,16 @@ async def handle_control(path, policy, reader, writer, app=None, *, control_secr
             if not enabled and (wake := drain_wake(app)) is not None:
                 wake()
             response = {"status": "ok"}
+        elif payload.get("action") == "service_stop":
+            # WinSW's stop executable runs for both Stop-Service and Restart-Service.
+            # A normal service stop has no restart transaction to authenticate it.
+            if not (
+                process_control.IS_WINDOWS and os.getenv("NEKO_SERVICE_MANAGER") == "winsw"
+                and policy[0] == "hook" and control_secret and on_stop is not None
+            ):
+                raise RestartError("not a WinSW-managed server")
+            stop = True
+            response = {"status": "stopping"}
         elif payload.get("action") == "stop":
             state = runtime.read_json(path / "restart_status.json")
             stop = (
@@ -987,6 +997,8 @@ def main():
     restart.add_argument("--force", action="store_true", help="skip waiting for idle")
     restart.add_argument("--force-kill", action="store_true", help="allow SIGKILL after a stop timeout")
     commands.add_parser("status")
+    if process_control.IS_WINDOWS:
+        commands.add_parser("service-stop", help="request a graceful WinSW service shutdown")
     doctor_cmd = commands.add_parser("doctor", help="run read-only system diagnostics")
     output = doctor_cmd.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", dest="as_json")
@@ -1047,6 +1059,12 @@ def main():
         if args.command == "status":
             reconcile_status(path)
             result = runtime.read_json(status_file)
+        elif args.command == "service-stop":
+            with runtime.private_config(path / "server.json") as source:
+                server = json.load(source) if source else None
+            if not runtime.has_identity(server) or not server.get("control_port"):
+                raise RestartError("missing WinSW server registration")
+            result = request(server, {"action": "service_stop"})
         elif args.command == "cancel":
             server = runtime.read_json(path / "server.json")
             result = request(server, {

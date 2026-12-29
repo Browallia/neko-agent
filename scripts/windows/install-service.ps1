@@ -5,7 +5,7 @@
 .DESCRIPTION
     Supports three unattended process hosts that survive Windows Update / power-loss reboots even
     when no desktop user has logged in:
-      - winsw        : Renders a WinSW XML service definition (recommended; automatic crash restarts).
+      - winsw        : Renders a WinSW 3 XML service definition. With -Apply, prompts at install.
       - nssm         : Renders NSSM CLI registration commands.
       - startup-task : Registers (or prints) a Windows Scheduled Task triggered AtStartup (runs
                        whether user is logged on or not, with automatic restart-on-failure).
@@ -16,33 +16,62 @@ param(
     [string]$Manager = 'winsw',
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path,
     [string]$AgentHome = (Join-Path $env:USERPROFILE '.myagent'),
+    [ValidatePattern('^[a-zA-Z0-9.:-]+$')]
     [string]$BindHost = '0.0.0.0',
+    [ValidateRange(1, 65535)]
     [int]$Port = 8000,
-    [string]$ServiceUser = "$env:USERDOMAIN\$env:USERNAME",
+    [string]$ServiceUser = '',
     [string]$TaskName = 'NekoAgentStartupService',
     [string]$OutputPath = '',
+    [switch]$TaskXml,
     [switch]$Apply
 )
 
 $ErrorActionPreference = 'Stop'
+$RepoRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepoRoot)
+$AgentHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AgentHome)
 $pythonExe = Join-Path $RepoRoot '.venv\Scripts\python.exe'
-if (-not (Test-Path $pythonExe)) {
+if (-not (Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
     throw "Virtual environment Python not found at $pythonExe. Create .venv first."
 }
 
 if ($Manager -eq 'winsw') {
-    $template = Get-Content -Raw -Path (Join-Path $PSScriptRoot 'neko-agent.winsw.xml')
-    $rendered = $template.Replace('%NEKO_REPO%', $RepoRoot).Replace('%NEKO_DATA%', $AgentHome)
-    $rendered = $rendered.Replace('--host 0.0.0.0 --port 8000', "--host $BindHost --port $Port")
-    if ($ServiceUser) {
-        $rendered = $rendered.Replace('.\YourWindowsUsername', $ServiceUser)
+    if ([string]::IsNullOrWhiteSpace($ServiceUser) -or $ServiceUser -match '(^|\\)(LocalSystem|SYSTEM)$') {
+        throw 'WinSW requires -ServiceUser DOMAIN\User (the owner of the data directory), never LocalSystem.'
+    }
+    $sid = ([Security.Principal.NTAccount]$ServiceUser).Translate([Security.Principal.SecurityIdentifier]).Value
+    if ($sid -eq 'S-1-5-18') { throw 'LocalSystem is not a supported service account.' }
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    $xml.Load((Join-Path $PSScriptRoot 'neko-agent.winsw.xml'))
+    $service = $xml.DocumentElement
+    $service.SelectSingleNode('executable').InnerText = $pythonExe
+    $service.SelectSingleNode('stopexecutable').InnerText = $pythonExe
+    $service.SelectSingleNode('startarguments').InnerText = "-m backend.ops.server_runner --host $BindHost --port $Port"
+    $service.SelectSingleNode('workingdirectory').InnerText = $RepoRoot
+    $service.SelectSingleNode("env[@name='PERSONAL_AGENT_HOME']").SetAttribute('value', $AgentHome)
+    $service.SelectSingleNode('logpath').InnerText = Join-Path $AgentHome 'logs'
+    $service.SelectSingleNode('serviceaccount/username').InnerText = $ServiceUser
+    $service.SelectSingleNode('securityDescriptor').InnerText = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCSWRPWP;;;$sid)"
+    if ($Apply) {
+        if (-not $OutputPath) { throw 'WinSW -Apply requires a persistent -OutputPath.' }
+        # WinSW 3 prompts only when the password element is absent, not empty.
+        $account = $service.SelectSingleNode('serviceaccount')
+        $account.RemoveChild($account.SelectSingleNode('password')) | Out-Null
     }
     if ($OutputPath) {
-        Set-Content -Path $OutputPath -Value $rendered -Encoding UTF8
+        $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+        $xml.Save($OutputPath)
         Write-Host "Wrote WinSW service config to $OutputPath"
-        Write-Host "Next (Administrator PowerShell): winsw install `"$OutputPath`" && winsw start `"$OutputPath`""
+        if ($Apply) {
+            & winsw.exe install $OutputPath --no-elevate
+            if ($LASTEXITCODE -ne 0) { throw "WinSW installation failed ($LASTEXITCODE)." }
+            Start-Service -Name $service.id -ErrorAction Stop
+        } else {
+            Write-Host 'Preview only: use -Apply in Administrator PowerShell for WinSW 3 password prompting.'
+        }
     } else {
-        Write-Output $rendered
+        Write-Output $xml.OuterXml
     }
 } elseif ($Manager -eq 'nssm') {
     $cmds = @(
@@ -60,25 +89,29 @@ if ($Manager -eq 'winsw') {
         Write-Output $cmds
     }
 } else {
+    if (-not $ServiceUser) { $ServiceUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name }
     $launcher = Join-Path $AgentHome 'start-neko-startup.ps1'
+    $homeLiteral = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($AgentHome)
+    $rootLiteral = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($RepoRoot)
+    $pythonLiteral = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($pythonExe)
     $launcherBody = @"
 # Auto-generated unattended launcher for Neko Agent (runs without desktop logon)
 `$ErrorActionPreference = 'Stop'
-`$env:PERSONAL_AGENT_HOME = '$AgentHome'
+`$env:PERSONAL_AGENT_HOME = '$homeLiteral'
 `$env:PYTHONUTF8 = '1'
 `$env:NEKO_RESTART_MODE = 'supervised'
 `$env:NEKO_NO_BANNER = '1'
-`$binDir = Join-Path '$AgentHome' 'bin'
+`$binDir = Join-Path `$env:PERSONAL_AGENT_HOME 'bin'
 if (Test-Path `$binDir) { `$env:PATH = "`$binDir;`$env:PATH" }
-Set-Location '$RepoRoot'
+Set-Location -LiteralPath '$rootLiteral'
 while (`$true) {
-    & '$pythonExe' -m backend.ops.server_runner --host $BindHost --port $Port
+    & '$pythonLiteral' -m backend.ops.server_runner --host $BindHost --port $Port
     `$code = `$LASTEXITCODE
     if (`$code -ne 0) {
         exit `$code
     }
     # Relaunch after a clean supervised restart when restart_status.json indicates an active handoff.
-    `$statusFile = Join-Path '$AgentHome' 'runtime\restart_status.json'
+    `$statusFile = Join-Path `$env:PERSONAL_AGENT_HOME 'runtime\restart_status.json'
     `$restarting = `$false
     if (Test-Path `$statusFile) {
         try {
@@ -92,23 +125,32 @@ while (`$true) {
     Start-Sleep -Seconds 1
 }
 "@
-    if ($Apply) {
-        New-Item -ItemType Directory -Force -Path $AgentHome | Out-Null
-        Set-Content -Path $launcher -Value $launcherBody -Encoding UTF8
+    if ($Apply -or $TaskXml) {
         $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcher`"" -WorkingDirectory $RepoRoot
         $trigger = New-ScheduledTaskTrigger -AtStartup
         $settings = New-ScheduledTaskSettingsSet `
             -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries `
             -StartWhenAvailable `
-            -RestartCount 999 `
+            -RestartCount 255 `
             -RestartInterval (New-TimeSpan -Minutes 1) `
             -ExecutionTimeLimit ([TimeSpan]::Zero) `
             -MultipleInstances IgnoreNew
         $principal = New-ScheduledTaskPrincipal -UserId $ServiceUser -LogonType Password -RunLevel Limited
+        $definition = New-ScheduledTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal
+        if ($TaskXml) {
+            Export-ScheduledTask -InputObject $definition
+            return
+        }
+        New-Item -ItemType Directory -Force -Path $AgentHome | Out-Null
+        Set-Content -LiteralPath $launcher -Value $launcherBody -Encoding UTF8
         Write-Host "Registering unattended AtStartup task '$TaskName' as $ServiceUser (Windows will prompt for account password)..."
         $cred = Get-Credential -UserName $ServiceUser -Message "Enter Windows password for unattended Neko startup task ($TaskName)"
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null
+        Register-ScheduledTask -TaskName $TaskName -InputObject $definition -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null
+        $registered = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        if ($registered.Settings.RestartCount -ne 255 -or $registered.Settings.RestartInterval -ne 'PT1M') {
+            throw 'Registered task restart settings did not match the request.'
+        }
         Write-Host "Registered scheduled task '$TaskName'. It now starts automatically on boot even at the lock screen."
     } else {
         $preview = @(

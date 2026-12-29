@@ -11,10 +11,12 @@ param(
     [string]$Archive,
     [switch]$DryRun,
     [ValidateSet('', 'winsw', 'nssm')]
-    [string]$Service = ''
+    [string]$Service = '',
+    [string]$ServiceUser = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$env:PYTHONUTF8 = '1'
 
 $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
 if (-not $pythonCmd) {
@@ -32,6 +34,14 @@ if ($Repo) { $pyArgs += @('--repo', $Repo) }
 if ($Archive) { $pyArgs += @('--archive', $Archive) }
 if ($DryRun) { $pyArgs += '--dry-run' }
 if ($Service) { $pyArgs += @('--service', $Service) }
+if ($Service -eq 'winsw') {
+    if ([string]::IsNullOrWhiteSpace($ServiceUser) -or $ServiceUser -match '(^|\\)(LocalSystem|SYSTEM)$') {
+        throw 'WinSW requires -ServiceUser DOMAIN\User (the owner of the data directory), never LocalSystem.'
+    }
+    $sid = ([Security.Principal.NTAccount]$ServiceUser).Translate([Security.Principal.SecurityIdentifier]).Value
+    if ($sid -eq 'S-1-5-18') { throw 'LocalSystem is not a supported service account.' }
+    $pyArgs += @('--service-user', $ServiceUser, '--service-sid', $sid)
+}
 
 $script = @'
 import argparse
@@ -39,14 +49,16 @@ import contextlib
 import hashlib
 import json
 import os
-import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
@@ -166,50 +178,101 @@ def unpack(archive: Path, destination: Path) -> None:
 
 
 def _create_junction(link: Path, target: Path) -> None:
-    """Create an NTFS directory junction safely via PowerShell env vars (no cmd.exe metacharacter parsing)."""
-    env = {**os.environ, "NEKO_J_LINK": str(link), "NEKO_J_TARGET": str(target)}
-    subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "New-Item -ItemType Junction -Path $env:NEKO_J_LINK -Target $env:NEKO_J_TARGET | Out-Null",
-        ],
-        check=True,
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    import _winapi
+
+    _winapi.CreateJunction(str(target), str(link))
 
 
-def _remove_dir_or_junction(path: Path) -> None:
-    if not path.exists() and not path.is_symlink():
-        return
+@contextlib.contextmanager
+def install_lock(root: Path):
+    import msvcrt
+
+    with (root / ".install.lock").open("a+b") as handle:
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise RuntimeError("Another installer holds the installation lock") from exc
+        try:
+            yield
+        finally:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _junction(path: Path) -> bool:
     try:
-        os.rmdir(path)  # Safely removes NTFS junctions without recursing into target
-    except OSError:
-        shutil.rmtree(path)
+        return path.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except FileNotFoundError:
+        return False
+
+
+def _usable(path: Path, link: Path) -> bool:
+    if link.name == "current":
+        if not (path / "start.ps1").is_file():
+            return False
+        path = path / ".venv"
+    return (path / "Scripts" / "python.exe").is_file()
+
+
+def _recover_junction(link: Path) -> None:
+    backups = list(link.parent.glob(f".{link.name}.prev.*"))
+    backups.append(link.with_name(f".{link.name}.prev"))  # Pre-lock installer.
+    valid = [p for p in backups if _junction(p) and _usable(p, link)]
+    if not valid:
+        return
+    if not _junction(link) or not _usable(link, link):
+        if _junction(link):
+            os.rmdir(link)
+        latest = max(valid, key=lambda p: p.lstat().st_mtime_ns)
+        latest.rename(link)
+        valid.remove(latest)
+    if not _junction(link) or not _usable(link, link):
+        raise ValueError(f"Could not restore a valid installation at {link}")
+    for old in valid:
+        os.rmdir(old)
+
+
+def recover_install(root: Path) -> None:
+    for slot in (root / "releases").glob("v*"):
+        if TAG.fullmatch(slot.name) and slot.is_dir() and not _junction(slot) and not slot.is_symlink():
+            _recover_junction(slot / ".venv")
+    _recover_junction(root / "current")
 
 
 def _switch_junction_safely(link: Path, target: Path) -> None:
-    """Backup-and-swap directory junction with automatic rollback on failure."""
-    backup = link.with_name(f".{link.name}.prev")
-    if backup.exists() or backup.is_symlink():
-        _remove_dir_or_junction(backup)
-    had_existing = link.exists() or link.is_symlink()
-    if had_existing:
-        link.rename(backup)
+    """Prepare and verify the new link before touching the live entry."""
+    if not _usable(target, link):
+        raise ValueError(f"Incomplete installation target: {target}")
+    had_existing = _junction(link)
+    if os.path.lexists(link) and not had_existing:
+        raise ValueError(f"Refusing to replace a non-junction: {link}")
+    resolved = target.resolve(strict=True)
+    if had_existing and link.resolve() == resolved and _usable(link, link):
+        return
+    suffix = f"{os.getpid()}.{secrets.token_hex(8)}"
+    candidate = link.with_name(f".{link.name}.next.{suffix}")
+    backup = link.with_name(f".{link.name}.prev.{suffix}")
+    _create_junction(candidate, resolved)
     try:
-        _create_junction(link, target)
-    except BaseException:
-        if had_existing and (backup.exists() or backup.is_symlink()):
-            with contextlib.suppress(OSError):
+        if not _junction(candidate) or candidate.resolve() != resolved or not _usable(candidate, link):
+            raise ValueError(f"Invalid candidate junction: {candidate}")
+        if had_existing:
+            link.rename(backup)
+        try:
+            candidate.rename(link)
+            if not _junction(link) or link.resolve() != resolved or not _usable(link, link):
+                raise ValueError(f"Installed Release verification failed: {link}")
+        except BaseException:
+            if _junction(link):
+                os.rmdir(link)
+            if had_existing:
                 backup.rename(link)
-        raise
-    if had_existing:
-        _remove_dir_or_junction(backup)
+            raise
+        if had_existing:
+            os.rmdir(backup)
+    finally:
+        if _junction(candidate):
+            os.rmdir(candidate)
 
 
 def prepare_venv(path: Path, requirements: Path) -> None:
@@ -230,24 +293,41 @@ def prepare_venv(path: Path, requirements: Path) -> None:
         raise
 
 
-def service_example(service: str, root: Path) -> None:
+def service_example(service: str, root: Path, user: str | None, sid: str | None) -> None:
     python = root / "current" / ".venv" / "Scripts" / "python.exe"
     workdir = root / "current"
     data = root / "data"
     if service == "winsw":
-        print(f"""<service>
-  <id>neko-agent</id>
-  <name>Neko Agent</name>
-  <description>Neko Personal Agent local service</description>
-  <executable>{python}</executable>
-  <arguments>-m backend.ops.server_runner --host 0.0.0.0 --port 8000</arguments>
-  <workingdirectory>{workdir}</workingdirectory>
-  <env name="PERSONAL_AGENT_HOME" value="{data}" />
-  <env name="NEKO_RESTART_MODE" value="standalone" />
-  <env name="NEKO_NO_BANNER" value="1" />
-  <onfailure action="restart" delay="3 sec" />
-  <log mode="roll-by-size"><sizeThreshold>10240</sizeThreshold><keepFiles>5</keepFiles></log>
-</service>""")
+        if not user or not sid or sid == "S-1-5-18":
+            raise ValueError("WinSW requires an explicit non-System service account")
+        xml = ET.Element("service")
+        for key, text in {
+            "id": "neko-agent", "name": "Neko Agent",
+            "executable": str(python),
+            "startarguments": "-m backend.ops.server_runner --host 0.0.0.0 --port 8000",
+            "stopexecutable": str(python), "stoparguments": "-m backend.ops.server_ctl service-stop",
+            "workingdirectory": str(workdir),
+            "securityDescriptor": f"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCSWRPWP;;;{sid})",
+            "stoptimeout": "30 sec", "logpath": str(data / "logs"),
+        }.items():
+            ET.SubElement(xml, key).text = text
+        for name, value in {
+            "PERSONAL_AGENT_HOME": str(data), "PYTHONUTF8": "1", "NEKO_NO_BANNER": "1",
+            "NEKO_SERVICE_MANAGER": "winsw",
+            "NEKO_RESTART_CMD": r'"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" '
+                                '-NoProfile -NonInteractive -Command "Restart-Service -Name neko-agent -ErrorAction Stop"',
+        }.items():
+            ET.SubElement(xml, "env", name=name, value=value)
+        account = ET.SubElement(xml, "serviceaccount")
+        ET.SubElement(account, "username").text = user
+        account.append(ET.Comment("Remove the empty password element for WinSW 3 console prompting."))
+        ET.SubElement(account, "password")
+        ET.SubElement(account, "prompt").text = "console"
+        ET.SubElement(account, "allowservicelogon").text = "true"
+        ET.SubElement(xml, "onfailure", action="restart", delay="3 sec")
+        ET.SubElement(xml, "log", mode="roll")
+        ET.indent(xml)
+        print(ET.tostring(xml, encoding="unicode"))
     elif service == "nssm":
         print(
             f'nssm install neko-agent "{python}" -m backend.ops.server_runner --host 0.0.0.0 --port 8000\n'
@@ -265,6 +345,8 @@ def main() -> None:
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--service", choices=("winsw", "nssm"))
+    parser.add_argument("--service-user")
+    parser.add_argument("--service-sid")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.exit(1, "Neko install requires Python 3.11 or newer.\n")
@@ -281,10 +363,11 @@ def main() -> None:
     if args.dry_run:
         print(f"Source: {args.archive or manifest_url}\nInstall directory: {root}\nStart: {launch}")
         if args.service:
-            service_example(args.service, root)
+            service_example(args.service, root, args.service_user, args.service_sid)
         return
     root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".install-", dir=root) as temp:
+    with install_lock(root), tempfile.TemporaryDirectory(prefix=".install-", dir=root) as temp:
+        recover_install(root)
         stage = Path(temp)
         if args.archive:
             manifest_path = args.archive.with_name("release-manifest.json")
@@ -314,6 +397,8 @@ def main() -> None:
         if not (staged / "start.ps1").is_file():
             raise ValueError("Release archive is missing Windows launch script start.ps1")
         requirements = staged / "requirements.txt"
+        if digest(requirements) != manifest["deps_sha256"]:
+            raise ValueError("Release dependency hash mismatch")
         venv = root / "venvs" / manifest["deps_sha256"]
         venv.parent.mkdir(parents=True, exist_ok=True)
         prepare_venv(venv, requirements)
@@ -323,11 +408,9 @@ def main() -> None:
         _switch_junction_safely(slot_venv, venv)
         current = root / "current"
         _switch_junction_safely(current, slot)
-        if not (current / "start.ps1").is_file() or not (current / ".venv" / "Scripts" / "python.exe").is_file():
-            raise ValueError("Installed Release verification failed: missing start.ps1 or .venv python")
     print(f"Installed Neko {tag}.\nStart: {launch}")
     if args.service:
-        service_example(args.service, root)
+        service_example(args.service, root, args.service_user, args.service_sid)
 
 
 if __name__ == "__main__":
