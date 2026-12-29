@@ -375,33 +375,15 @@ def invoke(owner, request_id, name, args, *, instruction=None):
     return result
 
 
-def remember_results(owner, results):
-    """Only plain, single-attempt receipts. Explicit waits and pipelines still run."""
-    try:
-        with storage.database() as db:
-            db.executemany(
-                """INSERT OR IGNORE INTO owned_calls(owner,request_id,fingerprint,response,created_at)
-                   SELECT owner,'seen:'||delivery_id,'result','1',strftime('%s','now')
-                   FROM owned_outbox WHERE owner=? AND instruction IS NULL
-                     AND status IN ('ready','queued','running')
-                     AND payload->>'kind'='task' AND json_array_length(payload,'$.items')=1
-                     AND payload->>'$.items[0].status'='done'
-                     AND payload->>'$.items[0].id'=? AND payload->>'$.items[0].attempt'=?""",
-                [(owner, tid, attempt) for tid, attempt in results],
-            )
-    except sqlite3.Error:
-        logger.warning("无法记录已读取的任务结果，保留原回执")
-
-
 def result_seen(owner, delivery_id):
-    # A retry can supersede an old attempt after the recipient has queued it.
+    # Only the recipient's durable acknowledgement or a superseded attempt
+    # retires a plain receipt. Ignore legacy seen: markers written on tool reads.
     with storage.database() as db:
         return db.execute(
-            """SELECT 1 FROM owned_calls WHERE owner=? AND request_id=?
-               AND fingerprint='result' AND response='1'
-               UNION ALL SELECT 1 FROM owned_outbox WHERE owner=? AND delivery_id=?
-               AND status='expired' AND instruction IS NULL AND json_array_length(payload,'$.items')=1""",
-            (owner, "seen:" + delivery_id, owner, delivery_id),
+            """SELECT 1 FROM owned_outbox WHERE owner=? AND delivery_id=?
+               AND status IN ('done','expired') AND instruction IS NULL
+               AND payload->>'kind' IN ('task','blocked') AND json_array_length(payload,'$.items')=1""",
+            (owner, delivery_id),
         ).fetchone() is not None
 
 

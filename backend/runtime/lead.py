@@ -10,7 +10,7 @@ from uuid import UUID, uuid5
 from fastapi import HTTPException
 from jsonschema import Draft202012Validator
 
-from backend.core import i18n, storage
+from backend.core import events, i18n, storage
 from backend.plugins.models import PluginError, is_package_ready
 from backend.runtime import budget_guard, session_input
 from backend.runtime.adapters.base import RunnerResult
@@ -106,10 +106,16 @@ class OwnerAccess:
         request_id = task.get("request_id")
         if not isinstance(request_id, str) or str(UUID(request_id)) != request_id.lower():
             raise ValueError("会话请求编号无效")
+        with events.activity("owner_turn", start_work=True) as admitted:
+            if not admitted or events.is_shutting_down():
+                # Only pre-execution refusal can be retried without replaying side effects.
+                return RunnerResult(None, error="宿主暂不接收新任务", meta={"deferred": True})
+            return await self._run(owner, request_id, executor, task, messages, progress, cancel, *args, **kwargs)
+
+    async def _run(self, owner, request_id, executor, task, messages, progress, cancel, *args, **kwargs):
         from backend.runtime import owned_tasks
 
-        # Check at execution time. A receipt can already be queued while its
-        # result is being read. Keep the normal inbox, hooks and acknowledgement.
+        # A tool read or a successful model response does not confirm delivery.
         if task.get("skip_seen_receipt") and await asyncio.to_thread(owned_tasks.result_seen, owner, request_id):
             return RunnerResult(text=None, meta={"receipt_seen": True})
         lead = LeadTurn(self, owner, UUID(request_id), cancel, task.get("workdir"))
@@ -186,8 +192,6 @@ class OwnerAccess:
                 thread = result.meta.get("thread_id")
                 if thread and (not session or thread == session):
                     self._last_rules[owner] = (thread, rules_hash)
-                if lead.read_results:
-                    await asyncio.to_thread(owned_tasks.remember_results, owner, lead.read_results)
             return result
         except budget_guard.BudgetExceeded as exc:
             return RunnerResult(text=None, error=str(exc))
@@ -219,7 +223,6 @@ class LeadTurn:
         )
         self.bindings = {}
         self.schemas = self._schemas()
-        self.read_results = set()
         self.steps = 0
         self.step_limit = None
 
@@ -384,16 +387,9 @@ class LeadTurn:
         self.check()
         result.pop("_ui_view", None)
         policy = result.pop("_output_policy", None) or tool_output_policy(name, args)
-        output = format_tool_output({
+        return format_tool_output({
             "ok": result.get("ok") is True, **mark_untrusted_external(result, source=name),
         }, policy)
-        if name == "get_subtask_result" and isinstance(output, dict) and output.get("ok"):
-            data = output.get("data")
-            item = data.get("subtask") if isinstance(data, dict) else None
-            if (isinstance(item, dict) and item.get("delivery_status") == "done"
-                    and item.get("execution_status") == "done" and item.get("result")):
-                self.read_results.add((item["id"], item["attempt"]))
-        return output
 
     def _invoke_task(self, key, name, args):
         from backend.runtime import owned_tasks
