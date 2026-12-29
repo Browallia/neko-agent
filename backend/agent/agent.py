@@ -171,7 +171,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                LIMIT 8""",
             (turn["id"],),
         ).fetchall()
-        known_tasks = {row["id"] for row in recent_tasks}
+        known_tasks = {row["id"] for row in recent_tasks}.union(envelope.resumable_ids)
         waiting_auth = any(
             subtasks.is_waiting_for_auth(row["status"], row["result"], row["error"], report_path=row["report_path"])
             for row in recent_tasks

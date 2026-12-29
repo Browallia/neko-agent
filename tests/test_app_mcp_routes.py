@@ -221,8 +221,8 @@ def test_native_core_catalog_is_fixed_across_unrelated_tool_intents(memory_trust
                 "INSERT INTO messages(content,reply,created_at,archived) VALUES ('之前的任务','',CURRENT_TIMESTAMP,0)"
             ).lastrowid
             db.execute(
-                """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,status)
-                   VALUES (?,'历史任务','测试','codex','default',CURRENT_TIMESTAMP,'done')""", (anchor,),
+                """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,status,native_session_id)
+                   VALUES (?,'历史任务','测试','codex','default',CURRENT_TIMESTAMP,'done','test-session')""", (anchor,),
             )
     for text in ("你好", "提醒我看预览图，然后记住我的格式偏好", "把对话归类到新空间，设置定时早报，再取消任务"):
         with storage.database() as db:

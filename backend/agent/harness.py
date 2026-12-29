@@ -9,11 +9,12 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from backend.agent import preferences
 from backend.core import i18n, storage
 from backend.knowledge import semantic_router, skills, topics, wiki_engine
-from backend.runtime import subtasks
+from backend.runtime import continuations, subtasks
 from backend.runtime.provider_registry import registry
 from backend.safety.secret_detector import redact_secrets
 
@@ -39,7 +40,7 @@ You are Neko, the user's personal assistant, running on their machine.
 
 CORE_RULES = """## Routing
 - Main chat: Q&A, to-dos/Echo, preferences, status or one read-only command. Native tools are read-only by default. 150–250 chars for routine replies.
-- Once scoped, immediately call `dispatch_subtask` for any code edit, repo write, build, test suite, review (`task_mode="review"`) or deep/multi-step web research (`task_mode="research"`), even if asked to do it here. For redesign, do at most 1–2 light checks then delegate `task_mode="design"` without proposing a patch.
+- For new work, once scoped, immediately call `dispatch_subtask` for any code edit, repo write, build, test suite, review (`task_mode="review"`) or deep/multi-step web research (`task_mode="research"`), even if asked to do it here. For redesign, do at most 1–2 light checks then delegate `task_mode="design"` without proposing a patch.
 - In research/design/review, `full_access` permits temporary files and browser use, not repo edits.
 - Continue via `depends_on`: same mode, runner/model and cwd (omit if previously omitted). Omit `fresh_session` unless needed.
 - Brief goals, symptoms, constraints, paths and deliverables, not methods.
@@ -74,6 +75,7 @@ class PromptEnvelope:
     scope: str = ""
     directives: str = ""
     ledger: str = ""
+    resumable_ids: tuple[int, ...] = ()
     directory: str = ""
     wiki_hits: tuple[tuple[str, str], ...] = ()
     wiki_index: str = ""
@@ -126,11 +128,13 @@ def build_shared_rules(*, can_delegate: bool, behavior: str | None = None) -> st
     ]
     if can_delegate:
         sections.append(
-            "Check brief facts directly. Delegate edits and deep investigations via `dispatch_subtask`. "
-            "For Git writes verify the repo root and local branch/full SHA, clarify ambiguity, and use `task_kind=code` "
-            "in the assigned isolated worktree (no uncommitted or dependency patches). "
-            "Use real task IDs. Steer via `send_subtask_message`; inspect via `get_subtask_result`. "
-            "Schedule authorized follow-up with `schedule_continuation` (use `all_succeeded` when required)."
+            "Delegate edits and deep investigations via `dispatch_subtask`. For Git writes verify repo root and "
+            "local branch/full SHA; clarify ambiguity. Use `task_kind=code` in the assigned isolated worktree; "
+            "no uncommitted or dependency patches. "
+            "Same PR re-review or task/investigation follow-up: prefer `send_subtask_message` to wake the original "
+            "session, or `dispatch_subtask(depends_on=[tid])` (same mode/cwd). If missing the ID, use `list_subtasks` "
+            "first; don't start fresh blindly. Pointers aren't authorization. Inspect via `get_subtask_result`; "
+            "chain authorized work with `schedule_continuation` (`all_succeeded` if gated)."
         )
     sections.append(BEHAVIOR_HEADING + "\n" + behavior)
     return "\n\n".join(sections)
@@ -200,8 +204,122 @@ def active_space_topic_pointers(
     return "## Active topics\n" + "\n".join(lines), titles
 
 
-def active_ledger(db: sqlite3.Connection, *, focused=False, before=None) -> str:
-    """Real-time SQL ground-truth ledger of open subtasks, pending decisions, todos, and due echoes."""
+_SLUG = r"[a-z0-9_-][a-z0-9_.-]*"
+_PR_REF = re.compile(rf"(?<![\w./-])((?:{_SLUG}/)?{_SLUG})?#([0-9]+)(?![\w/-])", re.ASCII)
+_PR_PATH = re.compile(rf"^/({_SLUG}/{_SLUG})/(?:pulls?|pull-requests|-/merge_requests|issues)/([0-9]+)(?:/|$)")
+_URL = re.compile(r"https?://[^\s<>`\"'，。；、！？”）]+", re.IGNORECASE)
+_WORD = re.compile(rf"(?<![a-z0-9_.-]){_SLUG}")
+_NAMED_REPO = re.compile(rf"(?:\brepo(?:sitory)?\s+|仓库\s*)({_SLUG})")
+_FOLLOWUP = re.compile(r"复审|复查|跟进|继续|调查|\b(?:review|recheck|follow[- ]up|continue)\b")
+
+
+def _entities(text):
+    refs = set()
+    hosts = set()
+    for match in _URL.finditer(text):
+        try:
+            url = urlsplit(match[0].rstrip(".,;:!?)]}"))
+            host = url.hostname
+        except ValueError:
+            continue
+        if pr := _PR_PATH.match(url.path.lower()):
+            refs.add((pr[1], pr[2]))
+        elif host:
+            hosts.add(host.removeprefix("www."))
+    plain = _URL.sub(" ", text.lower())
+    refs.update(_PR_REF.findall(plain))
+    return refs, hosts, plain
+
+
+def _resumable_rows(db, days, *, limit=-1, match_context=False):
+    fields = "s.id,s.title,s.status,s.task_mode,s.target_provider"
+    join = ""
+    if match_context:
+        fields += ",s.workdir,substr(s.prompt,1,2000) AS prompt,substr(m.content,1,2000) AS content,m.topic_id,a.topic_id AS anchor_topic_id"
+        join = """LEFT JOIN messages m ON m.id=s.message_id
+                  LEFT JOIN messages a ON a.id=s.anchor_message_id"""
+    terminal = sorted(continuations.TERMINAL)
+    marks = ",".join("?" for _ in terminal)
+    return db.execute(
+        f"""SELECT {fields} FROM subtasks s {join}
+           WHERE s.owner='main' AND s.local_analysis=0 AND s.status IN ({marks})
+             AND trim(coalesce(s.native_session_id,'')) != ''
+             AND julianday(coalesce(s.finished_at,s.created_at)) BETWEEN julianday('now', ?) AND julianday('now')
+           ORDER BY s.id DESC LIMIT ?""",
+        (*terminal, f"-{days} days", limit),
+    )
+
+
+def _resumable_line(label, rows):
+    prefix = f"- {label}: "
+    budget = (300 - len(prefix) - 2 * (len(rows) - 1)) // len(rows)
+    items = []
+    for row in rows:
+        mode = subtasks.safe_detail(row["task_mode"] or "execute")[:9]
+        provider = subtasks.safe_detail(row["target_provider"])[:12]
+        title = " ".join(subtasks.safe_detail(row["title"]).split()) if row["title"] else ""
+        item = f"#{row['id']}[{row['status']}/{mode}/{provider}] {title[:100]}"
+        items.append(item[:budget].rstrip())
+    return prefix + "; ".join(items)
+
+
+def _related_resumable(db, topic_id, request, recent_ids):
+    prs, hosts, plain = _entities(request)
+    words = {word.rstrip(".") for word in _WORD.findall(plain)}
+    repo_names = {word for word in words if "-" in word or "_" in word}
+    repo_names.update(name.rstrip(".") for name in _NAMED_REPO.findall(plain))
+    if _FOLLOWUP.search(plain):
+        repo_names.update(word for word in words if len(word) >= 3)
+    named_hosts = {word.removeprefix("www.") for word in words if "." in word}
+    if not (topic_id or prs or hosts or repo_names or named_hosts):
+        return []
+
+    matches = []
+    pr_repos: dict[str, set[str]] = {}
+    numbers = {num for _, num in prs}
+    for row in _resumable_rows(db, 7, match_context=True):
+        old_prs, old_hosts, old_plain = _entities("\n".join(
+            (row["title"], row["prompt"], row["content"] or ""),
+        ))
+        same_topic = bool(topic_id and topic_id in (row["topic_id"], row["anchor_topic_id"]))
+        if prs:
+            # Do not degrade an explicit PR target to a repository/domain match.
+            for old_repo, num in old_prs:
+                if old_repo and num in numbers:
+                    pr_repos.setdefault(num, set()).add(old_repo)
+            shared = {(repo, old_repo, num) for repo, num in prs for old_repo, old_num in old_prs
+                      if num == old_num and (not repo or repo == old_repo or (
+                          bool(old_repo) and ("/" not in repo or "/" not in old_repo)
+                          and repo.rsplit("/", 1)[-1] == old_repo.rsplit("/", 1)[-1]
+                      ))}
+            if shared or (same_topic and not old_prs):
+                matches.append((row, same_topic, shared))
+        else:
+            old_names = {word.rstrip(".") for word in _NAMED_REPO.findall(old_plain)}
+            cwd = (row["workdir"] or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+            old_repos = {repo.rsplit("/", 1)[-1] for repo, _ in old_prs if repo} | {cwd}
+            if same_topic or (hosts | named_hosts) & old_hosts or repo_names & (old_names | old_repos):
+                matches.append((row, same_topic, set()))
+
+    def unambiguous(repo, old_repo, num):
+        if repo == old_repo and "/" in repo:
+            return True
+        names = pr_repos.get(num, set()) | ({repo} if repo else set())
+        if repo:
+            names = {name for name in names if name.rsplit("/", 1)[-1] == repo.rsplit("/", 1)[-1]}
+        return (sum("/" in name for name in names) <= 1
+                and len({name.rsplit("/", 1)[-1] for name in names}) <= 1)
+
+    return [row for row, same_topic, shared in matches if row["id"] not in recent_ids
+            and (same_topic or not prs or any(unambiguous(*pr) for pr in shared))][:2]
+
+
+def active_ledger(db: sqlite3.Connection, *, focused=False, before=None, topic_id=None, request="") -> str:
+    """Real-time ground-truth ledger of current work and resumable subtasks."""
+    return _active_ledger(db, focused=focused, before=before, topic_id=topic_id, request=request)[0]
+
+
+def _active_ledger(db, *, focused=False, before=None, topic_id=None, request=""):
     sections: list[str] = []
 
     # Live pointers survive epoch changes. Never replay command previews or
@@ -245,6 +363,13 @@ def active_ledger(db: sqlite3.Connection, *, focused=False, before=None) -> str:
             items.append(f"#{s['id']}[{s['status']}/{s['target_provider']}] {s['title'][:40]}{tail}")
         sections.append("- Subtasks: " + "; ".join(items))
 
+    recent = list(_resumable_rows(db, 1, limit=5))
+    if recent:
+        sections.append(_resumable_line("Recent resumable", recent))
+    related = _related_resumable(db, topic_id, request, {row["id"] for row in recent})
+    if related:
+        sections.append(_resumable_line("Resumable on this topic or target", related))
+
     dec_rows = db.execute(
         """SELECT id, decision FROM messages
            WHERE decision IS NOT NULL AND decision LIKE '%"pending"%'
@@ -287,8 +412,9 @@ def active_ledger(db: sqlite3.Connection, *, focused=False, before=None) -> str:
         sections.append("- Upcoming reviews: " + "; ".join(echoes))
 
     if not sections:
-        return ""
-    return LEDGER_HEADING + "\n" + "\n".join(sections)
+        return "", ()
+    return (LEDGER_HEADING + "\n" + "\n".join(sections),
+            tuple(row["id"] for row in (*recent, *related)))
 
 
 def _relevant_wiki_hits(
@@ -372,7 +498,7 @@ def assemble_prompt(
         settings if settings is not None else storage.get_settings(db), accept_language, user_turn=user_turn,
     )]
     directory: list[str] = []
-    ledger = ""
+    resumable_ids = ()
     wiki_hits = ()
     wiki_index = ""
 
@@ -406,7 +532,15 @@ def assemble_prompt(
         )
         if topic_block:
             directory.append(topic_block)
-        ledger = active_ledger(db, focused=not broad, before=turn["id"])
+        topic_id = turn.get("topic_id")
+        if user_turn and not topic_id and turn.get("reply_to") and not turn.get("topic_locked"):
+            source = db.execute("SELECT topic_id FROM messages WHERE id=?", (turn["reply_to"],)).fetchone()
+            topic_id = source["topic_id"] if source else None
+        ledger, resumable_ids = _active_ledger(
+            db, focused=not broad, before=turn["id"],
+            topic_id=topic_id if user_turn else None,
+            request=(turn.get("_batch_request") or turn.get("content") or "") if user_turn else "",
+        )
         prev_row = db.execute(
             f"""SELECT content FROM messages
                WHERE id < ? AND callback_subtask_id IS NULL AND {storage.CONTEXT_TURN_FILTER}
@@ -435,6 +569,7 @@ def assemble_prompt(
         scope=scope,
         directives="\n".join(directives),
         ledger=ledger,
+        resumable_ids=resumable_ids,
         directory="\n".join(directory),
         wiki_hits=wiki_hits,
         wiki_index=wiki_index,
