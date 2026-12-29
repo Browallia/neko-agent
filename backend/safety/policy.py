@@ -485,9 +485,17 @@ def _is_system_critical_path(path: Path) -> bool:
 
 def _is_cache_or_tmp_path(path: Path, cwd: str | None = None) -> bool:
     """Return True if path is clearly a disposable temp or build-cache path."""
-    tmp_roots = (Path("/tmp").resolve(strict=False), Path("/var/tmp").resolve(strict=False))
     project_root = Path(config.PROJECT_ROOT).resolve(strict=False)
     cwd_path = Path(cwd).expanduser().resolve(strict=False) if cwd else project_root
+    anchors = [a for a in dict.fromkeys((path.anchor, cwd_path.anchor, project_root.anchor)) if a]
+    tmp_candidates = [
+        Path("/tmp").resolve(strict=False),
+        Path("/var/tmp").resolve(strict=False),
+    ]
+    for anchor in anchors:
+        tmp_candidates.append((Path(anchor) / "tmp").resolve(strict=False))
+        tmp_candidates.append((Path(anchor) / "var" / "tmp").resolve(strict=False))
+    tmp_roots = tuple(dict.fromkeys(tmp_candidates))
     if path in tmp_roots:
         return False
     if any(_is_under(path, root) for root in tmp_roots):
