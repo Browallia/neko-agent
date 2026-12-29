@@ -457,6 +457,23 @@ def local_now():
     return datetime.now().astimezone()
 
 
+def _has_main_completion_callback(db, c):
+    if (
+        c.source_kind != "subtask" or c.event_type != "subtask.completed"
+        or c.target_space is not None or c.target_topic_id is not None
+        or not (sid := _integer_id(c.subject_id))
+    ):
+        return False
+    # A result pointer alone isn't enough: it must point to this task's
+    # committed callback in the main chat, not an inline or space result.
+    return db.execute(
+        """SELECT 1 FROM subtasks s JOIN messages m
+           ON m.id=s.result_message_id AND m.callback_subtask_id=s.id
+           WHERE s.id=? AND s.owner='main' AND m.domain IS NULL AND m.topic_id IS NULL""",
+        (sid,),
+    ).fetchone() is not None
+
+
 def evaluate(db, c: Candidate, *, now=None, web_online=False) -> Decision:
     """Call under BEGIN IMMEDIATE. Caller owns the commit and any post-commit send."""
     now = now or local_now()
@@ -497,7 +514,7 @@ def evaluate(db, c: Candidate, *, now=None, web_online=False) -> Decision:
         (did - MAX_LOG_ROWS,),
     )
     mid = None
-    if disposition == "feed_silent":
+    if disposition == "feed_silent" and not _has_main_completion_callback(db, c):
         mid = _feed(db, c, did, now, reason)
         db.execute("UPDATE delivery_gate_log SET message_id=? WHERE id=?", (mid, did))
     elif disposition == "defer_morning":

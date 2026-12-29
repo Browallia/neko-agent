@@ -103,7 +103,7 @@ import { useEvents, type AppEvent } from "./hooks/use-events";
 import type { ChatSubmission, MessageAttachment, Quote, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
 import { useChatEvents } from "./chat/useChatEvents";
 import { guardFor, guardKey } from "./lib/proposal-ui";
-import { reconcile, applyChatEvent, chatCursorAfter, mergeHistoryTurns, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
+import { reconcile, applyChatEvent, chatCursorAfter, hasUserBubbleContent, mergeHistoryTurns, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
 import { appendAttachments, postChat, prepareImage } from "./lib/chat-input";
 import { RuntimeUsage } from "./components/runtime-usage";
 import { useConnections } from "./components/connections";
@@ -3648,7 +3648,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       {show && !t.attention_cards?.length && <time>{timestamp}</time>}
                       {!t.continuation_meta?.subtasks.length && isContinuation && <ContinuationBanner turn={t} />}
                       {t.attention_cards && <AttentionCards cards={t.attention_cards} timestamp={timestamp} />}
-                      {!isContinuation && !isCallback && !isUiCardOnly && (
+                      {!isContinuation && !isCallback && !isUiCardOnly && hasUserBubbleContent(t) && (
                         <div className="mine-row">
                           <div className="actions">
                             {quoteButton(t, "user")}

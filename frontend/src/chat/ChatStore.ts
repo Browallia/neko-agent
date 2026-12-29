@@ -10,6 +10,11 @@ export type ChatPage = {
   generating_status?: string;
 };
 
+export function hasUserBubbleContent(turn: Turn) {
+  return Boolean(turn.content.trim() ||
+    (!turn.system_record && (turn.attachments?.length ?? turn.attachment)));
+}
+
 export function showsReply(turn: Turn) {
   return turn.steer_status !== "queued" && turn.steer_status !== "merged"
     && (!turn.attention_cards?.length || Boolean(turn.reply || turn.decision || turn.reply_media?.length));

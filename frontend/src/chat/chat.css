@@ -5,7 +5,9 @@
   overflow-wrap: anywhere;
 }
 .plan-chain { margin-block: .6rem; }
-.plan-chain > summary { cursor: pointer; font-size: .88rem; }
+.plan-chain > summary { display: flex; align-items: center; gap: .35rem; cursor: pointer; font-size: .88rem; }
+.plan-chain-chevron { flex: none; width: 1em; height: 1em; }
+.plan-chain[open] > summary > .plan-chain-chevron { transform: rotate(90deg); }
 .plan-drawer { max-height: 55dvh; overflow: auto; }
 .proposal-row > small { display: block; margin-block: .4rem; }
 @media (max-width: 480px) {

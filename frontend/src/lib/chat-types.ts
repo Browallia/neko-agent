@@ -413,6 +413,7 @@ export type Turn = {
   reply: string;
   created_at: string;
   archived: number;
+  system_record?: number;
   filed: number;
   is_task: number;
   task_status?: "todo" | "done" | null;

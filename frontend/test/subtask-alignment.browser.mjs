@@ -54,6 +54,8 @@ for (const engine of [chromium, webkit]) {
           near((await bounds(rail.locator(".subtask-title"))).x, (await bounds(rail.locator(".subtask-meta"))).x, "text column");
         }
         for (const id of [1, 2]) {
+          const plan = page.locator(`#turn${id} .plan-chain > summary`);
+          await plan.click();
           const footer = page.locator(`#turn${id} .callback-delivery`);
           const summary = footer.locator("summary");
           // Read each row in one layout snapshot; expanding details can scroll the chat.
@@ -74,6 +76,7 @@ for (const engine of [chromium, webkit]) {
           assert.ok(await footer.evaluate(el => el.querySelector(".callback-execution").getBoundingClientRect().top
             >= el.querySelector("details").getBoundingClientRect().bottom));
           await summary.click();
+          await plan.click();
         }
         const banner = page.getByRole("region", { name: "界面更新" });
         const [notice, text, refresh] = await Promise.all([banner, banner.getByRole("status"), banner.getByRole("button")].map(bounds));

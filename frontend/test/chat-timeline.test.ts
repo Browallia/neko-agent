@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ReplyMedia, Turn } from "../src/lib/chat-types.ts";
-import { applyChatEvent, mergeHistoryTurns } from "../src/lib/chat-timeline.ts";
+import { applyChatEvent, hasUserBubbleContent, mergeHistoryTurns } from "../src/lib/chat-timeline.ts";
 import { mergeMessageUpdate, mergeTurn } from "../src/lib/message-update.ts";
 
 const item = (id: string): ReplyMedia => ({
@@ -10,6 +10,16 @@ const item = (id: string): ReplyMedia => ({
 const turn = (id: number, status: Turn["steer_status"]) => ({
   id, content: "预览图", reply: "", steer_status: status, created_at: "", archived: 0, filed: 0,
 }) as Turn;
+
+test("an empty system record has no user bubble, but attachment-only user turns do", () => {
+  const empty = { ...turn(1, undefined), content: "", attachment: null };
+  assert.equal(hasUserBubbleContent({ ...empty, system_record: 1 }), false);
+  assert.equal(hasUserBubbleContent({ ...empty, content: " \n " }), false);
+  assert.equal(hasUserBubbleContent({ ...empty, attachment: "legacy.txt", system_record: 1 }), false);
+  assert.equal(hasUserBubbleContent({ ...empty, attachment: "legacy.txt" }), true);
+  assert.equal(hasUserBubbleContent({ ...empty, attachments: [{ name: "notes.txt", mime: "text/plain" }] }), true);
+  assert.equal(hasUserBubbleContent(turn(2, undefined)), true);
+});
 
 test("live reply images deduplicate, move on steer and converge with the final snapshot", () => {
   const a = item("img_a");

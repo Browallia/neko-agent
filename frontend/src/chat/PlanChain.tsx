@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ChevronRight } from "lucide-react";
 import { tr } from "../i18n/index.ts";
 import type { ContinuationMeta, Turn } from "../lib/chat-types";
 import { ResumeLink, taskRole } from "../components/task-lineage";
@@ -129,8 +130,11 @@ export function PlanChain({ turn, children, nodes, onDraft }: {
   const phase = plan?.status === "failed" ? tr("未完成") : plan?.status === "cancelled" ? tr("已停止")
     : plan?.completed_at ? tr("计划已完成") : tr("计划执行中");
   return <details className="plan-chain" data-plan={plan?.plan_id}>
-    <summary>{plan ? tr("计划 #{0} · {1} · 查看 {2} 项执行详情", plan.plan_id, phase, nodes?.length ?? plan.subtasks.length)
-      : [tr("协作时间线"), current && `#${current.id} ${taskRole(current.task_mode)} · ${boardStatusLabels[current.status]}`].filter(Boolean).join(" · ")}</summary>
+    <summary>
+      <ChevronRight className="plan-chain-chevron" aria-hidden="true" />
+      <span>{plan ? tr("计划 #{0} · {1} · 查看 {2} 项执行详情", plan.plan_id, phase, nodes?.length ?? plan.subtasks.length)
+        : [tr("协作时间线 · {0} 步", nodes?.length ?? 0), current && `#${current.id} ${taskRole(current.task_mode)} · ${boardStatusLabels[current.status]}`].filter(Boolean).join(" · ")}</span>
+    </summary>
     <div className="plan-drawer">
       {!!nodes?.length && <Timeline nodes={nodes} onDraft={onDraft} />}
       {children}

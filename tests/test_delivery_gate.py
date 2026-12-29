@@ -481,7 +481,7 @@ def test_terminal_approval_and_clock_expiry_are_stale(db_root, status):
             assert gate._stale(db, "approval", sid, now=at(8))
 
 
-def _subtask_callback(db, *, status="done"):
+def _subtask_callback(db, *, status="done", write_callback=True):
     msg = db.execute(
         "INSERT INTO messages(content,reply,created_at,archived) VALUES ('work','',?,0)",
         (at(1).isoformat(),),
@@ -491,12 +491,48 @@ def _subtask_callback(db, *, status="done"):
            VALUES (?,'Review rollout','','codex','gpt',?,?)""",
         (msg, at(1).isoformat(), status),
     ).lastrowid
+    if not write_callback:
+        return tid, None
     mid = db.execute(
         "INSERT INTO messages(content,reply,created_at,callback_subtask_id,archived) VALUES ('','',?,?,0)",
         (at(2).isoformat(), tid),
     ).lastrowid
     db.execute("UPDATE subtasks SET result_message_id=? WHERE id=?", (mid, tid))
     return tid, mid
+
+
+@pytest.mark.parametrize(("source", "web_online", "feed"), [
+    ("callback", True, False),
+    ("callback", False, False),
+    ("missing_callback", True, True),
+    ("inline_result", True, True),
+    ("custom_watch", True, True),
+    ("plugin", True, True),
+])
+def test_subtask_completion_reuses_existing_main_callback(db_root, source, web_online, feed):
+    with storage.database() as db:
+        tid, mid = _subtask_callback(db, write_callback=source != "missing_callback")
+        db.execute("UPDATE messages SET created_at=? WHERE content='work'", (at(12).isoformat(),))
+        if source == "inline_result":
+            db.execute("UPDATE messages SET callback_subtask_id=NULL WHERE id=?", (mid,))
+        before = db.execute("SELECT count(*) FROM messages").fetchone()[0]
+    message = NotificationMessage("Task completed", "Result ready")
+    if source == "custom_watch":
+        c = candidate(source_kind=source, subject_id=tid)
+    elif source == "plugin":
+        c = gate.from_channel(message, data={"subtask_id": tid})
+    else:
+        c = gate.from_channel(message, event="subtask.completed", data={"subtask_id": tid, "attempt": 1})
+    decision = gate.admit(c, web_online=web_online)
+    assert (decision.disposition, decision.reason) == (
+        ("feed_silent", "user_active_in_web") if web_online else ("push_now", "admitted")
+    )
+    assert (decision.message_id is not None) == feed
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == before + feed
+        assert tuple(db.execute(
+            "SELECT disposition,reason,message_id FROM delivery_gate_log WHERE id=?", (decision.id,),
+        ).fetchone()) == (decision.disposition, decision.reason, decision.message_id)
 
 
 def test_async_subtask_decision_attachment_reconciles_assembly_and_history(db_root, monkeypatch):

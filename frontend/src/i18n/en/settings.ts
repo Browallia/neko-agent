@@ -313,6 +313,7 @@ export default {
   "查看原任务 #{0}": "View original task #{0}",
   "阶段 {0}/{1}": "Stage {0}/{1}",
   "协作时间线": "Collaboration timeline",
+  "协作时间线 · {0} 步": "Collaboration timeline · {0} steps",
   "追发给原施工模型": "Continue with original implementer",
   "发起独立评审": "Request independent review",
   "请基于 #{0} 的交付结果，新开独立会话进行只读评审。": "Start a fresh, independent session to review the results of #{0} without making changes.",

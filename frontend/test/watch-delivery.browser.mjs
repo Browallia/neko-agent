@@ -29,7 +29,7 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await server?.close(); });
 
-async function open(t, { width, height, colorScheme, existingWatch = false, briefing, approvals = [], locale = "zh-CN" }) {
+async function open(t, { width, height, colorScheme, existingWatch = false, briefing, approvals = [], locale = "zh-CN", extraMessages = [] }) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1,
     colorScheme, reducedMotion: "reduce", hasTouch: width === 390 });
   page.setDefaultTimeout(8000);
@@ -48,7 +48,7 @@ async function open(t, { width, height, colorScheme, existingWatch = false, brie
   const messages = [{ id: 1, content: "", reply: "", created_at: now, morning_briefing: briefing ?? { date: now.slice(0, 10), sections: [{
     kind: "watch_digest", overflow_count: 0, items: [{ source_kind: "custom_watch", title: "咖啡豆补货", summary: "浅烘焙重新到货", occurrence_count: 2 }],
   }] } }, { id: 2, content: "", reply: "新书到馆", created_at: now,
-    delivery_event: { source_kind: "custom_watch", title: "新书到馆", summary: "新增两本书" } }];
+    delivery_event: { source_kind: "custom_watch", title: "新书到馆", summary: "新增两本书" } }, ...extraMessages];
   const routines = [{ id: 1, kind: "morning", at: "09:00", enabled: 1, last_run: null, result: "" }];
   const settings = { ui_locale: locale, context_rotate_max_tokens: "", context_idle_rotate_hours: "4", delivery_gate_enabled: "true", delivery_quiet_enabled: "true", delivery_quiet_start: "23:00", delivery_quiet_end: "08:00",
     budget_preset: "balanced", budget_daily_tokens: "120000000", budget_daily_runs: "900", budget_dreaming_tokens: "4500000", budget_dreaming_calls: "90",
@@ -138,6 +138,32 @@ async function open(t, { width, height, colorScheme, existingWatch = false, brie
   await page.locator(`html[data-resolved-theme="${colorScheme}"]`).waitFor();
   return { page, calls, sendNotice, removeExternally, resolveBriefing };
 }
+
+test("main chat keeps the notice reply without an empty user bubble and discloses the completed timeline", async t => {
+  const created_at = new Date().toISOString();
+  const { page } = await open(t, { width: 390, height: 844, colorScheme: "dark", extraMessages: [
+    { id: 3, created_at, content: "", reply: "Finished", system_record: 1, pipeline_nodes: {
+      11: { id: 11, title: "Prepare", status: "done", task_mode: "execute" },
+      12: { id: 12, title: "Review", status: "done", task_mode: "review" },
+    } },
+    { id: 4, created_at, content: "", reply: "Received", attachments: [{ id: 1, name: "notes.txt", mime: "text/plain" }] },
+  ] });
+  const notice = page.locator("#turn3");
+  await notice.getByText("Finished", { exact: true }).waitFor();
+  assert.equal(await notice.locator(".mine-row").count(), 0);
+  await page.locator("#turn4 .mine-row").getByText("notes.txt").waitFor();
+  const summary = notice.locator(".plan-chain > summary");
+  assert.equal(await summary.textContent(), "协作时间线 · 2 步");
+  const chevron = summary.locator("svg.plan-chain-chevron");
+  const transform = () => chevron.evaluate(el => getComputedStyle(el).transform);
+  assert.equal(await transform(), "none");
+  await summary.click();
+  await notice.locator(".relay-flow").getByText("Review", { exact: true }).waitFor();
+  assert.equal(await transform(), "matrix(0, 1, -1, 0, 0, 0)");
+  await summary.click();
+  await notice.locator(".relay-flow").waitFor({ state: "hidden" });
+  assert.equal(await transform(), "none");
+});
 
 async function openPanel(page, name) {
   const menu = page.getByRole("button", { name: "打开侧边栏" });
