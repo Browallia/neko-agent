@@ -165,6 +165,8 @@ python -m venv .venv
 
 `-Apply` 通过 WinSW 交互提示输入密码并启动服务；不加该参数时仅生成带空密码占位符的 XML 预览。请勿提交密码。`Restart-Service neko-agent` 和 `Stop-Service neko-agent` 均通过鉴权控制通道平滑停服，由服务管理器接管下一实例。也可用 `-Manager startup-task -TaskXml` 预览开机任务，或用 `-Apply` 按提示注册。
 
+`-Manager nssm` 和 `scripts\install.ps1 -Service nssm` 仅预览命令。同样须用 `-ServiceUser` 指定非 SYSTEM 账户，将源码或安装目录的写权限限制为该账户和管理员，并在本机替换密码占位符。仅在成功设置 `ObjectName` 后启动服务。
+
 ### 方式 1：Release 一键安装（推荐，无需 Node.js）
 
 需要 Python `3.11+`（含带 `pip` 的 `venv`，或已安装 `virtualenv`）、Bash 与 `curl`：

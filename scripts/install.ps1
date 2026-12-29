@@ -33,14 +33,14 @@ if ($InstallDir) { $pyArgs += @('--install-dir', $InstallDir) }
 if ($Repo) { $pyArgs += @('--repo', $Repo) }
 if ($Archive) { $pyArgs += @('--archive', $Archive) }
 if ($DryRun) { $pyArgs += '--dry-run' }
-if ($Service) { $pyArgs += @('--service', $Service) }
-if ($Service -eq 'winsw') {
-    if ([string]::IsNullOrWhiteSpace($ServiceUser) -or $ServiceUser -match '(^|\\)(LocalSystem|SYSTEM)$') {
-        throw 'WinSW requires -ServiceUser DOMAIN\User (the owner of the data directory), never LocalSystem.'
+if ($Service) {
+    if ([string]::IsNullOrWhiteSpace($ServiceUser) -or $ServiceUser -match '(^|\\)(LocalSystem|SYSTEM)$' -or
+        $ServiceUser -eq 'S-1-5-18') {
+        throw 'WinSW and NSSM require -ServiceUser DOMAIN\User (the owner of the data directory), never LocalSystem.'
     }
     $sid = ([Security.Principal.NTAccount]$ServiceUser).Translate([Security.Principal.SecurityIdentifier]).Value
     if ($sid -eq 'S-1-5-18') { throw 'LocalSystem is not a supported service account.' }
-    $pyArgs += @('--service-user', $ServiceUser, '--service-sid', $sid)
+    $pyArgs += @('--service', $Service.ToLowerInvariant(), '--service-user', $ServiceUser, '--service-sid', $sid)
 }
 
 $script = @'
@@ -297,9 +297,11 @@ def service_example(service: str, root: Path, user: str | None, sid: str | None)
     python = root / "current" / ".venv" / "Scripts" / "python.exe"
     workdir = root / "current"
     data = root / "data"
+    if not user or not user.strip() or not sid or sid == "S-1-5-18" or re.search(
+        r"(^|\\)(LocalSystem|SYSTEM|S-1-5-18)$", user.strip(), re.IGNORECASE,
+    ):
+        raise ValueError("WinSW and NSSM require an explicit non-System service account")
     if service == "winsw":
-        if not user or not sid or sid == "S-1-5-18":
-            raise ValueError("WinSW requires an explicit non-System service account")
         xml = ET.Element("service")
         for key, text in {
             "id": "neko-agent", "name": "Neko Agent",
@@ -331,7 +333,11 @@ def service_example(service: str, root: Path, user: str | None, sid: str | None)
         print(ET.tostring(xml, encoding="unicode"))
     elif service == "nssm":
         print(
+            '# Preview only. Never use LocalSystem. Restrict installation write access to the service account and Administrators.\n'
             f'nssm install neko-agent "{python}" -m backend.ops.server_runner --host 0.0.0.0 --port 8000\n'
+            'if ($LASTEXITCODE) { throw "NSSM installation failed." }\n'
+            f'nssm set neko-agent ObjectName "{user}" "<REPLACE_WITH_SERVICE_PASSWORD>"\n'
+            'if ($LASTEXITCODE) { throw "Account setup failed. Remove the incomplete service before reboot." }\n'
             f'nssm set neko-agent AppDirectory "{workdir}"\n'
             f'nssm set neko-agent AppEnvironmentExtra "PERSONAL_AGENT_HOME={data}" "NEKO_RESTART_MODE=supervised" "NEKO_NO_BANNER=1"\n'
             f'nssm start neko-agent'

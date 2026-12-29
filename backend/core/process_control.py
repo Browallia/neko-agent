@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -170,8 +171,8 @@ def subprocess_isolation_kwargs(*, detached: bool = False, suspended: bool = Fal
     return {"start_new_session": True}
 
 
-def resume_process(pid: int) -> None:
-    """Resume only a newly created suspended process; Popen closed its primary thread handle."""
+def resume_process(pid: int, *, can_resume: Callable[[], bool] | None = None) -> bool:
+    """Find the suspended primary thread (Popen closed its handle) and check liveness just before resume."""
     if not IS_WINDOWS:
         raise NotImplementedError
     snapshot = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
@@ -195,8 +196,13 @@ def resume_process(pid: int) -> None:
     if not thread:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        if _kernel32.GetProcessIdOfThread(thread) != pid or _kernel32.ResumeThread(thread) != 1:
+        if _kernel32.GetProcessIdOfThread(thread) != pid:
+            raise OSError("Cannot identify suspended primary thread")
+        if can_resume is not None and not can_resume():
+            return False
+        if _kernel32.ResumeThread(thread) != 1:
             raise OSError("Cannot resume suspended primary thread")
+        return True
     finally:
         _kernel32.CloseHandle(thread)
 
@@ -263,11 +269,11 @@ class ProcessJob:
         finally:
             _kernel32.CloseHandle(proc)
 
-    def start_suspended(self, pid: int) -> None:
-        """Bind before executing any child code. The caller must reap on failure."""
+    def start_suspended(self, pid: int, *, can_resume: Callable[[], bool] | None = None) -> bool:
+        """Bind before executing child code. The caller must reap on error or a vetoed resume."""
         if not self.assign(pid):
             raise OSError("Cannot assign suspended process to Windows job")
-        resume_process(pid)
+        return resume_process(pid, can_resume=can_resume)
 
     def process_ids(self) -> set[int]:
         """Include descendants such as the interpreter started by a venv launcher."""

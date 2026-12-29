@@ -546,6 +546,37 @@ def test_failed_job_assignment_never_runs_child_and_reaps_unassigned_tree(tmp_pa
 
 
 @windows
+@pytest.mark.parametrize("already_closed", [True, False], ids=["before-launch", "before-resume"])
+def test_watchdog_never_runs_child_after_eof_with_delayed_reader(monkeypatch, already_closed):
+    from backend.plugins import _service_watchdog as watchdog
+
+    # The stdin reader gets no CPU time during startup. Only the synchronous
+    # probes can see that the host closed its end of the real pipe.
+    monkeypatch.setattr(watchdog.threading.Thread, "start", lambda self: None)
+    monkeypatch.setattr(process_control._kernel32, "ResumeThread", lambda _: pytest.fail("resumed after EOF"))
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as stdin, os.fdopen(writer, "wb") as host:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        pids = []
+        if already_closed:
+            host.close()
+            monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("launched after EOF"))
+        else:
+            owner = process_control._kernel32.GetProcessIdOfThread
+
+            def close_during_thread_lookup(thread):
+                pid = owner(thread)
+                pids.append(pid)
+                host.close()
+                return pid
+
+            monkeypatch.setattr(process_control._kernel32, "GetProcessIdOfThread", close_during_thread_lookup)
+        assert watchdog.main([sys.executable, "-c", "pass"]) == 0
+        if not already_closed:
+            assert len(pids) == 1 and not process_control.process_alive(pids[0])
+
+
+@windows
 def test_watchdog_assignment_failure_reaps_suspended_child(tmp_path):
     code = """
 import sys
@@ -978,6 +1009,39 @@ def test_slot_switch_validates_before_and_after_publish_and_rolls_back(tmp_path,
 
 
 @windows
+def test_powershell_nssm_previews_require_non_system_account(tmp_path, monkeypatch):
+    python = tmp_path / ".venv" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    monkeypatch.setenv("NEKO_TEST_ROOT", str(tmp_path))
+    script = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$root = $env:NEKO_TEST_ROOT
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$source = { param($account) & .\scripts\windows\install-service.ps1 -Manager nssm -RepoRoot $root -ServiceUser $account }
+$release = { param($account) & .\scripts\install.ps1 -DryRun -InstallDir $root -Service nssm -ServiceUser $account }
+foreach ($preview in @($source, $release)) {
+    foreach ($bad in @('', '  ', 'LocalSystem', 'SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18')) {
+        try { & $preview $bad | Out-Null }
+        catch {
+            if ($_.Exception.Message -notmatch 'LocalSystem') { throw }
+            continue
+        }
+        throw "Unsafe NSSM service account accepted: '$bad'"
+    }
+}
+@{user=$user; source=(& $source $user); release=((& $release $user) -join "`n")} | ConvertTo-Json -Compress
+"""
+    previews = json.loads(_powershell("-Command", script).stdout)
+    account = f'nssm set neko-agent ObjectName "{previews["user"]}" "<REPLACE_WITH_SERVICE_PASSWORD>"'
+    for key in ("source", "release"):
+        commands = previews[key].splitlines()
+        assert [line for line in commands if " ObjectName " in line] == [account]
+        assert commands.index(account) < commands.index("nssm start neko-agent")
+
+
+@windows
 def test_powershell_winsw_and_task_definitions(tmp_path, monkeypatch):
     import _winapi
 
@@ -1181,9 +1245,8 @@ def test_server_ctl_handoff_active_tracks_live_helper_identity(tmp_path):
 
 def test_service_supervisor_windows_start_stop_and_abrupt_host_exit(tmp_path):
     """Real Windows ServiceSupervisor test: piped start, clean stop, and abrupt host exit reap full process tree."""
-    import json
-
     from backend.plugins.daemon import ServiceSupervisor
+    from backend.runtime.adapters.process import managed_process
 
     if not fs_security.IS_WINDOWS:
         pytest.skip("Windows ServiceSupervisor watchdog lifecycle test")
@@ -1206,7 +1269,16 @@ def test_service_supervisor_windows_start_stop_and_abrupt_host_exit(tmp_path):
             time.sleep(0.05)
         return not process_control.process_alive(pid)
 
+    def _reap_recorded(pids):
+        for role in ("grandchild", "child"):
+            pid = pids.get(role)
+            if pid and process_control.process_alive(pid):
+                process_control.terminate_process_tree(pid, force=True)
+        assert all(_wait_dead(pid) for pid in pids.values())
+
     # 1. Start with capture_output=True + clean supervisor.close() reaps child and grandchild
+    pids1 = {}
+
     async def run_start_stop():
         sup = ServiceSupervisor(
             allowed=(exe_name,),
@@ -1223,66 +1295,64 @@ def test_service_supervisor_windows_start_stop_and_abrupt_host_exit(tmp_path):
             )
             assert proc.stdout is not None
             raw = await asyncio.wait_for(proc.stdout.readline(), timeout=10)
-            pids = json.loads(raw.decode("utf-8"))
-            assert process_control.process_alive(pids["child"])
-            assert process_control.process_alive(pids["grandchild"])
+            pids1.update(json.loads(raw))
+            assert process_control.process_alive(pids1["child"])
+            assert process_control.process_alive(pids1["grandchild"])
         finally:
             await sup.close()
-        return pids
 
-    pids1 = asyncio.run(run_start_stop())
-    assert _wait_dead(pids1["child"]), f"child {pids1['child']} survived clean stop"
-    assert _wait_dead(pids1["grandchild"]), f"grandchild {pids1['grandchild']} survived clean stop"
+    try:
+        asyncio.run(run_start_stop())
+        assert _wait_dead(pids1["child"]), f"child {pids1['child']} survived clean stop"
+        assert _wait_dead(pids1["grandchild"]), f"grandchild {pids1['grandchild']} survived clean stop"
+    finally:
+        _reap_recorded(pids1)
 
     # 2. Abrupt host exit (hard kill of parent process) triggers watchdog EOF to reap child and grandchild
-    pid_file = tmp_path / "abrupt_pids.json"
+    pids2 = {}
     host_script = tmp_path / "abrupt_host.py"
     host_script.write_text(
-        "import asyncio, json, sys\n"
+        "import asyncio, sys\n"
         "from pathlib import Path\n"
         "from backend.plugins.daemon import ServiceSupervisor\n"
         "async def main():\n"
-        "    worker, pid_out, svc_dir, exe_name = sys.argv[1:5]\n"
+        "    worker, svc_dir, exe_name = sys.argv[1:4]\n"
         "    sup = ServiceSupervisor((exe_name,), Path(svc_dir), lambda: {}, lambda: None)\n"
         "    proc = await sup.spawn(exe_name, (worker,), binary_path=sys.executable, capture_output=True)\n"
         "    line = await asyncio.wait_for(proc.stdout.readline(), timeout=10)\n"
-        "    Path(pid_out).write_bytes(line)\n"
-        "    print('READY', flush=True)\n"
+        "    print('READY', line.decode().strip(), flush=True)\n"
         "    await asyncio.Future()\n"
         "asyncio.run(main())\n",
         encoding="utf-8",
     )
-    host_proc = subprocess.Popen(
-        [
-            sys.executable,
-            str(host_script),
-            str(worker_script),
-            str(pid_file),
-            str(tmp_path / "svc2"),
-            exe_name,
-        ],
-        cwd=str(runtime.PROJECT_ROOT),
-        env={**os.environ, "PYTHONPATH": str(runtime.PROJECT_ROOT)},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+
+    async def run_abrupt_exit():
+        # Kill the interpreter, not a venv launcher that may reap its own Job on exit.
+        async with managed_process(
+            [sys._base_executable, str(host_script), str(worker_script), str(tmp_path / "svc2"), exe_name],
+            str(runtime.PROJECT_ROOT),
+            env={**os.environ, "PYTHONPATH": str(runtime.PROJECT_ROOT), "__PYVENV_LAUNCHER__": sys.executable},
+            capture_stderr=True, limit=4096,
+        ) as host_proc:
+            try:
+                assert host_proc.stdout is not None
+                try:
+                    line = await asyncio.wait_for(host_proc.stdout.readline(), timeout=15)
+                except TimeoutError:
+                    pytest.fail(f"Timed out waiting for READY: {bytes(host_proc.stderr_tail)!r}")
+                assert line.startswith(b"READY "), (line, bytes(host_proc.stderr_tail))
+                pids2.update(json.loads(line.removeprefix(b"READY ")))
+                assert process_control.process_alive(pids2["child"])
+                assert process_control.process_alive(pids2["grandchild"])
+            finally:
+                if host_proc.returncode is None:
+                    host_proc.kill()
+                await asyncio.wait_for(host_proc.wait(), timeout=5)
+            # Check the watchdog before the outer test Job's fallback cleanup.
+            for role, pid in pids2.items():
+                assert await asyncio.to_thread(_wait_dead, pid), f"{role} {pid} survived abrupt host exit"
+
     try:
-        assert host_proc.stdout is not None
-        ready_line = host_proc.stdout.readline().strip()
-        assert ready_line == "READY", host_proc.stderr.read() if host_proc.stderr else ""
-        pids2 = json.loads(pid_file.read_text(encoding="utf-8"))
-        assert process_control.process_alive(pids2["child"])
-        assert process_control.process_alive(pids2["grandchild"])
-        # Abruptly terminate the host process (simulating crash / TerminateProcess)
-        host_proc.kill()
-        host_proc.wait(timeout=5)
-        assert _wait_dead(pids2["child"]), f"child {pids2['child']} survived abrupt host exit"
-        assert _wait_dead(pids2["grandchild"]), f"grandchild {pids2['grandchild']} survived abrupt host exit"
+        asyncio.run(run_abrupt_exit())
     finally:
-        if host_proc.poll() is None:
-            host_proc.kill()
-            host_proc.wait(timeout=5)
-
-
-
+        _reap_recorded(pids2)

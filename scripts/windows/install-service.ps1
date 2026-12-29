@@ -8,7 +8,7 @@
       - winsw        : Renders a WinSW 3 XML service definition. With -Apply, prompts at install
                        for ordinary accounts. The service account must own AgentHome. Use an
                        elevated WinSW refresh for later changes to SCM settings.
-      - nssm         : Renders NSSM CLI registration commands.
+      - nssm         : Previews NSSM registration commands for an explicit non-System -ServiceUser.
       - startup-task : Registers (or prints) a Windows Scheduled Task triggered AtStartup (runs
                        whether user is logged on or not, with automatic restart-on-failure).
 #>
@@ -37,12 +37,16 @@ if (-not (Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
     throw "Virtual environment Python not found at $pythonExe. Create .venv first."
 }
 
-if ($Manager -eq 'winsw') {
-    if ([string]::IsNullOrWhiteSpace($ServiceUser) -or $ServiceUser -match '(^|\\)(LocalSystem|SYSTEM)$') {
-        throw 'WinSW requires -ServiceUser DOMAIN\User (the owner of the data directory), never LocalSystem.'
+if ($Manager -in @('winsw', 'nssm')) {
+    if ([string]::IsNullOrWhiteSpace($ServiceUser) -or $ServiceUser -match '(^|\\)(LocalSystem|SYSTEM)$' -or
+        $ServiceUser -eq 'S-1-5-18') {
+        throw 'WinSW and NSSM require -ServiceUser DOMAIN\User (the owner of the data directory), never LocalSystem.'
     }
     $sid = ([Security.Principal.NTAccount]$ServiceUser).Translate([Security.Principal.SecurityIdentifier]).Value
     if ($sid -eq 'S-1-5-18') { throw 'LocalSystem is not a supported service account.' }
+}
+
+if ($Manager -eq 'winsw') {
     $xml = New-Object System.Xml.XmlDocument
     $xml.XmlResolver = $null
     $xml.Load((Join-Path $PSScriptRoot 'neko-agent.winsw.xml'))
@@ -80,7 +84,11 @@ if ($Manager -eq 'winsw') {
     }
 } elseif ($Manager -eq 'nssm') {
     $cmds = @(
+        "# Preview only. Never use LocalSystem. Restrict checkout write access to the service account and Administrators.",
         "nssm install neko-agent `"$pythonExe`" -m backend.ops.server_runner --host $BindHost --port $Port",
+        'if ($LASTEXITCODE) { throw "NSSM installation failed." }',
+        "nssm set neko-agent ObjectName `"$ServiceUser`" `"<REPLACE_WITH_SERVICE_PASSWORD>`"",
+        'if ($LASTEXITCODE) { throw "Account setup failed. Remove the incomplete service before reboot." }',
         "nssm set neko-agent AppDirectory `"$RepoRoot`"",
         "nssm set neko-agent AppEnvironmentExtra `"PERSONAL_AGENT_HOME=$AgentHome`" `"PYTHONUTF8=1`" `"NEKO_RESTART_MODE=supervised`" `"NEKO_NO_BANNER=1`"",
         "nssm set neko-agent AppExit Default Restart",

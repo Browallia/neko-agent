@@ -171,6 +171,8 @@ Visit `http://127.0.0.1:8000`. Windows supports confined workspace file tools bu
 
 `-Apply` prompts through WinSW and starts the service; without it the XML is a preview with an empty password placeholder. Never store a password in source control. `Restart-Service neko-agent` and `Stop-Service neko-agent` use an authenticated graceful shutdown; the service manager owns the next instance. Alternatively, use `-Manager startup-task -TaskXml` to inspect an unattended task, or `-Apply` to register it with the account prompt.
 
+`-Manager nssm` and `scripts\install.ps1 -Service nssm` only preview commands. Supply the same non-System `-ServiceUser`, restrict checkout or installation write access to that account and Administrators, and replace the password placeholder locally. Do not start the service unless `ObjectName` was set successfully.
+
 ### Option 1: One-Line Release Install (Recommended, No Node.js Required)
 
 Requires Python `3.11+` (`venv` with `pip`, or `virtualenv`), Bash, and `curl`:

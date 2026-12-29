@@ -12,25 +12,32 @@ from pathlib import Path
 
 
 def _win32_main(argv):
+    import _winapi
+    import msvcrt
+
     # The watchdog runs with -I in the plugin's data directory. Import only
     # from the trusted host installation, never from the child working tree.
     if __name__ == "__main__":
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from backend.core import process_control
 
+    if sys.stdin is None:
+        return 0
+    stdin_fd = sys.stdin.fileno()
+    state_lock = threading.Lock()
     host_closed = threading.Event()
 
-    def _watch_stdin():
+    def _host_open():
+        if host_closed.is_set():
+            return False
         try:
-            while os.read(0, 1):
-                pass
-        except OSError:
-            pass
-        finally:
+            _winapi.PeekNamedPipe(msvcrt.get_osfhandle(stdin_fd), 0)
+        except OSError:  # Broken, disconnected or otherwise unverifiable pipe.
             host_closed.set()
+            return False
+        return True
 
-    threading.Thread(target=_watch_stdin, daemon=True).start()
-    if host_closed.is_set():
+    if not _host_open():
         return 0
     try:
         child = subprocess.Popen(
@@ -40,18 +47,34 @@ def _win32_main(argv):
     except OSError:
         return 127
     job = process_control.ProcessJob()
-    try:
-        if not host_closed.is_set():
-            job.start_suspended(child.pid)
-            while child.poll() is None and not host_closed.wait(0.05):
+
+    def _watch_stdin():
+        try:
+            while os.read(stdin_fd, 1):
                 pass
+        except OSError:
+            pass
+        with state_lock:
+            host_closed.set()
+            job.terminate()
+
+    try:
+        with state_lock:
+            if not job.start_suspended(child.pid, can_resume=_host_open):
+                return 0
+        # A pending synchronous ReadFile can block PeekNamedPipe on this handle.
+        # Start the blocking reader only after the final pre-resume probe.
+        threading.Thread(target=_watch_stdin, daemon=True).start()
+        while child.poll() is None and not host_closed.wait(0.05):
+            pass
     except OSError:
         return 127
     finally:
-        try:
-            process_control.terminate_process_tree(child.pid, job=job, force=True)
-        finally:
-            job.close()
+        with state_lock:
+            try:
+                process_control.terminate_process_tree(child.pid, job=job, force=True)
+            finally:
+                job.close()
         with suppress(subprocess.TimeoutExpired):
             child.wait(timeout=1.5)
     return child.returncode if child.returncode is not None else 127
