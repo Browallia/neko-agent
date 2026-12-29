@@ -16,7 +16,7 @@ from backend import app as web
 from backend.agent import cli_chat
 from backend.agent import tools as app_tools
 from backend.api import chat as chat_api
-from backend.core import config, storage
+from backend.core import config, fs_security, storage
 from backend.runtime import app_mcp, subtasks, web_mcp
 from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
 from backend.runtime.adapters.process import read_jsonl
@@ -204,7 +204,10 @@ def test_preview_redaction_and_narrow_policy_persistence(safety_env):
     assert saved["pattern"] == "mcp_feishu_send_message"
     p = policy.policy_path()
     assert p.is_file()
-    assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    if fs_security.IS_WINDOWS:
+        fs_security.verify_private_path(p, secret=True)
+    else:
+        assert stat.S_IMODE(p.stat().st_mode) == 0o600
     # Legacy tool-name grants must never downgrade strong approval.
     assert policy.evaluate("mcp_feishu_send_message", {"text": "hi"}, source="mcp").level == "L2"
 
@@ -288,7 +291,10 @@ def test_approval_token_one_time_anti_replay_and_deny_reason_and_short_circuit(s
     # Audit JSONL written with 0600 permissions
     jsonl = safety_env["root"] / "audit" / "safety.jsonl"
     assert jsonl.is_file()
-    assert stat.S_IMODE(jsonl.stat().st_mode) == 0o600
+    if fs_security.IS_WINDOWS:
+        fs_security.verify_private_path(jsonl, secret=True)
+    else:
+        assert stat.S_IMODE(jsonl.stat().st_mode) == 0o600
     lines = [json.loads(line) for line in jsonl.read_text(encoding="utf8").splitlines() if line.strip()]
     assert len(lines) >= 4
 
@@ -891,7 +897,12 @@ def test_inline_python_checks_resolved_cache_target(safety_env):
     alias = workspace / "build"
     important = workspace / "important"
     important.mkdir()
-    alias.symlink_to(important, target_is_directory=True)
+    if fs_security.IS_WINDOWS:
+        import _winapi
+
+        _winapi.CreateJunction(str(important), str(alias))
+    else:
+        alias.symlink_to(important, target_is_directory=True)
     command = """python3 -c 'from pathlib import Path; Path("build/data").unlink()'"""
     result = safety_env["policy"].evaluate("run_command", {"command": command}, cwd=str(workspace))
     assert result.level == "L2"

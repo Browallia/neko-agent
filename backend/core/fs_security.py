@@ -482,7 +482,21 @@ if IS_WINDOWS:
             os.close(fd)
             raise
 
-    def _windows_open_file(path: Path, flags: int) -> int:
+    @contextmanager
+    def _private_attributes():
+        _, user_sid, _ = _current_token_sids()
+        descriptor = ctypes.c_void_p()
+        if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"D:P(A;;FA;;;{user_sid})", _SDDL_REVISION_1, ctypes.byref(descriptor), None
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            attributes = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), descriptor, False)
+            yield ctypes.byref(attributes)
+        finally:
+            _kernel32.LocalFree(descriptor)
+
+    def _windows_open_file(path: Path, flags: int, attributes=None) -> int:
         access = _GENERIC_READ if not flags & os.O_WRONLY else 0
         if flags & (os.O_RDWR | os.O_WRONLY):
             access |= _GENERIC_WRITE | _FILE_READ_ATTRIBUTES
@@ -491,7 +505,7 @@ if IS_WINDOWS:
             disposition = _CREATE_NEW if flags & os.O_EXCL else _OPEN_ALWAYS
         handle = _kernel32.CreateFileW(
             str(path), access, _FILE_SHARE_READ_WRITE | _FILE_SHARE_DELETE,
-            None, disposition, _FILE_FLAG_OPEN_REPARSE_POINT, None,
+            attributes, disposition, _FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
         if handle == _INVALID_HANDLE_VALUE:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -806,6 +820,9 @@ def open_regular_nofollow(
             open_flags |= os.O_NONBLOCK
         return os.open(path, open_flags, mode)
 
+    if flags & os.O_CREAT and not mode & 0o077:
+        with _private_attributes() as attributes:
+            return _retry_sharing(_windows_open_file, path, flags, attributes)
     return _retry_sharing(_windows_open_file, path, flags)
 
 
@@ -872,26 +889,14 @@ def create_private_temp_file(
         fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=str(directory))
         return fd, Path(tmp_name)
 
-    _, user_sid, _ = _current_token_sids()
-    sddl = f"D:P(A;;FA;;;{user_sid})"
-    sd = ctypes.c_void_p()
-    if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        sddl, _SDDL_REVISION_1, ctypes.byref(sd), None
-    ):
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        sa = _SECURITY_ATTRIBUTES(
-            nLength=ctypes.sizeof(_SECURITY_ATTRIBUTES),
-            lpSecurityDescriptor=sd,
-            bInheritHandle=False,
-        )
+    with _private_attributes() as attributes:
         for _ in range(128):
             candidate = directory / f"{prefix}{secrets.token_hex(8)}{suffix}"
             handle = _kernel32.CreateFileW(
                 str(candidate),
                 _GENERIC_READ | _GENERIC_WRITE,
                 0,
-                ctypes.byref(sa),
+                attributes,
                 _CREATE_NEW,
                 _FILE_ATTRIBUTE_NORMAL,
                 None,
@@ -909,9 +914,6 @@ def create_private_temp_file(
                 continue
             raise ctypes.WinError(err)
         raise FileExistsError(f"Could not allocate unique private temp file in {directory}")
-    finally:
-        if sd.value:
-            _kernel32.LocalFree(sd)
 
 
 def atomic_write_bytes(

@@ -16,6 +16,7 @@ from pathlib import Path
 from backend.core import (
     delivery_gate,
     events,
+    fs_security,
     i18n,
     media,
     retrieval,
@@ -563,9 +564,8 @@ def _copy_database(src, dst, *, offline=False):
     src, dst = Path(src), Path(dst)
     if src.resolve() == dst.resolve():
         raise ValueError("SQLite backup source and destination must differ")
-    fd, name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=dst.parent)
+    fd, staged = fs_security.create_private_temp_file(dst.parent, prefix=f".{dst.name}.")
     os.close(fd)
-    staged = Path(name)
     try:
         with (
             closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True)) as source,
@@ -573,7 +573,8 @@ def _copy_database(src, dst, *, offline=False):
         ):
             source.backup(target)
             target.execute("PRAGMA journal_mode=DELETE")
-        with staged.open("rb") as file:
+        # Windows FlushFileBuffers needs a writable file handle.
+        with staged.open("r+b" if fs_security.IS_WINDOWS else "rb") as file:
             os.fsync(file.fileno())
         if offline:
             # The caller holds server.lock and has stopped all writers.
@@ -587,8 +588,6 @@ def _copy_database(src, dst, *, offline=False):
         elif any(dst.with_name(dst.name + suffix).exists() for suffix in ("-wal", "-shm")):
             raise ValueError("backup destination has active SQLite sidecars")
         staged.replace(dst)
-        from backend.core import fs_security
-
         fs_security.fsync_dir(dst.parent)
     finally:
         staged.unlink(missing_ok=True)

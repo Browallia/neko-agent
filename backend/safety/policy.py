@@ -508,6 +508,8 @@ def _is_cache_or_tmp_path(path: Path, cwd: str | None = None) -> bool:
 def _is_catastrophic_target(path: Path, raw_token: str) -> bool:
     home = _home_dir()
     clean = raw_token.strip().strip("'\"")
+    if path.anchor and path == Path(path.anchor):
+        return True
     if clean in {"/", "/*", "/.", "/..", "~", "~/", "~/*", "$HOME", "${HOME}", "$HOME/", "${HOME}/"}:
         return True
     if path in {
@@ -945,7 +947,7 @@ class PolicyEngine:
             p = _normalize_path(pattern)
             if p is None or _secret_l3_reason(p) is not None or _is_system_critical_path(p) or _is_credential_config_path(p):
                 return False, "系统关键目录或敏感路径禁止生成持久化白名单"
-            if p in {Path("/"), _home_dir()}:
+            if p == _home_dir() or (p.anchor and p == Path(p.anchor)):
                 return False, "路径范围过于宽泛，禁止持久化"
             return True, ""
         return False, "不支持的规则类型"

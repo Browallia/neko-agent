@@ -980,6 +980,54 @@ foreach ($config in @($service, $example)) {
     assert task.findtext(".//{*}Principal/{*}LogonType") == "Password"
 
 
+@windows
+@pytest.mark.parametrize("source", [False, True], ids=["release-junction", "source-checkout"])
+def test_windows_updates_are_manual_without_disabling_restart(tmp_path, monkeypatch, source):
+    import _winapi
+
+    from fastapi.testclient import TestClient
+
+    from backend import app as web
+    from backend.api.updates import Discovery
+    from backend.ops import release, update_deploy, updater
+
+    home = tmp_path / "data"
+    root = tmp_path / ("checkout" if source else "releases/v1.0.0")
+    root.mkdir(parents=True)
+    if source:
+        (root / ".git").mkdir()
+    else:
+        (root / "RELEASE_META.json").write_text("{}", encoding="utf-8")
+        _winapi.CreateJunction(str(root), str(tmp_path / "current"))
+    monkeypatch.setattr(web.config, "ROOT", home)
+    monkeypatch.setattr(web.config, "PROJECT_ROOT", root)
+    monkeypatch.setattr(web, "TOKEN", "")
+    monkeypatch.setenv("NEKO_UPDATE_ENABLED", "1")
+    monkeypatch.setenv("NEKO_UPDATE_READONLY", "0")
+    discovery = Discovery()
+    discovery.latest = {"version": "999.0.0"}
+    monkeypatch.setitem(web.app.state._state, "update_discovery", discovery)
+    monkeypatch.setitem(web.app.state._state, "server_launch", {"policy": ("standalone", [])})
+    assert release.venv_python(root / ".venv") == root / ".venv" / "Scripts" / "python.exe"
+    assert update_deploy.deployment(root) == "external"
+    expected = "git pull --ff-only" if source else "install.ps1"
+    for action in ("apply", "rollback"):
+        with pytest.raises(updater.UpdateError, match=expected):
+            updater.launch(home / "runtime", root, action)
+    with pytest.raises(updater.UpdateError, match=expected):
+        update_deploy.stage(root, home / "runtime", discovery.latest, "test")
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 1234))
+    info = client.get("/api/version").json()
+    assert info["update_available"] and info["can_check"] and info["can_restart"]
+    assert not info["can_apply"] and info["update_block_reason"] == "windows_manual"
+    assert expected in info["manual_update_commands"][0]
+    if source:
+        assert r"Scripts\python.exe -m pip install -r requirements.txt" in info["manual_update_commands"][1]
+    result = client.post("/api/system/update/apply")
+    assert result.status_code == 409 and expected in result.json()["detail"]
+    assert not (home / "runtime").exists()
+
+
 def test_build_release_includes_windows_launch_scripts():
     """P1 regression: Release packaging must include start.ps1 and Windows install/service scripts."""
     from scripts import build_release

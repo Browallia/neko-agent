@@ -30,6 +30,8 @@ type VersionInfo = {
   can_check: boolean;
   can_apply: boolean;
   deploy_mode?: string;
+  update_block_reason?: "windows_manual";
+  manual_update_commands?: string[];
   last_error: string | null;
   pending_update: {
     status?: string;

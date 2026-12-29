@@ -14,13 +14,14 @@ import tarfile
 import time
 from contextlib import asynccontextmanager, closing, suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from backend import app as web
-from backend.core import events, storage
+from backend.core import events, fs_security, storage
 from backend.ops import release, server_ctl, update_deploy, update_gate, updater
 from backend.ops import server_runtime as runtime
 from backend.version import DB_SCHEMA_VERSION, PROJECT_ROOT, VERSION, build_id
@@ -28,6 +29,10 @@ from backend.version import DB_SCHEMA_VERSION, PROJECT_ROOT, VERSION, build_id
 MAJOR, MINOR, _ = map(int, VERSION.split("."))
 TARGET = f"{MAJOR}.{MINOR + 1}.0"
 SHA = "f" * 40
+posix_cutover = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX in-app cutover only; Windows offline installation and refusal are tested in test_windows_platform",
+)
 
 
 @pytest.mark.parametrize("release_meta,frontend_meta", [
@@ -244,14 +249,17 @@ def test_wal_snapshot_and_offline_restore(tmp_path, monkeypatch):
     assert storage.schema_version() == DB_SCHEMA_VERSION
     with closing(sqlite3.connect(db)) as restored:
         assert restored.execute("SELECT value FROM test_backup").fetchone() == ("committed in WAL",)
-    assert snapshot.stat().st_mode & 0o777 == 0o600
+    if fs_security.IS_WINDOWS:
+        fs_security.verify_private_path(snapshot, secret=True)
+    else:
+        assert snapshot.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize("creator", ["venv", "uv", "virtualenv", "module"])
 def test_prepare_venv_uses_first_creator_with_working_pip(tmp_path, monkeypatch, creator):
     path = tmp_path / "venv"
     requirements = tmp_path / "requirements.txt"
-    python = str(path / "bin/python")
+    python = str(path / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python"))
     creates = {
         "venv": [sys.executable, "-m", "venv", str(path)],
         "uv": ["/tools/uv", "venv", "--python", sys.executable, "--seed", str(path)],
@@ -364,6 +372,7 @@ def test_run_logs_timeout_and_startup_failure(monkeypatch, caplog):
     ]
 
 
+@posix_cutover
 def test_failed_venv_creation_is_cleaned_up_and_reaches_version_api(tmp_path, monkeypatch):
     home = tmp_path / "data"
     runtime_dir = runtime.runtime_dir(home)
@@ -443,6 +452,7 @@ def sealed_cache(venvs, deps):
     return cache
 
 
+@posix_cutover
 def test_stage_publish_switch_and_reuse_dependencies(tmp_path, monkeypatch):
     root = tmp_path / "releases" / f"v{VERSION}"
     root.mkdir(parents=True)
@@ -509,10 +519,15 @@ def test_git_fast_forward_and_dirty_checkout_preservation(tmp_path):
         "root": str(checkout), "deploy_mode": "git", "old": old, "new": new,
         "staging": str(staging), "had_dist": True, "python": sys.executable,
     }
-    update_deploy.switch(tx, forward=True)
-    assert git(checkout, "rev-parse", "HEAD") == new
-    assert (dist / "index.html").read_text() == "new frontend"
-    update_deploy.switch(tx, forward=False)
+    if sys.platform == "win32":
+        for forward in (True, False):
+            with pytest.raises(updater.UpdateError, match="git pull --ff-only"):
+                update_deploy.switch(tx, forward=forward)
+    else:
+        update_deploy.switch(tx, forward=True)
+        assert git(checkout, "rev-parse", "HEAD") == new
+        assert (dist / "index.html").read_text() == "new frontend"
+        update_deploy.switch(tx, forward=False)
     assert git(checkout, "rev-parse", "HEAD") == old
     assert (dist / "index.html").read_text() == "old frontend"
 
@@ -672,7 +687,7 @@ def test_paired_restart_cooldown_audit_and_cancel(paired_restart_api, monkeypatc
     monkeypatch.setitem(web.app.state._state, "chat_scheduler", scheduler)
 
     def spawn(*args, **kwargs):
-        return None
+        return SimpleNamespace(pid=0)
 
     monkeypatch.setattr(server_ctl.subprocess, "Popen", spawn)
     monkeypatch.setenv("NEKO_UPDATE_READONLY", "1")
@@ -782,6 +797,7 @@ def wait_for(predicate, timeout=10):
     pytest.fail("isolated process did not reach expected state")
 
 
+@posix_cutover
 @pytest.mark.parametrize("mode", ["standalone", "supervised", "hook"])
 def test_manual_recovery_after_candidate_crash(tmp_path, monkeypatch, mode):
     home = tmp_path / "data"
@@ -906,6 +922,7 @@ def test_in_place_recovery_preserves_changed_registration(tmp_path, monkeypatch,
     assert updater.active_server(path) == replacement
 
 
+@posix_cutover
 @pytest.mark.parametrize(("deployment", "mode", "failure"), [
     ("slot", "standalone", None), ("slot", "standalone", "candidate"),
     ("slot", "supervised", "candidate"), ("slot", "hook", "candidate"),

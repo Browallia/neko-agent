@@ -1,3 +1,4 @@
+import os
 import re
 
 from starlette.exceptions import HTTPException
@@ -13,7 +14,9 @@ INTERNAL_NAMES = {".neko-venv", ".neko-release-meta.json"}
 
 class VersionedStaticFiles(StaticFiles):
     async def get_response(self, path, scope):
-        if any(part in INTERNAL_NAMES for part in path.split("/")):
+        # Starlette normalizes request paths to the host's directory separator.
+        path = path.replace(os.sep, "/")
+        if any(os.path.normcase(part) in INTERNAL_NAMES for part in path.split("/")):
             raise HTTPException(404)
         response = await super().get_response(path, scope)
         if response.status_code in {200, 206, 304}:

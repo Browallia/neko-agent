@@ -363,8 +363,12 @@ def create_venv(path, python):
     )
 
 
+def venv_python(path):
+    return path / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+
 def prepare_venv(path, requirements):
-    python = path / "bin/python"
+    python = venv_python(path)
     if path.exists() or path.is_symlink():
         if path.is_symlink() or not path.is_dir():
             raise UpdateError("dependency cache must be a local directory")

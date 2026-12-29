@@ -362,6 +362,7 @@ def prune(path, tx):
 
 
 def perform(path, root, tx, command, expected_version):
+    update_deploy.require_managed_update(root)
     with ExitStack() as stack:
         client = stack.enter_context(httpx.Client(timeout=1, trust_env=False))
         stack.enter_context(lock(path, "restart.lock"))
@@ -430,6 +431,7 @@ def _update_handoff_active(path) -> bool:
 
 
 def launch(path, root, command, *, expected=None, wait=False):
+    update_deploy.require_managed_update(root)
     with lock(path, "update.lock") as fd:
         if _update_handoff_active(path):
             raise UpdateError("an update is already in progress")
@@ -470,31 +472,11 @@ def launch(path, root, command, *, expected=None, wait=False):
             if command == "apply" or tx is not previous:
                 save(path, tx, tx["status"])
             try:
-                if process_control.IS_WINDOWS:
-                    fd_arg = "reacquire"
-                    spawn_kwargs = {
-                        **process_control.subprocess_isolation_kwargs(detached=True),
-                        "close_fds": True,
-                    }
-                else:
-                    fd_arg = str(fd)
-                    spawn_kwargs = {
-                        "start_new_session": True,
-                        "pass_fds": (fd,),
-                        "close_fds": True,
-                    }
                 child = subprocess.Popen(
-                    [interpreter, "-m", "backend.ops.updater", "_worker", fd_arg, command, expected or ""],
+                    [interpreter, "-m", "backend.ops.updater", "_worker", str(fd), command, expected or ""],
                     cwd=root, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-                    **spawn_kwargs,
+                    start_new_session=True, pass_fds=(fd,), close_fds=True,
                 )
-                if process_control.IS_WINDOWS:
-                    ident = process_control.process_identity(child.pid)
-                    if ident:
-                        runtime.write_json(
-                            path / "update.handoff.json",
-                            {"pid": child.pid, "identity": ident, "id": tx["id"]},
-                        )
             except OSError:
                 if command == "apply":
                     save(path, tx, "failed", error="could not start update worker")
@@ -537,12 +519,10 @@ def status(path, *, current_version=None):
 
 def main():
     if sys.argv[1:2] == ["_worker"]:
+        if process_control.IS_WINDOWS:
+            return 1
         fd_arg, command, expected = sys.argv[2:]
         rt = runtime.runtime_dir(runtime.agent_home())
-        if fd_arg == "reacquire":
-            with lock(rt, "update.lock", timeout=2):
-                (rt / "update.handoff.json").unlink(missing_ok=True)
-                return worker(rt, Path.cwd(), command, expected)
         try:
             return worker(rt, Path.cwd(), command, expected)
         finally:
@@ -567,6 +547,7 @@ def main():
         elif args.command == "status":
             result = status(home / "runtime") or {"status": "idle"}
         else:
+            update_deploy.require_managed_update(root)
             result = launch(runtime.runtime_dir(home), root, args.command, wait=not args.detach)
         print(json.dumps(result))
         return int(result.get("status") in {"failed", "cancelled", "interrupted"} or (

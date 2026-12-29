@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from backend.core import i18n
 from backend.ops import release
 from backend.ops.release import UpdateError
 
@@ -16,7 +17,28 @@ GIT_VENV = "frontend/dist/.neko-venv"
 GIT_METADATA = "frontend/dist/.neko-release-meta.json"
 
 
+def manual_update_commands(root):
+    if sys.platform != "win32":
+        return []
+    if (root / ".git").exists():
+        return [
+            "git pull --ff-only",
+            r".\.venv\Scripts\python.exe -m pip install -r requirements.txt",
+            "npm --prefix frontend ci",
+            "npm --prefix frontend run build",
+        ]
+    return [r".\current\scripts\install.ps1 -InstallDir ."]
+
+
+def require_managed_update(root):
+    if commands := manual_update_commands(root):
+        raise UpdateError(i18n.t("update.windows_manual", commands="\n".join(commands)))
+
+
 def deployment(root):
+    # Windows junctions and source checkouts both require an offline upgrade.
+    if sys.platform == "win32":
+        return "external"
     if (
         root.parent.name == "releases"
         and re.fullmatch("v" + release.VERSION_PATTERN, root.name)
@@ -132,6 +154,7 @@ def preflight(project, python, manifest, home):
 
 
 def stage(root, path, manifest, txid, *, allow_current_commit=False):
+    require_managed_update(root)
     mode = deployment(root)
     if mode == "external":
         raise UpdateError("deployment is managed externally")
@@ -183,7 +206,7 @@ def stage(root, path, manifest, txid, *, allow_current_commit=False):
             preflight(staged, python, manifest, path)
             (staged / ".venv").symlink_to(Path("../..") / "venvs" / venv.name, target_is_directory=True)
             staged.rename(slot)
-            changes.update(new=str(slot), python=str(slot / ".venv/bin/python"))
+            changes.update(new=str(slot), python=str(release.venv_python(slot / ".venv")))
         else:
             preflight(staged, python, manifest, path)
             with tempfile.TemporaryDirectory(dir=path) as scratch:
@@ -220,6 +243,7 @@ def validate_checkout(tx, *, forward):
 
 def switch(tx, *, forward):
     root = Path(tx["root"])
+    require_managed_update(root)
     validate_checkout(tx, forward=forward)
     if tx["deploy_mode"] == "release_slot":
         replace_link(root.parent.parent / "current", Path(tx["new" if forward else "old"]))

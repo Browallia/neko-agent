@@ -98,6 +98,8 @@ def require_manage(request, *, write=False):
         raise HTTPException(403, "更新操作需要本机访问或管理员令牌")
     if write and readonly():
         raise HTTPException(403, "当前服务要求从托管器外部使用更新 CLI")
+    if write:
+        action(update_deploy.require_managed_update, config.PROJECT_ROOT)
 
 
 def discover_state(request):
@@ -175,6 +177,7 @@ def restart_info(request):
 
 def version_info(request):
     mode = update_deploy.deployment(config.PROJECT_ROOT)
+    manual = update_deploy.manual_update_commands(config.PROJECT_ROOT)
     state = discover_state(request)
     manifest = state.latest or {}
     current = getattr(request.app.state, "server_launch", None) or {}
@@ -187,6 +190,7 @@ def version_info(request):
         **restart,
         "db_schema_version": DB_SCHEMA_VERSION,
         "deploy_mode": mode,
+        **({"update_block_reason": "windows_manual", "manual_update_commands": manual} if manual else {}),
         "latest_version": manifest.get("version"),
         "latest_release": {
             "version": manifest["version"],
@@ -201,7 +205,7 @@ def version_info(request):
         "update_available": bool(manifest) and not updater.version_not_newer(manifest["version"], VERSION),
         "can_check": allowed and release.discovery_enabled(),
         "can_apply": (
-            allowed and not readonly() and release.discovery_enabled()
+            allowed and not manual and not readonly() and release.discovery_enabled()
             and mode != "external" and current.get("policy", (None,))[0] in RESTART_POLICIES
             and not manifest.get("breaking") and not manifest.get("requires_manual_upgrade")
         ),
