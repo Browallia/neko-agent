@@ -189,12 +189,15 @@ def _claim(db, ids, previous=None):
 
 class ChatScheduler:
     def __init__(self, app, reply_events, default_meta, model_text: Callable[[dict], str] | None,
-                 *, render_mentions=False):
+                 *, render_mentions=False, coalesce=False):
         self.app = app
         self.reply_events = reply_events
         self.default_meta = default_meta
         self.model_text = model_text if model_text is not None else (lambda turn: turn["content"])
         self.render_mentions = render_mentions
+        # The main chat uses one durable turn per message. Coalescing (including
+        # mid-loop steering) requires an explicit scheduler-level opt-in.
+        self.coalesce = coalesce
         self.admission = RLock()
         self.queued_meta = {}
         self.task = None
@@ -205,7 +208,7 @@ class ChatScheduler:
             self.stopping = True
 
     def kick(self):
-        """Notify a running turn or schedule the queue immediately."""
+        """Schedule queued work, or notify an explicitly enabled steer hook."""
         with self.admission, events.activity("chat_admission", start_work=True) as admitted:
             if not admitted or self.stopping or events.is_shutting_down():
                 return
@@ -226,6 +229,18 @@ class ChatScheduler:
         )
 
     def _prefix(self, db, execution=None):
+        if not self.coalesce:
+            # A busy main chat never claims pending input. An idle one only
+            # claims the oldest row, including when replaying a saved backlog.
+            if execution is not None:
+                return []
+            row = db.execute(
+                "SELECT id FROM messages WHERE steer_status='queued' ORDER BY id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return []
+            mid = row["id"]
+            return [(mid, self.queued_meta.get(mid) or self.default_meta(db, mid))]
         selected = []
         image_count = 0
         expected = execution.meta if execution else None
@@ -378,7 +393,7 @@ class ChatScheduler:
                 for mid in ids:
                     self.queued_meta.pop(mid, None)
                 execution = ChatExecution(ids[0], ids[-1], meta)
-                if not meta.decision and (
+                if self.coalesce and not meta.decision and (
                     runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
                     or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
                 ):

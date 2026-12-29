@@ -109,6 +109,7 @@ def test_send_persists_pointers_and_reads_current_content(batch_a_client, monkey
 def test_batch_and_steer_share_budget_and_deduplicate(batch_a_client, monkeypatch):
     monkeypatch.setattr(web, "FAST", "fake-model")
     scheduler = web.get_chat_scheduler(web.app)
+    scheduler.coalesce = True
     with storage.database() as db:
         topic_id = topic(db, "topic", "话题" * 35)
         db.execute(

@@ -4,7 +4,7 @@ import test from "node:test";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 
-test("the main chat sends during generation and two tabs converge with a refreshed timeline", async () => {
+test("queued chat sends during generation and two tabs converge with a refreshed timeline", async () => {
   const server = await createServer({
     root: fileURLToPath(new URL("..", import.meta.url)),
     server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
@@ -98,12 +98,17 @@ test("the main chat sends during generation and two tabs converge with a refresh
       assert.equal(await input.inputValue(), "");
       for (const page of pages) {
         await page.locator("#turn11 .mine-row").waitFor();
+        await page.locator("#turn11 .chat-queue-label").getByText("排队中").waitFor();
         assert.equal(await page.locator(".chat-pending, #turn11 .reply").count(), 0);
       }
       assert.equal(submitted.text, "追加消息");
-      state.messages[0] = { ...state.messages[0], steer_status: "merged", merged_into_id: 11 };
+      const firstDone = { ...state.messages[0], steer_status: "done", reply: "第一条的回复" };
+      state.messages[0] = firstDone;
+      publish({ type: "chat_done", id: 10, turn: firstDone });
       const running = { ...state.messages[1], steer_status: "running" };
-      publish({ type: "chat_steered", id: 11, from_id: 10, to_id: 11, claimed_ids: [11], turn: running });
+      state.messages[1] = running;
+      state.generating_message_id = 11;
+      publish({ type: "chat_started", id: 11, turn: running });
       publish({ type: "chat_delta", id: 11, seq: 1, delta: "草稿不应显示" });
       await other.locator("#turn11 .cat-thinking").waitFor();
       assert.doesNotMatch(await other.locator("#turn11 .reply").textContent(), /草稿不应显示/);
@@ -122,10 +127,11 @@ test("the main chat sends during generation and two tabs converge with a refresh
         })),
       );
       for (const page of pages) {
+        await page.locator("#turn10 .reply").getByText("第一条的回复").waitFor();
         await page.locator("#turn11 .reply").getByText("最终回复").waitFor();
         assert.doesNotMatch(await page.locator("#turn11 .reply").textContent(), /长报告正文/);
         await page.waitForFunction(() => !document.querySelector(".stop-reply-btn"));
-        assert.equal(await page.locator("#turn10 .reply").count(), 0);
+        assert.equal(await page.locator("#turn11 .chat-queue-label").count(), 0);
       }
       assert.equal(requests.length, reads);
       const live = await timeline(sender);

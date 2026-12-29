@@ -81,7 +81,7 @@ def test_incompatible_queued_messages_run_separately(agent_home, first, second, 
         assert scheduler._peek(execution) == []
         yield {"delta": "OK"}
 
-    scheduler = app.state.chat_scheduler = ChatScheduler(app, reply, None, None)
+    scheduler = app.state.chat_scheduler = ChatScheduler(app, reply, None, None, coalesce=True)
 
     async def verify():
         a = _put(scheduler, "first", route=first, images=0 if first[0] == "ollama" else count)
@@ -111,7 +111,7 @@ def test_queue_continuation_and_live_steering(agent_home):  # noqa: F811
             scheduler._commit(execution, [tail])
         yield {"delta": "OK"}
 
-    scheduler = app.state.chat_scheduler = ChatScheduler(app, reply, None, None)
+    scheduler = app.state.chat_scheduler = ChatScheduler(app, reply, None, None, coalesce=True)
 
     async def verify():
         try:

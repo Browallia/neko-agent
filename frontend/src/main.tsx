@@ -3661,6 +3661,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             <QuoteBlock value={t} />
                             <Markdown text={t.content} inline />
                             <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
+                            {t.steer_status === "queued" && (
+                              <small className="chat-queue-label">{tr("排队中")}</small>
+                            )}
                           </div>
                         </div>
                       )}

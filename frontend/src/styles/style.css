@@ -843,6 +843,12 @@ article {
   padding: 10px 16px;
   border-radius: var(--radius-bubble, 15px) var(--radius-bubble, 15px) 4px var(--radius-bubble, 15px);
 }
+.chat-queue-label {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  opacity: .8;
+}
 .reply {
   align-items: flex-start;
   margin-top: 18px;

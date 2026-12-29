@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ReplyMedia, Turn } from "../src/lib/chat-types.ts";
-import { applyChatEvent, hasUserBubbleContent, mergeHistoryTurns } from "../src/lib/chat-timeline.ts";
+import { applyChatEvent, hasUserBubbleContent, mergeHistoryTurns, showsReply } from "../src/lib/chat-timeline.ts";
 import { mergeMessageUpdate, mergeTurn } from "../src/lib/message-update.ts";
 
 const item = (id: string): ReplyMedia => ({
@@ -19,6 +19,14 @@ test("an empty system record has no user bubble, but attachment-only user turns 
   assert.equal(hasUserBubbleContent({ ...empty, attachment: "legacy.txt" }), true);
   assert.equal(hasUserBubbleContent({ ...empty, attachments: [{ name: "notes.txt", mime: "text/plain" }] }), true);
   assert.equal(hasUserBubbleContent(turn(2, undefined)), true);
+});
+
+test("historical merged turns keep their user bubble without an empty reply", () => {
+  const earlier = { ...turn(1, "merged"), merged_into_id: 2 };
+  const anchor = { ...turn(2, "done"), reply: "原有回复" };
+  const timeline = mergeHistoryTurns([], [earlier, anchor]);
+  assert.deepEqual(timeline.filter(hasUserBubbleContent), [earlier, anchor]);
+  assert.deepEqual(timeline.filter(showsReply), [anchor]);
 });
 
 test("live reply images deduplicate, move on steer and converge with the final snapshot", () => {

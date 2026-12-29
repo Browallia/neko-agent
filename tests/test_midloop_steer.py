@@ -75,7 +75,12 @@ def final(reply):
     return {"finish": {"reply": reply, "tool_calls": []}}
 
 
+def enable_coalescing():
+    web.get_chat_scheduler(web.app).coalesce = True
+
+
 def test_dsh_main_chat_installs_steer_hook(home, monkeypatch):
+    enable_coalescing()
     from backend.runtime.adapters import dsh_config
 
     hooks = []
@@ -117,6 +122,7 @@ def register_route(monkeypatch, kind):
 @pytest.mark.parametrize("provider", ["deepseek", "ollama", "gateway"])
 @pytest.mark.parametrize("with_image", [False, True])
 def test_tool_batch_steer_and_image_fallback(home, monkeypatch, provider, with_image):
+    enable_coalescing()
     if provider == "gateway":
         register_route(monkeypatch, "api")
     tool_started = threading.Event()
@@ -177,8 +183,13 @@ def test_tool_batch_steer_and_image_fallback(home, monkeypatch, provider, with_i
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["accepted", "plugin", "image", "rejected", "timeout", "final"])
+@pytest.mark.parametrize("mode", [
+    "queued_text", "queued_image", "accepted", "plugin", "image", "rejected", "timeout", "final",
+])
 def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
+    queued = mode.startswith("queued_")
+    if not queued:
+        enable_coalescing()
     provider = register_route(monkeypatch, "codex_profile") if mode == "plugin" else "codex"
     active = threading.Event()
     finishing = threading.Event()
@@ -202,6 +213,7 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
             if method == "turn/start":
                 return {"turn": {"id": "t1"}}
             assert method == "turn/steer"
+            assert not queued, "default chat must never steer a running turn"
             if mode == "rejected":
                 finishing.set()
                 raise RuntimeFailure("turn/steer failed: no active turn to steer")
@@ -221,6 +233,9 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
                 active.set()
                 while not finishing.is_set():  # noqa: ASYNC110 - mock RPC and test run on different loops.
                     await asyncio.sleep(0.01)
+                if queued and self.phase == 1:
+                    self.phase = 2
+                    return self.delta("前半", "final_answer", "answer")
             if self.phase < 3:
                 self.phase = 3
                 return self.delta("最终答复", "final_answer", "answer")
@@ -249,14 +264,47 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
             async with client() as http:
                 first = await send(http, "原始请求", provider)
                 await until(active.is_set)
-                pending = await (image(http, "codex") if mode == "image" else send(http, "追加要求", provider))
+                pending = await (
+                    image(http, "codex") if mode in ("image", "queued_image")
+                    else send(http, "追加要求", provider)
+                )
                 assert pending["status"] == pending["turn"]["steer_status"] == "queued"
-                if mode == "final":
+                if queued:
+                    snapshot = (await http.get("/api/messages")).json()
+                    assert snapshot["generating_message_id"] == first["turn"]["id"]
+                    assert [item["steer_status"] for item in snapshot["messages"]] == ["running", "queued"]
+                    assert web.app.state.chat_execution.steer_hook is None
+                if queued or mode == "final":
                     finishing.set()
                 await finished()
             steer = [params for method, params in methods if method == "turn/steer"]
             one, two = turns()
-            if mode in ("accepted", "image", "plugin"):
+            if queued:
+                assert not steer
+                assert [one["merged_into_id"], two["merged_into_id"]] == [None, None]
+                assert (one["steer_status"], one["reply"]) == ("done", "前半最终答复")
+                assert len(threads) == 2
+                starts = [params for method, params in methods if method == "turn/start"]
+                assert len(starts) == 2 and starts[0]["threadId"] == starts[1]["threadId"]
+                assert [method for method, _ in methods if method.startswith("thread/")] == [
+                    "thread/start", "thread/resume",
+                ]
+                assert not any(item["type"] == "image" for item in starts[0]["input"])
+                if mode == "queued_image":
+                    assert [item["url"] for item in starts[1]["input"] if item["type"] == "image"] == [
+                        "data:image/png;base64,iVBORw0KGgpzYW1wbGU="
+                    ]
+                    assert pending["turn"]["attachments"][0]["name"] == "image.png"
+                else:
+                    assert any("追加要求" in item.get("text", "") for item in starts[1]["input"])
+                frames = [subscriber[1].get_nowait() for _ in range(subscriber[1].qsize())]
+                assert not any(frame["type"] == "chat_steered" for frame in frames)
+                assert [(frame["type"], frame["id"]) for frame in frames
+                        if frame["type"] in ("chat_started", "chat_done")] == [
+                    ("chat_started", one["id"]), ("chat_done", one["id"]),
+                    ("chat_started", two["id"]), ("chat_done", two["id"]),
+                ]
+            elif mode in ("accepted", "image", "plugin"):
                 expected = [{"type": "text", "text": "追加要求", "text_elements": []}]
                 if mode == "image":
                     expected[0]["text"] = ""
@@ -287,7 +335,7 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
 
 
 @pytest.mark.parametrize("provider", ["claude", "agy"])
-def test_fifo_batch_and_concurrent_admission(home, monkeypatch, provider):
+def test_fifo_and_concurrent_admission(home, monkeypatch, provider):
     running = threading.Event()
     release = threading.Event()
     prompts = []
@@ -313,15 +361,12 @@ def test_fifo_batch_and_concurrent_admission(home, monkeypatch, provider):
                 release.set()
             await asyncio.gather(*more)
             await finished()
-            assert prompts[1][1].startswith("二\n\n三")
-            assert sorted(part for _, text in prompts for part in text.split("\n\n")) == sorted(
-                ["一", "二", "三", *(f"并发{i}" for i in range(5))]
-            )
-            assert turns()[1]["steer_status"] == "merged"
+            assert prompts == [(provider, turn["content"]) for turn in turns()]
+            assert len(prompts) == 8
             for turn in turns():
-                if turn["steer_status"] == "merged":
-                    assert not turn["reply"]
-                    assert turns()[turn["merged_into_id"] - 1]["steer_status"] == "done"
+                assert turn["steer_status"] == "done"
+                assert turn["merged_into_id"] is None
+                assert turn["reply"] == "已处理：" + turn["content"]
 
     asyncio.run(verify())
 
@@ -343,9 +388,7 @@ def test_fifo_provider_and_decision_isolation(home, monkeypatch):
         if len(attempts) == 1:
             running.set()
             assert release.wait(4)
-            assert execution.steer_hook.peek_pending() == []
-        if prompt == "继续":
-            assert execution.steer_hook is None
+        assert execution.steer_hook is None
         yield final("好。")
 
     monkeypatch.setattr(web.agent, "run_turn", run)
@@ -412,6 +455,7 @@ def test_continuation_holds_queue_and_user_goes_first(home, monkeypatch):
 
 
 def test_approval_wait_blocks_claim_and_migrates_associations(home, monkeypatch):
+    enable_coalescing()
     active = threading.Event()
     release = threading.Event()
     checked = threading.Event()
