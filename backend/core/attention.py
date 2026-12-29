@@ -96,6 +96,8 @@ def ensure_schema(db):
         deep_link TEXT NOT NULL DEFAULT '', origin_message_id INTEGER, chat_message_id INTEGER,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, resolved_at TEXT,
         PRIMARY KEY (plugin_id, item_key))""")
+    db.execute("""CREATE INDEX IF NOT EXISTS attention_analysis_pending ON attention_items(updated_at)
+                  WHERE level='analysis' AND status='open'""")
 
 
 def now():
@@ -153,6 +155,53 @@ class AttentionInbox:
         if self.timer:
             self.timer.cancel()
         self.pending.clear()
+
+    def analyze(self, item_key: str, *, revision: int, title: str, summary: str,
+                facts: dict | None = None, review_only: bool = False) -> bool:
+        """Submit facts, never an instruction. Retried revisions are idempotent."""
+        from backend.plugins import continuation, manager
+
+        host = manager.host()
+        package = host.get(self.plugin_id) if host else None
+        instance = getattr(package, "instance", None)
+        if (self.closed or not instance or not continuation.enabled(host, self.plugin_id)
+                or instance.ctx.attention is not self or package.instance is not instance):
+            return False
+        if (not isinstance(item_key, str) or not 0 < len(item_key) <= 256
+                or type(revision) is not int or revision < 1 or (facts is not None and not isinstance(facts, dict))):
+            raise ValueError("无效的事件标识或内容")
+        title, summary, facts = clean([title, summary, facts or {}])
+        encoded = json.dumps({"facts": facts, "review_only": bool(review_only)}, ensure_ascii=False, allow_nan=False)
+        if not (isinstance(title, str) and title.strip() and len(title) <= 256
+                and isinstance(summary, str) and len(summary) <= 2000 and len(encoded.encode()) <= 65536
+                and clean(item_key) == item_key):
+            raise ValueError("无效的事件内容或长度")
+        stamp = now()
+        with storage.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute(
+                "SELECT revision,status FROM attention_items WHERE plugin_id=? AND item_key=? AND level='analysis'",
+                (self.plugin_id, "analysis:" + item_key),
+            ).fetchone()
+            if previous and revision <= previous["revision"]:
+                return True
+            if not previous or previous["status"] != "open":
+                pending = db.execute("""SELECT count(*) FROM attention_items
+                    WHERE plugin_id=? AND level='analysis' AND status='open'""", (self.plugin_id,)).fetchone()[0]
+                # Claims retain their source even when a newer revision replaces the inbox row.
+                recent = db.execute("""SELECT count(*) FROM turn_taint
+                    WHERE created_at >= datetime('now','-1 hour') AND source=?""",
+                    ("plugin:" + self.plugin_id,)).fetchone()[0]
+                if pending >= 4 or pending + recent >= 12:
+                    return False
+            db.execute("""INSERT INTO attention_items(plugin_id,item_key,revision,level,title,summary,
+                    payload_json,created_at,updated_at) VALUES(?,?,?,'analysis',?,?,?,?,?)
+                ON CONFLICT(plugin_id,item_key) DO UPDATE SET revision=excluded.revision,
+                    status='open',title=excluded.title,summary=excluded.summary,payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at,chat_message_id=NULL,resolved_at=NULL
+                WHERE attention_items.level='analysis' AND attention_items.revision<excluded.revision""",
+                (self.plugin_id, "analysis:" + item_key, revision, title, summary, encoded, stamp, stamp))
+        return True
 
     def upsert(
         self,
@@ -398,6 +447,8 @@ async def submit(mid, card, mode, text, guard, client_id):
             raise HTTPException(exc.status, str(exc)) from None
         if result is False or isinstance(result, dict) and result.get("ok") is False:
             raise HTTPException(409, "插件未接受本次决定，请刷新后重试")
+        feedback = result.get("feedback") if isinstance(result, dict) and result.get("ok") is True else None
+        feedback = clean(feedback).strip()[:300] if isinstance(feedback, str) else ""
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
             turn = storage.fetch_turn(db, mid)
@@ -418,9 +469,11 @@ async def submit(mid, card, mode, text, guard, client_id):
                 ack = db.execute(
                     """INSERT INTO messages(content,reply,created_at,archived,reply_to)
                        VALUES(?, ?, ?,0,?)""",
-                    (clean(text), i18n.ui_text(db, "chat.decision"), now(), mid),
+                    (clean(text), feedback or i18n.ui_text(db, "chat.decision"), now(), mid),
                 ).lastrowid
                 storage.sync_message_fts(db, ack)
+                if feedback:
+                    storage.mark_turn_tainted(ack, "plugin:attention", db=db)
                 resolution["reply_message_id"] = ack
             card = decision_state.set_resolution(
                 current,

@@ -14,7 +14,9 @@ def pending_decisions(limit: int = Query(100, ge=1, le=100), offset: int = Query
     with storage.database() as db:
         db.execute("BEGIN")
         approval_where = "status='pending' AND julianday(expires_at)>julianday('now')"
-        approval_count = db.execute(f"SELECT count(*) FROM approvals WHERE {approval_where}").fetchone()[0]
+        approval_count, high_risk_count = db.execute(
+            f"SELECT count(*), count(CASE WHEN risk_level IN ('L2', 'L3') THEN 1 END) FROM approvals WHERE {approval_where}"
+        ).fetchone()
         decision_where = storage.PENDING_DECISION_WHERE
         decision_count = db.execute(f"SELECT count(*) FROM messages WHERE {decision_where}").fetchone()[0]
         approvals = [
@@ -36,7 +38,7 @@ def pending_decisions(limit: int = Query(100, ge=1, le=100), offset: int = Query
     return {
         "items": approvals + decisions,
         "count": approval_count + decision_count,
-        "high_risk_count": approval_count,
+        "high_risk_count": high_risk_count,
         "proposal_count": len(proposal_ids),
         "proposal_ids": proposal_ids,
     }

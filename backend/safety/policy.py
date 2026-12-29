@@ -1150,6 +1150,8 @@ class PolicyEngine:
             rule = {"kind": "exact_action", "pattern": key, "match_key": f"action:{key}",
                     "label": f"仅此操作及参数：{tool_name}", "category": result.category}
             result = replace(result, suggested_rule=None if adapter == "project" else rule)
+            if adapter == "project" and args.get("continue_work") is True:
+                return result
             if self.is_session_allowed(session_key, result, tool_name) or (
                 adapter != "project" and self._matches_persistent_rule(result, tool_name)
             ):
@@ -1962,6 +1964,18 @@ class PolicyEngine:
                     "label": f"允许 MCP 工具 {tool_name}",
                     "match_key": f"mcp:{tool_name}",
                 },
+            )
+        if level == "L1":
+            # A confirmation level alone does not imply a read, a write, or reversibility.
+            return PolicyDecision(
+                level=level,
+                category="tool_action",
+                rule_id="l1.mcp_confirm",
+                summary=f"请核对下方参数，确认是否允许调用{tool_kind}。",
+                preview=preview,
+                impact_scope={"paths": [], "adapter": adapter},
+                fingerprint=fp,
+                suggested_rule=None,
             )
         return PolicyDecision(
             level=level,

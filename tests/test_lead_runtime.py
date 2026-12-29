@@ -286,7 +286,7 @@ def test_same_tool_name_is_bound_to_the_calling_session(memory_trust_home, monke
         project.official = True
         tool = dict(name="follow_git", description="关注", risk_level="L1",
                     parameters={"type": "object", "properties": {}, "additionalProperties": False})
-        scoped = dict(tool, scope="owner", owner_binding={"id": "project_id"}, parameters={
+        scoped = dict(tool, scope="owner", side_effect="write", owner_binding={"id": "project_id"}, parameters={
             **tool["parameters"], "properties": {"project_id": {"type": "string"}}, "required": ["project_id"],
         })
         project.manifest.update(tools=[scoped], runtime={})
@@ -306,6 +306,7 @@ def test_same_tool_name_is_bound_to_the_calling_session(memory_trust_home, monke
 
         monkeypatch.setattr(project.instance, "invoke_tool", invoke, raising=False)
         turn = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
+        turn.session_title = "项目甲"
         params = turn.schemas["follow_git"]["function"]["parameters"]
         canonical = f"plugin__{project.id}__follow_git"
         with pytest.raises(PluginError, match="独立会话"):
@@ -319,6 +320,8 @@ def test_same_tool_name_is_bound_to_the_calling_session(memory_trust_home, monke
                 await asyncio.sleep(0.01)
         (card,) = pending
         assert card["risk_level"] == "L1" and card["tool_name"] == canonical
+        assert card["impact_scope"]["session_title"] == "项目甲"
+        assert "修改" in card["action_summary"] and "只读" not in card["action_summary"]
         assert not calls
         broker.resolve(card["id"], "once")
         assert (await invocation)["ok"]
@@ -1046,5 +1049,198 @@ def test_owner_activity_released_on_error(memory_trust_home, error):
         with pytest.raises(error):
             await port.run_turn(task, [], None, asyncio.Event())
         assert "owner_turn" not in events.activity_reasons()
+
+    asyncio.run(run())
+
+
+def test_turn_queue_leaves_capacity_for_refresh_and_stop(memory_trust_home):
+    async def run():
+        host = manager.PluginManager(memory_trust_home)
+        access = access_for(host, "example-notebook")
+        package = access.generation.package
+        package.manifest["runtime"] = {"max_concurrency": 8, "type": "python_inproc"}
+        started = asyncio.Queue()
+        finish = asyncio.Event()
+
+        async def model(task, *args):
+            started.put_nowait((task["title"], task["_lead"].direct_input))
+            await finish.wait()
+            return RunnerResult("ok")
+
+        port = RuntimeExecutionPort(executor=model, _owners=access)
+
+        def launch(owner, title, cancel, rid=None):
+            task = dict(owner_id=owner, input_text="read", request_id=rid or str(uuid4()),
+                        target_provider="ollama", title=title)
+            return asyncio.create_task(port.run_turn(task, [], None, cancel))
+
+        stop = asyncio.Event()
+        tasks = [launch(str(i), i, stop if i == 0 else asyncio.Event()) for i in range(4)]
+        assert {await started.get() for _ in tasks} == {(i, False) for i in range(4)}
+        # The second request from the same owner waits outside the shared
+        # execution limit. A different owner should be able to run first.
+        queued = launch("1", 4, asyncio.Event())
+        rid = str(uuid4())
+        with session_input.incoming(package, {"request_id": rid, "text": "read"}, ["5"]):
+            assert port.bind_session_input("5", rid, "read")
+        cancel = asyncio.Event()
+        dropped = launch("5", 5, cancel, rid)
+        await asyncio.sleep(0)
+        cancel.set()
+        with pytest.raises(asyncio.CancelledError):
+            await dropped
+        next_turn = launch("5", 6, asyncio.Event(), rid)
+
+        reading = asyncio.Queue()
+        release = asyncio.Event()
+
+        async def read():
+            reading.put_nowait(True)
+            await release.wait()
+            return True
+
+        reads = [asyncio.create_task(host.perform(package, package.instance, read, read_request=True))
+                 for _ in range(8)]
+        for _ in range(7):
+            await reading.get()
+        assert len(package.calls) == 7 and package.waiting_calls == 1
+        assert started.empty()
+        async def stop_turn():
+            stop.set()
+
+        await host.perform(package, package.instance, stop_turn)
+        release.set()
+        assert all(await asyncio.gather(*reads))
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+        assert await started.get() == (6, True)
+        finish.set()
+        await asyncio.gather(*tasks[1:], next_turn, queued)
+        assert await started.get() == (4, False)
+        assert not package.owner_turns and not package.calls and not package.waiting_calls
+
+    asyncio.run(asyncio.wait_for(run(), 8))
+
+
+def test_unload_aborts_active_and_queued_work(memory_trust_home):
+    from types import SimpleNamespace
+
+    async def run():
+        host = manager.PluginManager(memory_trust_home)
+        access = access_for(host, "example-notebook")
+        package = access.generation.package
+        package.manifest["runtime"] = {"type": "python_inproc", "max_concurrency": 1}
+        package.instance.ctx = SimpleNamespace(attention=None)
+        started = asyncio.Queue()
+
+        async def hold(*args):
+            started.put_nowait(True)
+            await asyncio.Event().wait()
+
+        port = RuntimeExecutionPort(executor=hold, _owners=access)
+        turns = [asyncio.create_task(port.run_turn(
+            dict(owner_id="same", request_id=str(uuid4()), target_provider="ollama"), [], None, asyncio.Event()
+        )) for _ in range(2)]
+        await started.get()
+        first = asyncio.create_task(host.perform(package, package.instance, hold))
+        await started.get()
+        with pytest.raises(PluginError) as busy:
+            await host.perform(package, package.instance, hold)
+        assert busy.value.status == 429 and not package.waiting_calls
+        pending = asyncio.create_task(host.perform(package, package.instance, hold))
+        await asyncio.sleep(0)
+        assert package.waiting_calls == 1
+        await host.unload(package)
+        results = await asyncio.gather(*turns, first, pending, return_exceptions=True)
+        assert all(isinstance(r, asyncio.CancelledError) for r in results[:2])
+        assert all(isinstance(r, PluginError) and r.status == 409 for r in results[2:])
+        assert started.empty() and not package.owner_turns and not package.calls and not package.waiting_calls
+
+    asyncio.run(asyncio.wait_for(run(), 8))
+
+
+@pytest.mark.parametrize("case", ["ok", "legacy", "failed"])
+def test_followup_confirmation_after_owner_tool(memory_trust_home, monkeypatch, case):
+    import sqlite3
+
+    def fail_registration(*args):
+        raise sqlite3.OperationalError("busy")
+
+    if case == "failed":
+        monkeypatch.setattr(session_input, "remember_followup", fail_registration)
+
+    async def run():
+        host = manager.PluginManager(memory_trust_home)
+        access = access_for(host)
+        port = RuntimeExecutionPort(_owners=access)
+        assert port.supports_followup_confirmation and not port.supports_session_followup
+        project = access.generation.package
+        project.official = True
+        tool = dict(name="follow_git", description="关注", risk_level="L1", side_effect="write",
+                    scope="owner", owner_binding={"id": "project_id"}, parameters={
+                        "type": "object", "required": ["project_id"], "additionalProperties": False,
+                        "properties": {"project_id": {"type": "string"}, "continue_work": {"type": "boolean"}},
+                    })
+        project.manifest.update(tools=[tool], runtime={})
+        host.rebuild_tools()
+        turn = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
+        turn.instruction = "review"
+        ref = uuid4().hex
+        requests = []
+
+        async def invoke(name, args):
+            rid = port.followup_request_id()
+            assert rid and not port.followup_confirmed("p", rid, ref)
+            requests.append(rid)
+            if case == "legacy":
+                return {"ok": True, "_followup_id": ref}
+            return {"ok": True, "_followup_id": ref, "_followup_request_id": rid}
+
+        monkeypatch.setattr(project.instance, "invoke_tool", invoke, raising=False)
+        monkeypatch.setattr(get_policy_engine(), "is_session_allowed", lambda *a: True)
+        invocation = asyncio.create_task(turn.invoke("follow_git", {"continue_work": True}, "one"))
+        broker = get_approval_broker()
+        async with asyncio.timeout(3):
+            while not (pending := broker.list_approvals(status="pending")):  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        assert not requests
+        broker.resolve(pending[0]["id"], "once")
+        result = await invocation
+        assert result["ok"] and ref not in str(result)
+        assert port.followup_request_id() is None
+        restarted = RuntimeExecutionPort(_owners=access)
+        assert restarted.followup_confirmed("p", requests[0], ref) == (case == "ok")
+        if case != "ok":
+            assert not session_input.claim_followup(turn.owner, uuid4().hex, ref)
+            return
+        assert not restarted.followup_confirmed("q", requests[0], ref)
+        assert restarted.revoke_followup("p", ref)
+        assert not port.followup_confirmed("p", requests[0], ref)
+
+    asyncio.run(run())
+
+
+def test_event_cannot_register_owner_input_even_with_user_context(memory_trust_home, monkeypatch):
+    async def run():
+        host = manager.PluginManager(memory_trust_home)
+        access = access_for(host)
+        package = access.generation.package
+        package.official = True
+        port = RuntimeExecutionPort(_owners=access)
+        rid = str(uuid4())
+        args = {"request_id": rid, "text": "review", "project_id": "p"}
+        tool = {"name": "send", "risk_level": "L0", "parameters": {"properties": {}}}
+        monkeypatch.setattr(manager, "host", lambda: host)
+        monkeypatch.setattr(host, "binding", lambda name: (package, tool, None))
+
+        def invoke(name, args, binding):
+            return {"ok": port.bind_session_input("p", rid, args["text"])}
+
+        monkeypatch.setattr(host, "invoke_sync", invoke)
+        with safety_context(SafetyContext(scope_type="main_chat", user_message_id=2)):
+            assert not execute_tool("send", args, {"id": 1, "_plugin_event": True})[0]
+            assert not session_input.claim(access.owner("p"), rid, "review")
+            assert execute_tool("send", args, {"id": 2})[0]
+            assert session_input.claim(access.owner("p"), rid, "review").direct
 
     asyncio.run(run())

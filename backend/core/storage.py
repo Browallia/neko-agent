@@ -79,7 +79,8 @@ def native_thread_key(provider, field):
 # without rewriting archived messages or their old receipt table.
 EXCLUDED_CONTEXT_KINDS = "('cancelled', 'compaction', 'subtask_receipt')"
 CONTEXT_TURN_FILTER = f"""
-    coalesce(system_record,0)=0 AND morning_briefing IS NULL
+    (coalesce(system_record,0)=0 OR (context_kind='plugin_event' AND steer_status='done'))
+    AND morning_briefing IS NULL
     AND coalesce(capture_source,'') != 'drop'
     AND coalesce(steer_status,'done') NOT IN ('queued','running')
     AND context_kind NOT IN {EXCLUDED_CONTEXT_KINDS}
@@ -2276,6 +2277,9 @@ def context_messages(
             isinstance(decision, dict) and any(isinstance(decision.get(key), dict)
                                                for key in ("budget_pause", "circuit_break"))
         )
+        if row["context_kind"] == "plugin_event":
+            messages.append({"role": "assistant", "content": "\n".join(filter(None, (raw_reply, dec_hint, image_hint)))[:turn_limit]})
+            continue
         if not raw_content and row["callback_subtask_id"] is None and is_system_notice:
             # Keep the user's resolution even when a long delivery digest is clipped.
             title, hint = system_notice_parts(decision)

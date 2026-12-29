@@ -48,8 +48,12 @@ export function canCollapseReceipt(elapsed: boolean, pressed: boolean, hovered: 
   return elapsed && !pressed && !hovered;
 }
 
+export function highRiskApproval(item: PendingItem) {
+  return item.kind === "approval" && (item.approval.risk_level === "L2" || item.approval.risk_level === "L3");
+}
+
 export function inboxTone(items: readonly PendingItem[]) {
-  return items.some(item => item.kind === "approval") ? "warning" : items.length ? "ordinary" : "hidden";
+  return items.some(highRiskApproval) ? "warning" : items.length ? "ordinary" : "hidden";
 }
 
 export function sortInbox(items: PendingItem[]) {

@@ -1,11 +1,11 @@
 import { tr } from "../i18n/index.ts";
 import { ShieldAlert, SquareCheckBig } from "lucide-react";
-import { inboxTone, type PendingItem } from "../lib/pending-inbox";
+import { highRiskApproval, inboxTone, type PendingItem } from "../lib/pending-inbox";
 
 export function PendingInboxTrigger({ items, onOpen }: { items: PendingItem[]; onOpen: () => void }) {
   const tone = inboxTone(items);
   if (tone === "hidden") return null;
-  const highRisk = items.filter(item => item.kind === "approval").length;
+  const highRisk = items.filter(highRiskApproval).length;
   return (
     <button type="button" className={`approval-top-pill decision-inbox-trigger ${tone}`}
       data-neko-protected="approval-card" aria-haspopup="dialog"

@@ -86,6 +86,7 @@ export function ApprovalCard({
   const previewText = (item.command_preview || "").trim();
   const isLongPreview = previewText.length > 220 || previewText.split("\n").length > 4;
   const scope = item.impact_scope || {};
+  const showReversible = !native && typeof scope.reversible === "boolean";
   const paths = Array.isArray(scope.paths) ? scope.paths.filter(Boolean) : [];
 
   async function handleAction(decision: ApprovalDecisionScope, reason = "") {
@@ -111,7 +112,7 @@ export function ApprovalCard({
         <div className="ac-badges">
           <span className="ac-level-badge">
             <ShieldAlert aria-hidden="true" />
-            {inbox && onceOnly ? tr("高危操作确认") : item.risk_level === "L3" ? tr("高风险确认") : tr("需要确认")}
+            {inbox && (item.risk_level === "L2" || item.risk_level === "L3") ? tr("高危操作确认") : item.risk_level === "L3" ? tr("高风险确认") : tr("需要确认")}
           </span>
           <span className="ac-cat-badge">{tr("操作：")}{native ? tr("沙箱外执行命令") : categoryLabel(item.category)}</span>
           {item.scope_type === "subtask" && item.subtask_id && (
@@ -143,8 +144,8 @@ export function ApprovalCard({
         </div>
       )}
 
-      {(!native || paths.length > 0) && <div className="ac-scope-row">
-        {!native && <span className={"ac-scope-chip" + (scope.reversible === false ? " warn" : "")}>
+      {(showReversible || paths.length > 0) && <div className="ac-scope-row">
+        {showReversible && <span className={"ac-scope-chip" + (scope.reversible === false ? " warn" : "")}>
           {tr("可撤销：")}{scope.reversible === false ? tr("否") : tr("是")}
         </span>}
         {paths.slice(0, 2).map((p) => (

@@ -564,6 +564,7 @@ class PluginManager:
             pump.cancel()
             await asyncio.gather(pump, return_exceptions=True)
         instance, package.instance = package.instance, None
+        package.call_released.set()
         retired = runtime_registry.detach(package.id)
         if retired:
             with storage.database() as db:
@@ -580,7 +581,7 @@ class PluginManager:
         self.rebuild_tools()
         self.rebuild_skills()
         package.router = None
-        tasks = package.calls | package.active_streams
+        tasks = package.calls | package.active_streams | package.owner_turns
         if package.worker:
             tasks.add(package.worker)
             package.worker = None
@@ -780,12 +781,33 @@ class PluginManager:
             raise PluginError("插件已停用", 409) from None
         finally:
             package.calls.discard(task)
+            package.call_released.set()
 
-    async def perform(self, package, instance, operation, *args):
+    async def perform(self, package, instance, operation, *args, read_request=False):
         if package.instance is not instance:
             raise PluginError("插件已停用或重载", 409)
-        if len(package.calls) + len(package.active_streams) >= package.manifest["runtime"].get("max_concurrency", 4):
-            raise PluginError("插件并发调用已满", 429)
+        limit = package.manifest["runtime"].get("max_concurrency", 4)
+        owner = owns_tasks(package)
+        # A dashboard refresh must leave room for e.g. stopping a turn.
+        if owner and read_request and limit > 1:
+            limit -= 1
+        if len(package.calls) + len(package.active_streams) >= limit:
+            if not owner or package.waiting_calls >= 32:
+                raise PluginError("插件并发调用已满", 429)
+            # Briefly absorb simultaneous reads. Never run a stale handler after
+            # unload and never enqueue an operation that has already started.
+            package.waiting_calls += 1
+            try:
+                async with asyncio.timeout(0.25):
+                    while len(package.calls) + len(package.active_streams) >= limit:
+                        package.call_released.clear()
+                        await package.call_released.wait()
+                        if package.instance is not instance:
+                            raise PluginError("插件已停用或重载", 409)
+            except TimeoutError:
+                raise PluginError("插件正忙，请稍后重试", 429) from None
+            finally:
+                package.waiting_calls -= 1
         task = asyncio.create_task(quotas.call(operation, *args))
         with self.track_call(package, task):
             try:

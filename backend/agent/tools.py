@@ -395,6 +395,17 @@ def execute_tool(
         get_policy_engine,
     )
 
+    if turn.get("_plugin_event"):
+        from backend.core.event_analysis import EVENT_TOOLS
+
+        invalid_dispatch = name == "dispatch_subtask" and (
+            args.get("task_mode") not in ("review", "research")
+            or any(args.get(k) for k in ("workdir", "base_ref", "depends_on"))
+        )
+        if name not in EVENT_TOOLS or invalid_dispatch:
+            with storage.database() as db:
+                error = i18n.ui_text(db, "chat.event_read_only")
+            return False, {"ok": False, "error": error, "safety_denied": True}, error, None
     service = plugins.host()
     binding = service.binding(name) if service else None
     caller = bound_safety_context()

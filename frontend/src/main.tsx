@@ -3576,7 +3576,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     </article>;
                   }
                   const isUiCardOnly =
-                    Boolean(t.ui_cards?.length || t.decision || t.attention_cards?.length) &&
+                    Boolean(t.system_record || t.ui_cards?.length || t.decision || t.attention_cards?.length) &&
                     !t.content &&
                     !t.attachment &&
                     !t.callback_subtask_id;

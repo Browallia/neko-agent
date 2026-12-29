@@ -86,6 +86,7 @@ from backend.core import (
     delivery_gate,
     devices,
     embeddings,
+    event_analysis,
     events,
     i18n,
     media,
@@ -790,7 +791,8 @@ def messages(
         where = {"active": "m.filed=0", "history": "1", "archive": "m.filed=1"}[view]
         rows = db.execute(
             TURN_SQL
-            + f"WHERE {where} AND (? IS NULL OR m.id<?) ORDER BY m.id DESC LIMIT 100",
+            + f"""WHERE {where} AND m.context_kind!='silent_event'
+                AND NOT (m.context_kind='plugin_event' AND m.steer_status='merged') AND (? IS NULL OR m.id<?) ORDER BY m.id DESC LIMIT 100""",
             (before, before),
         ).fetchall()
         turns = hydrate_turns(db, rows[::-1])
@@ -1339,7 +1341,8 @@ def generate_events(turn, cloud, provider, *, images=()):
         yield {"delta": turn["reply"]}
         return
     text = model_text(turn)
-    if not images and text and not turn["attachments"] and "_continuation_context" not in turn:
+    if (not images and text and not turn["attachments"]
+            and "_continuation_context" not in turn and not turn.get("_plugin_event")):
         with database() as db:
             images = storage.previous_interrupted_images(db, turn["id"])
     execution = turn.get("_execution")
@@ -1395,6 +1398,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         context_epoch = None
         live_chunks: list[str] = []
         streamed_tail = ""
+        streamed_live = False
         with database() as db:
             language = i18n.output_language(db, execution.meta.accept_language if execution and execution.meta else "")
             approval_checkpoint = db.execute(
@@ -1434,7 +1438,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                     return agent.run_deepseek_turn(turn, prompt)
 
             prompt = model_text(turn)
-            auto_comp = compaction.prepare_turn_rotation(
+            auto_comp = None if turn.get("_plugin_event") else compaction.prepare_turn_rotation(
                 before_id=turn["id"], provider="ollama" if local_model else effective_provider,
                 model=model, input_chars=len(prompt), preference_choice=bool(turn.get("_preference_choice")),
             )
@@ -1443,7 +1447,6 @@ def generate_events(turn, cloud, provider, *, images=()):
             with database() as db:
                 context_epoch = compaction.session_epoch(db)
             turn["_context_epoch"] = context_epoch
-            streamed_live = False
             request = turn.get("_batch_request") or turn["content"]
 
             def memory_requests():
@@ -1471,6 +1474,8 @@ def generate_events(turn, cloud, provider, *, images=()):
                         live_chunks.clear()
                         yield {"replace": True, "delta": ""}
                     elif "delta" in ev and ev.get("live"):
+                        if turn.get("_plugin_event"):
+                            continue
                         streamed_live = True
                         live_chunks.append(ev["delta"])
                         runtime_trace.delta()
@@ -1509,12 +1514,15 @@ def generate_events(turn, cloud, provider, *, images=()):
                         tool_calls_trace = ev["finish"]["tool_calls"]
                         if ev["finish"].get("decision") is not None:
                             decision_card = ev["finish"]["decision"]
-                        if ev["finish"].get("streamed_live"):
+                        if ev["finish"].get("streamed_live") and not turn.get("_plugin_event"):
                             streamed_live = True
                         answer = ev["finish"]["reply"]
                         if answer:
                             runtime_trace.delta()
         except budget_guard.BudgetExceeded as exc:
+            if turn.get("_plugin_event"):
+                turn["_continuation_error"] = i18n.t("chat.analysis_incomplete", language)
+                return
             with database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 plan = db.execute("SELECT * FROM continuation_plans WHERE id=?",
@@ -1672,14 +1680,16 @@ def generate_events(turn, cloud, provider, *, images=()):
                 logger.warning("Could not archive main-chat long reply for message %s", reply_id())
                 report_path = None
                 report_chars = None
+        context_kind = "plugin_event" if turn.get("_plugin_event") else "chat"
+        if context_kind == "plugin_event" and completed and not decision_card and answer.strip() == event_analysis.SILENT:
+            answer, context_kind = "", "silent_event"
         if answer and not streamed_live:
             yield {"delta": answer}
         elif streamed_tail:
             yield {"delta": streamed_tail}
         if notice:
             answer = notice + ("\n\n" + answer if answer else "")
-        context_kind = "chat"
-        if generated_receipt and tool_calls_trace and all(
+        if not turn.get("_plugin_event") and generated_receipt and tool_calls_trace and all(
             call.get("ok") and call.get("name") in ("dispatch_subtask", "retry_subtask")
             for call in tool_calls_trace
         ):
@@ -1704,6 +1714,8 @@ def generate_events(turn, cloud, provider, *, images=()):
                     reply_id(),
                 ),
             )
+            if context_kind == "silent_event":
+                db.execute("UPDATE messages SET steer_status='done' WHERE id=?", (reply_id(),))
             storage.sync_message_fts(db, reply_id())
             if "_continuation_context" in turn:
                 continuations.settle_delivery(
@@ -1722,9 +1734,10 @@ def generate_events(turn, cloud, provider, *, images=()):
                 })
         if completed:
             turn["_decision_applied"] = True
-            turn["_context_precompute"] = (effective_provider, model, context_epoch)
+            if not turn.get("_plugin_event"):
+                turn["_context_precompute"] = (effective_provider, model, context_epoch)
         if (
-            not choice
+            not choice and not turn.get("_plugin_event")
             and not (decision_card or {}).get("preference_conflict")
         ):
             turn["_organize"] = True
@@ -1742,6 +1755,13 @@ def continuation_reply(turn):
             yield {"decision": card}
         return
     provider = selection()[0]
+    cloud = available_chat_model(turn, provider)
+    if cloud is not None:
+        yield from generate_events(turn, cloud, provider)
+
+
+def available_chat_model(turn, provider):
+    """Return cloud flag, or None when the selected route cannot run."""
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
     if not runtime_registry.main_selectable(effective_provider):
         with database() as db:
@@ -1750,9 +1770,12 @@ def continuation_reply(turn):
     cloud = effective_provider == "deepseek" and bool(config.DEEPSEEK_API_KEY)
     if offline(provider) or (effective_provider == "deepseek" and not cloud):
         with database() as db:
-            turn["_continuation_error"] = i18n.ui_text(db, "chat.no_model")
+            key = "chat.no_model"
+            if turn.get("context_kind") == "plugin_event":
+                key = "chat.analysis_key" if effective_provider == "deepseek" and not cloud else "chat.analysis_offline"
+            turn["_continuation_error"] = i18n.ui_text(db, key)
         return
-    yield from generate_events(turn, cloud, provider)
+    return cloud
 
 
 def start_continuation_chat(app, lock, plan_id, turn):
@@ -1764,13 +1787,37 @@ def start_continuation_chat(app, lock, plan_id, turn):
     )
 
 
+def start_plugin_chat(app, lock, scheduler, turn, prompt, review_only):
+    meta = chat_meta(selection()[0])
+    execution = scheduler.execution(turn["id"], turn["id"], meta, allow_steer=False)
+
+    def replies():
+        # Install private inputs after chat_started, exactly as for queued chats.
+        turn["_execution"] = execution
+        cloud = available_chat_model(turn, meta.provider)
+        if cloud is None or not event_analysis.prepare(turn, prompt, meta.provider, meta.model):
+            return
+        if not review_only:
+            yield from generate_events(turn, cloud, meta.provider)
+            return
+        try:
+            yield from event_analysis.review_excerpts(turn, prompt, meta)
+        except Exception as exc:
+            key = "chat.analysis_incomplete" if isinstance(exc, budget_guard.BudgetExceeded) else "chat.review_failed"
+            with database() as db:
+                turn["_continuation_error"] = i18n.ui_text(db, key)
+
+    return start_chat(app, lock, turn, replies, execution=execution)
+
+
 async def continuation_worker(app):
     while True:
         try:
             # MCP tools can schedule from another process sharing this SQLite database.
             if (
                 not events.is_quiesced() and not events.is_draining() and not has_queued_user_messages()
-                and await asyncio.to_thread(continuations.has_ready)
+                and (await asyncio.to_thread(continuations.has_ready)
+                     or await asyncio.to_thread(event_analysis.has_ready))
             ):
                 lock = chat_lock(app)
                 await lock.acquire()
@@ -1778,14 +1825,17 @@ async def continuation_worker(app):
                 try:
                     scheduler = get_chat_scheduler(app)
                     with scheduler.admission:
-                        ready = (
-                            None if events.is_quiesced() or events.is_draining() or has_queued_user_messages()
-                            else continuations.next_turn(source_enabled=lambda source:
+                        ready = batch = None
+                        if not events.is_quiesced() and not events.is_draining() and not has_queued_user_messages():
+                            ready = continuations.next_turn(source_enabled=lambda source:
                                 plugin_manager.continuation.enabled(plugin_manager.host(), source))
-                        )
+                            if not ready:
+                                batch = event_analysis.claim()
                     if ready:
                         plan_id, turn = ready
                         worker = start_continuation_chat(app, lock, plan_id, turn)
+                    elif batch:
+                        worker = start_plugin_chat(app, lock, scheduler, *batch)
                 finally:
                     if worker is None:
                         lock.release()

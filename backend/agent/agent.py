@@ -146,7 +146,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     choice = turn.get("_preference_choice")
     recent_limit, max_turn_chars, profile_budget = compaction.prompt_budget(provider, model)
     handoff_id = None
-    native = compaction.is_native(provider) and compaction.context_v2_enabled()
+    event = bool(turn.get("_plugin_event"))
+    native = not event and compaction.is_native(provider) and compaction.context_v2_enabled()
     cold_background = {} if native else None
     native_directives = []
     ref_context = turn.setdefault("_memory_ref_context", memory_refs.Context())
@@ -375,8 +376,12 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             ]
         if round_idx < round_limit - 1 and not (provider == "ollama" and images):
             round_tools = (round_tools or []) + web_registry.schemas()
+        if event:
+            from backend.core.event_analysis import tool_schemas as event_tool_schemas
+
+            round_tools = list(event_tool_schemas(round_tools))
         mcp_ctx = None
-        if round_tools is not None and (
+        if not event and round_tools is not None and (
             provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)
             or provider == "agy" and agy_resident.selected() and not memory_retry
         ):
@@ -406,7 +411,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             provider, model, messages, round_tools, effort,
             prefix_hash=prefix_hash, session_state=cli_session_state,
             images=images if not cli_session_state.get("session_id") else (),
-            web_settings=web_settings,
+            web_settings=None if event else web_settings,
+            **({"isolated": True} if event else {}),
             mcp_turn_ctx=mcp_ctx,
             trust_turn_id=trust_turn_id,
             ref_context=ref_context if native and not turn.get("_budget_checkpoint") else None,
@@ -488,14 +494,14 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     if ev["round_end"].get("streamed"):
                         round_streamed = True
                     if (
-                        not round_tool_calls
+                        not event and not round_tool_calls
                         and ev["round_end"].get("topic")
                         and not config.USE_DEEPSEEK
                     ):
                         with database() as db:
                             topics.link(db, turn["id"], ev["round_end"]["topic"])
                     elif (
-                        provider in ("agy", "codex")
+                        not event and provider in ("agy", "codex")
                         and not round_tool_calls
                         and not created_subtasks
                         and ev["round_end"].get("casual")
@@ -820,7 +826,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     if not full_answer and not decision_card and guard_answer:
         full_answer = "未取得可核验的操作结果。"
         yield {"delta": full_answer}
-    if handoff_id and (full_answer.strip() or tool_trace):
+    if not event and handoff_id and (full_answer.strip() or tool_trace):
         compaction.mark_handoff_consumed(handoff_id)
 
     yield {

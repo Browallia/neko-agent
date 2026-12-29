@@ -66,6 +66,7 @@ dialog.decision-inbox > .decision-inbox-head {
 .decision-inbox-card.high-risk { border-color: color-mix(in srgb, var(--status-warn) 35%, var(--border-default)); }
 .decision-inbox-meta, .decision-inbox-links { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; }
 .decision-inbox-meta { color: var(--text-secondary); font-size: 12px; }
+.decision-inbox-meta > span { min-width: 0; overflow-wrap: anywhere; }
 .decision-inbox-meta .plugin { background: var(--domain-work-bg, var(--accent-soft)); }
 .decision-inbox-links { margin-inline-start: auto; }
 .decision-inbox button:not(.ac-btn, .dc-option, .dc-inline-confirm, .primary, .dialog-close, .sheet-handle) { color: inherit; }

@@ -14,7 +14,7 @@
 - 进程模式不回退到进程内执行。Linux 上可使用支持用户和网络命名空间的 Bubblewrap。其他平台可设置 `NEKO_PLUGIN_SANDBOX_IMAGE` 指向本机 Podman 或 Docker 中预先准备的受信 Linux 镜像（提供 `python`，版本符合宿主最低要求）；宿主不自动拉取镜像。镜像不得内置凭据。
 - 进程只接收快照、公共 SDK、非密配置与调用参数，不挂载宿主工作区或数据库，不继承宿主令牌。通过标准输入输出传输换行分帧的 JSON-RPC 2.0，`initialize` 协商协议版本 1。每代进程串行执行，超时或协议异常会终止该代并撤下工具，手动重载建立新进程，不重放原请求。
 - v1 支持工具、事件钩子、设置动作与 API 型 provider。`ctx.http` 代理缓冲的公网请求，仍由宿主校验网络权限（响应上限 1 MiB）。不传输原生 CLI profile、服务句柄、宿主密钥或任意宿主方法；依赖这些对象、路由器、存储或私有导入的插件需要适配，不能只改类型。不要将访问令牌放入普通配置。
-- `max_concurrency` 默认 4、范围 1–16，超额拒绝；`timeout_sec` 范围 1–120 秒。工具结果和单个 RPC 帧上限 2 MiB，插件 HTTP 接口响应上限 16 MiB。进程内 `ctx.http` 的出站限制见下文。
+- `max_concurrency` 默认 4、范围 1–16。普通插件超额时立即拒绝，支持独立会话的插件可短暂等待，详见下文。`timeout_sec` 范围 1–120 秒。工具结果和单个 RPC 帧上限 2 MiB，插件 HTTP 接口响应上限 16 MiB。进程内 `ctx.http` 的出站限制见下文。
 
 ## `ctx.http`：受管出站请求
 
@@ -199,6 +199,8 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 ## 1.7.0 独立会话与事件回执
 
 - 需要独立会话的插件同时申请 `runtime:invoke` 和 `runtime:owner`。在 `ctx.runtime.run_turn` 的任务中传入本插件内的 `owner_id` 和稳定的请求 UUID `request_id`。宿主按插件 ID 和会话 ID 分隔任务。执行中的子任务无法再委派。插件可通过 `ctx.runtime.list_tasks(owner_id)` 查询本会话任务。
+- 独立会话和插件接口分别计数。每个插件最多同时执行 4 轮，等待确认也计入这 4 轮。同一会话按提交顺序串行处理，排队时不会消耗用户输入或模型预算。运行和排队合计达到 64 轮后，新请求返回 `meta.deferred`，调用方可稍后用原请求编号重试。停用插件会取消运行和排队中的会话。
+- 有 `runtime:owner` 权限的插件，其接口、工具调用和活动响应流共用 `max_concurrency`。上限大于 1 时，GET 和 HEAD 请求留出一个名额供停止等操作使用。超额时最多 32 个调用可等待 250 毫秒，超出等候人数或时间会收到 429。仅在处理函数开始前等待，不自动重复执行。
 - 用户在工作台发送消息或主会话转交要求时，入队前调用 `ctx.runtime.bind_session_input(owner_id, request_id, text)`。工作台用 JSON POST 提交 UUID 和正文。执行时在 `run_turn` 传入同一编号和 `input_text`。宿主核对本次调用、会话和正文，每条消息只处理一次。任务回执沿用 `delivery_id`，无需重新登记。普通事件可以汇报，不自动获得派发权。
 - `workdir` 是默认起点。负责人可在用户交办范围内选择其他真实目录，插件工具可用 `ctx.runtime.caller_has_input()` 检查本次调用是否关联交办。执行仍沿用宿主的工作树和审批策略。
 - 插件工具可声明 `"owner_binding": {"id": "note_id", "omit": ["folders"]}`。宿主从提供给该会话的参数中去掉这些字段，调用时注入当前会话 ID。仅限此类会话的工具再声明 `"scope": "owner"`。其他工具仍按原规则对主会话开放。
@@ -216,3 +218,16 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 | `runtime:codex_history` | `ctx.runtime.codex_history_home()` | 返回本机历史目录。插件必须限制到用户指定的会话，只读打开索引，不得读取凭据。 |
 
 这两项是受信任的进程内插件权限。宿主检查当前授权和实例，插件仍需核对用户指定的目录与会话。授权历史查阅不代表可以向原会话发送消息。
+
+### 独立会话接续已确认的工作
+
+新建或替换续跑关联前检查 `getattr(ctx.runtime, "supports_followup_confirmation", False)`。旧宿主缺少该能力时仅支持普通关注，要求续跑时提示升级。新宿主将旧标记 `supports_session_followup` 设为 False，阻止按旧流程提前替换关联。已登记的编号仍能使用。只返回 `_followup_id` 不会获得新授权。
+
+1. 用户明确交办后，负责人在新增关注时传 `continue_work: true`。每次都需确认。获批工具内调用同步方法 `ctx.runtime.followup_request_id()`，同一会话请求、工具名和调用编号得到同一请求编号。其他场合返回 None。跨组件重试沿用原编号。
+2. 来源为该请求持久保存待确认的随机关联编号，保留当前有效关联。两个编号均为 32 位小写十六进制字符串。对同一请求重试返回相同编号。工具成功返回 `{"ok": true, "_followup_request_id": request_id, "_followup_id": followup_id}`。宿主在本地事务中保存交办与确认记录，向模型返回 `continuing`，不返回内部编号。
+3. 工具返回后或重启时，负责人插件在后台线程调用同步方法 `ctx.runtime.followup_confirmed(owner_id, request_id, followup_id)`。只有返回 True 才能通知来源在本地事务中切换关联。超时、异常或 False 时保留原关联。丢失切换回执时重复查询并幂等切换。不要在数据库事务中等待其他组件。
+4. 取消关注或替换后，最后一个引用解除时调用同步方法 `ctx.runtime.revoke_followup(owner_id, followup_id)`。待确认编号也需撤销。重复撤销返回 True，延迟的登记不能重新启用已撤销编号。撤销只阻止之后的领取。
+
+插件为匹配的新事件调用 `run_turn` 时，传入同一 `owner_id`、对应的 `followup_id` 和每批稳定的 `request_id`。宿主只恢复本会话登记的原始要求。外部内容仍为参考资料。不同交办分批发送，取消关注时停止传递编号，重新关注不复用旧编号。普通消息不能直接传入交办正文获得派发工具。没有交办的后台轮次只展示只读工具。
+
+确认卡处理成功时可返回 `{"ok": true, "feedback": "已转交，正在等待接收"}`。宿主仅展示脱敏后的短回执，不触发模型。回执须区分已安排投递和已经完成。

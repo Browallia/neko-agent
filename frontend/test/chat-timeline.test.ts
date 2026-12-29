@@ -111,3 +111,24 @@ test("two projects keep their own cards when a progress update arrives", () => {
   }
   assert.deepEqual(timeline[0].ui_cards?.map(card => card.title), ["updated", "second"]);
 });
+
+test("a quiet plugin turn leaves no empty reply or duplicate tool chips", () => {
+  const previous = turn(1, "done");
+  const current = { ...turn(2, "running"), system_record: 1, content: "" };
+  const done = { ...current, steer_status: "done" as const, context_kind: "silent_event" };
+  const event = { type: "chat_done" as const, id: 2, turn: done };
+  assert.deepEqual(applyChatEvent([previous, current], { id: 2, status: "" }, event), [previous]);
+});
+
+test("steering a background event removes its empty row and keeps the user's reply", () => {
+  const cursor = { id: 1, seq: 0, status: "" };
+  const event = { ...turn(1, "running"), system_record: 1, content: "", context_kind: "plugin_event" };
+  const result = applyChatEvent([event, turn(2, "queued")], cursor, {
+    type: "chat_steered", id: 2, from_id: 1, turn: turn(2, "running"),
+  });
+  assert.deepEqual(result.map(t => t.id), [2]);
+  const done = applyChatEvent(result, { ...cursor, id: 2 }, {
+    type: "chat_done", id: 2, turn: { ...turn(2, "done"), reply: "收到" },
+  });
+  assert.equal(done[0].reply, "收到");
+});

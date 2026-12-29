@@ -30,7 +30,7 @@ def _split_marker_tail(text):
     return text, ""
 
 
-def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None, memory_retry=False, trust_turn_id=None, ref_context=None):
+def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None, memory_retry=False, trust_turn_id=None, ref_context=None, isolated=False):
     telemetry.prompt(messages, tools)
 
     async def reserve(prepared_messages, checkpoint):
@@ -46,6 +46,15 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
             return await reserve(prepared_messages, [])
 
         metered = bool(budget_pipeline and provider == "codex" and model in codex_deepseek.MODELS)
+        if isolated:
+            import tempfile
+
+            with tempfile.TemporaryDirectory(prefix="event-") as cwd:
+                yield from cli_chat.stream(
+                    provider, model, messages, None, effort, allow_tools=False, isolated_cwd=cwd,
+                    **({"metered_request": reserve_bridge} if metered else {}),
+                )
+            return
         yield from cli_chat.stream(
             provider, model, messages, tools, effort,
             prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,

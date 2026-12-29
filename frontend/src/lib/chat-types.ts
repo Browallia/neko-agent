@@ -385,6 +385,7 @@ export type AttentionCard = {
 };
 
 export type Turn = {
+  context_kind?: string;
   turn_outcome?: "answered" | "blocked" | "needs_decision" | "dispatched";
   mentions?: MentionRef[];
   memory_refs?: MemoryRef[] | null;

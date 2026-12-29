@@ -5,7 +5,9 @@ import { registerHooks } from "node:module";
 import { Window } from "happy-dom";
 import { act, createElement } from "react";
 import ts from "typescript";
+import { inboxTone } from "../src/lib/pending-inbox.ts";
 import {
+  approvalSource,
   buildResolvePayload,
   categoryLabel,
   formatApprovalReceipt,
@@ -46,7 +48,21 @@ test("categoryLabel maps known categories to human-readable Chinese", () => {
   assert.equal(categoryLabel("prod_deploy"), "强推 / 发布");
   assert.equal(categoryLabel("credential"), "敏感凭证");
   assert.equal(categoryLabel("space_delete"), "删除空间");
-  assert.equal(categoryLabel("unknown_cat"), "高危操作");
+  assert.equal(categoryLabel("unknown_cat"), "需要确认");
+  assert.equal(categoryLabel("safe"), "需要确认");
+  assert.equal(categoryLabel("tool_action"), "调用工具");
+});
+
+test("project approvals retain their source and only elevated risks trigger a warning", () => {
+  const approval = makeItem({ adapter: "project", scope_type: "subtask", risk_level: "L1",
+    session_key: "lead:demo/p", impact_scope: { session_title: "项目甲" } });
+  assert.equal(approvalSource(approval), "项目会话 · 项目甲");
+  assert.equal(approvalSource({ ...approval, impact_scope: null }), "项目会话");
+  assert.equal(approvalSource(makeItem()), "主会话");
+  assert.equal(approvalSource(makeItem({ scope_type: "subtask", subtask_id: 51 })), "子任务 #51");
+  const item = { kind: "approval", approval, item_uid: "a", state_version: 1, created_at: "" } as const;
+  assert.equal(inboxTone([item]), "ordinary");
+  assert.equal(inboxTone([item, { ...item, approval: makeItem() }]), "warning");
 });
 
 test("countdown formats remaining mm:ss and expires cleanly", () => {
@@ -162,6 +178,7 @@ test("ApprovalCard shows the permanent rule scope before approval and while savi
   assert.doesNotMatch(container.textContent, /本会话放行|以后同类操作不再询问|记住后|可撤销/);
   await act(async () => root.render(createElement(ApprovalCard, { item, onResolve })));
   assert.match(container.textContent, /本会话放行/);
+  assert.doesNotMatch(container.textContent, /高危操作|可撤销/);
 
   const hint = container.querySelector<HTMLParagraphElement>(".ac-rule-hint");
   assert.ok(hint);
