@@ -172,9 +172,10 @@ def test_dream_reclassifies_before_reporting_and_refreshes_manual_briefing(
         ) == ("stock", topic_id)
     routines.run(sid, manual=True, now=now)
     with storage.database() as db:
+        # Exercise the manual override without moving the clock before the fixture activity.
         card = next(
             c
-            for c in dreaming.hub_cards(db, now.replace(hour=6))
+            for c in dreaming.hub_cards(db, now, ready=False)
             if c["kind"] == "dreaming"
         )
         assert card["headline"] == report["headline"]
