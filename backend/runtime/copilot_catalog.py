@@ -92,7 +92,25 @@ def _load_disk_cache() -> dict[str, Any]:
         return {}
 
 
-def update_from_session(payload: dict[str, Any]) -> None:
+def _vision_flag(item: dict[str, Any]) -> bool | None:
+    meta = item.get("_meta")
+    for source in (item, meta, meta.get("github.com/copilot") if isinstance(meta, dict) else None):
+        if not isinstance(source, dict):
+            continue
+        caps = source.get("capabilities")
+        for data in (source, caps, caps.get("supports") if isinstance(caps, dict) else None):
+            if not isinstance(data, dict):
+                continue
+            for key in ("supports_vision", "supportsVision", "copilotSupportsVision", "vision"):
+                if type(value := data.get(key)) is bool:
+                    return value
+            modalities = data.get("inputModalities", data.get("input_modalities"))
+            if isinstance(modalities, list) and modalities and all(isinstance(m, str) for m in modalities):
+                return "image" in modalities
+    return None
+
+
+def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None = None) -> None:
     """Persist live model catalog and config options discovered from ACP session/new."""
     if not isinstance(payload, dict):
         return
@@ -118,6 +136,8 @@ def update_from_session(payload: dict[str, Any]) -> None:
                     entry_meta["usage"] = raw_meta["copilotUsage"]
                 if isinstance(raw_meta.get("copilotPriceCategory"), str):
                     entry_meta["price_category"] = raw_meta["copilotPriceCategory"]
+            if (vision := _vision_flag(item)) is not None:
+                entry_meta["supports_vision"] = vision
             meta_out[mid] = entry_meta
 
     efforts_list: list[str] = []
@@ -126,10 +146,15 @@ def update_from_session(payload: dict[str, Any]) -> None:
         if not isinstance(opt, dict):
             continue
         oid = str(opt.get("id") or "").strip()
-        if oid == "model" and not models_out:
+        if oid == "model":
+            from_options = not models_out
             for choice in opt.get("options") or ():
                 if isinstance(choice, dict) and isinstance(choice.get("value"), str):
-                    models_out.append(choice["value"].strip())
+                    mid = choice["value"].strip()
+                    if from_options and mid:
+                        models_out.append(mid)
+                    if mid in models_out and (vision := _vision_flag(choice)) is not None:
+                        meta_out.setdefault(mid, {}).setdefault("supports_vision", vision)
         elif oid in ("reasoning_effort", "reasoningEffort"):
             for choice in opt.get("options") or ():
                 val = choice.get("value") if isinstance(choice, dict) else choice
@@ -143,6 +168,9 @@ def update_from_session(payload: dict[str, Any]) -> None:
 
     if not models_out and not efforts_list and not tiers_list:
         return
+    if prompt_images is False:
+        for mid in models_out:
+            meta_out.setdefault(mid, {})["supports_vision"] = False
 
     with _LOCK:
         if models_out:
@@ -231,6 +259,17 @@ def model_meta() -> dict[str, dict[str, Any]]:
     disk = _load_disk_cache()
     raw = disk.get("meta")
     return dict(raw) if isinstance(raw, dict) else {}
+
+
+def supports_vision(model: str = "") -> bool:
+    mid = (model or "").strip()
+    if mid in ("", "default"):
+        mid = choices()[0]
+    entry = model_meta().get(mid)
+    if isinstance(entry, dict) and (flag := _vision_flag(entry)) is not None:
+        return flag
+    # Older ACP catalogs only list models. The live handshake still has the final veto.
+    return mid in DEFAULT_MODELS or mid in choices()
 
 
 def record_usage_sample(sample: dict[str, Any]) -> None:

@@ -387,7 +387,7 @@ class RuntimeProviderRegistry:
         return m.context_window if m else None
 
     def supports_vision(self, pid: str, model: str = "") -> bool:
-        if pid == "codex":
+        if pid in ("codex", "copilot"):
             return self.get_adapter(pid).supports_vision(model)
         if pid in ("agy", "claude", "dsh", "ollama"):
             return True

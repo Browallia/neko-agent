@@ -211,6 +211,34 @@ MESSAGES = {
         "图片已保存。当前执行器无法读取图片，请切换到支持图片的模型。",
         "Image saved. Switch to a model that can read images to use it in chat.",
     ),
+    "chat.unconfirmed_turn": (
+        "连接中断，无法确认请求是否已执行。为避免重复操作，未自动重试，请先核实结果。",
+        "The connection was lost. Your request may have run, so it wasn’t retried. Check the result before trying again.",
+    ),
+    "copilot.install": (
+        "请先安装或更新 GitHub Copilot。",
+        "Install or update GitHub Copilot to continue.",
+    ),
+    "copilot.sign_in": (
+        "请在 Neko 中重新登录 GitHub Copilot。",
+        "Sign in to GitHub Copilot again in Neko.",
+    ),
+    "copilot.isolation": (
+        "无法安全启动 GitHub Copilot。请为 Neko 使用独立的配置目录，不要添加外部工具。",
+        "GitHub Copilot can’t start safely. Use a separate settings folder for Neko with no external tools.",
+    ),
+    "copilot.resume": (
+        "GitHub Copilot 无法恢复这段对话，请开始新对话。",
+        "GitHub Copilot couldn’t resume this conversation. Start a new one.",
+    ),
+    "copilot.incomplete": (
+        "GitHub Copilot 未能完成本次回复。",
+        "GitHub Copilot couldn’t finish this reply.",
+    ),
+    "copilot.truncated": (
+        "回复已达到长度上限，尚未完成。请检查已有内容，再决定是否继续。",
+        "The reply reached its length limit and is incomplete. Review it before continuing.",
+    ),
     "chat.no_model": (
         "当前没有可执行续跑的主聊模型。",
         "No chat model is available to continue this task.",

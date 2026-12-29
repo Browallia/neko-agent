@@ -268,10 +268,18 @@ def _stderr_suffix(proc: asyncio.subprocess.Process, workdir: str | None = None)
     return "；错误输出：" + " | ".join(lines)[-500:]
 
 
-async def send_jsonl(proc: asyncio.subprocess.Process, payload: dict[str, Any]) -> None:
+async def send_jsonl(
+    proc: asyncio.subprocess.Process,
+    payload: dict[str, Any],
+    *,
+    on_written: Callable[[], None] | None = None,
+) -> None:
     if proc.stdin is None:
         raise RuntimeFailure("Subprocess stdin is unavailable")
     proc.stdin.write(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+    # The peer can start acting on a request even if drain subsequently fails.
+    if on_written:
+        on_written()
     await proc.stdin.drain()
 
 

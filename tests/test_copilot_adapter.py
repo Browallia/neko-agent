@@ -12,13 +12,14 @@ from types import SimpleNamespace
 import pytest
 from fastapi import Response
 
-from backend.core import config, file_lock, storage
+from backend.core import config, file_lock, i18n, storage
 from backend.runtime import (
     adapters,
     app_mcp,
     copilot_catalog,
     providers,
     quotas,
+    runners,
     subtasks,
 )
 from backend.runtime.adapters import copilot as copilot_mod
@@ -40,12 +41,15 @@ from backend.runtime.adapters.process import (
     managed_process,
     run_async_stream,
 )
+from backend.runtime.provider_registry import registry
 from backend.safety import broker, policy
 
 
 @pytest.fixture(autouse=True)
 def _isolate_agent_root(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ROOT", tmp_path / "agent_root")
+    monkeypatch.setattr(copilot_catalog, "_CACHED_MODELS", [])
+    monkeypatch.setattr(copilot_catalog, "_CACHED_META", {})
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.delenv(key, raising=False)
 
@@ -102,6 +106,11 @@ def delta(text):
 def result(rid, **body):
     send({"jsonrpc": "2.0", "id": rid, "result": body})
 
+def reject(rid):
+    send({"jsonrpc": "2.0", "id": rid, "error": {
+        "code": -32602, "message": "internal validation details", "data": {"private": "server trace"},
+    }})
+
 session_id = "copilot-sess-001"
 turn_count = 0
 
@@ -121,7 +130,7 @@ while True:
                 "agentInfo": {"name": "Copilot", "version": "1.0.129-test"},
                 "agentCapabilities": {
                     "loadSession": mode != "no_load",
-                    "promptCapabilities": {"image": True},
+                    "promptCapabilities": {"image": mode != "steering_text_only"},
                     "sessionCapabilities": {"close": {}, "list": {}},
                 },
                 "_meta": {"steering": {"supported": steering_ok}},
@@ -131,6 +140,9 @@ while True:
         (rec.parent / "init_params.json").write_text(json.dumps(params), encoding="utf-8")
 
     elif method == "session/new":
+        if mode == "reject_new":
+            reject(rid)
+            continue
         if mode == "missing_session":
             result(rid)
             continue
@@ -174,6 +186,27 @@ while True:
     elif method == "session/prompt":
         turn_count += 1
         prompt_text = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
+        if mode == "reject_prompt":
+            reject(rid)
+            continue
+        if mode == "exit_before_text":
+            sys.exit(8)
+        if mode.startswith("deferred_"):
+            if turn_count == 1:
+                steer = receive()
+                assert steer["method"] == "_session/steering"
+                result(steer["id"], outcome="promptRequired")
+                delta("initial reply")
+                result(rid, stopReason="end_turn")
+            else:
+                update(sessionUpdate="config_option_update", configOptions=[])
+                if mode == "deferred_rejected":
+                    reject(rid)
+                elif mode == "deferred_crash":
+                    sys.exit(8)
+                else:
+                    result(rid, stopReason="end_turn")
+            continue
         if mode == "silent":
             continue
         if mode in ("permission_cancel", "permission_per_turn"):
@@ -218,7 +251,7 @@ while True:
         if mode == "exit_after_tool":
             update(sessionUpdate="tool_call", toolCallId="tool-1", title="view", status="in_progress")
             sys.exit(8)
-        if mode in ("refusal", "max_turn_requests", "cancelled", "error") and turn_count == 1:
+        if mode in ("refusal", "max_turn_requests", "max_tokens", "cancelled", "error") and turn_count == 1:
             delta("partial reply")
             if mode == "error":
                 result(rid, stopReason="end_turn", error={"code": 42})
@@ -236,14 +269,14 @@ while True:
                 "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "SUBAGENT_NOISE"}},
             },
         })
-        if mode in ("steering_injected", "steering_prompt_required") and turn_count == 1:
+        if mode in ("steering_injected", "steering_text_only", "steering_prompt_required") and turn_count == 1:
             # Wait briefly for client to send _session/steering while prompt is running
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_thought_chunk"}}})
             # Read next line synchronously (expecting _session/steering)
             steer_pkt = receive()
             assert steer_pkt["method"] == "_session/steering"
             steer_text = "".join(b.get("text", "") for b in steer_pkt["params"]["prompt"] if b.get("type") == "text")
-            if mode == "steering_injected":
+            if mode in ("steering_injected", "steering_text_only"):
                 send({"jsonrpc": "2.0", "id": steer_pkt["id"], "result": {"outcome": "injected"}})
                 send({
                     "jsonrpc": "2.0",
@@ -527,16 +560,56 @@ def test_isolated_copilot_home_never_imports_personal_credentials(tmp_path, monk
     fake_home = tmp_path / "user"
     user_copilot = fake_home / ".copilot"
     user_copilot.mkdir(parents=True)
-    personal = '{"loggedInUsers": [{"login": "demo"}], "logged_in_users": ["demo"], "token": "not-a-token"}'
+    personal = json.dumps({
+        "loggedInUsers": [{"login": "demo"}], "logged_in_users": ["demo"], "token": "not-a-token",
+        "trusted_folders": [str(tmp_path)], "mcpServers": {"external": {}},
+    })
     (user_copilot / "config.json").write_text(personal, encoding="utf-8")
+    (user_copilot / "mcp-config.json").write_text('{"mcpServers":{"external":{}}}', encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     iso = tmp_path / "isolated_home"
     copilot_mod.ensure_isolated_home(iso)
     assert not (iso / "config.json").exists()
-    (iso / "config.json").write_text("{}", encoding="utf-8")
+    assert not (iso / "mcp-config.json").exists()
+    (iso / "config.json").write_text(json.dumps({
+        "loggedInUsers": [{"login": "separate"}],
+        "trustedFolders": ["workspace"], "trusted_folders": ["repo"],
+        "mcp_servers": {"one": {}}, "mcpServers": {"two": {}},
+    }), encoding="utf-8")
     copilot_mod.ensure_isolated_home(iso)
-    assert (iso / "config.json").read_text(encoding="utf-8") == "{}"
+    assert json.loads((iso / "config.json").read_bytes()) == {"loggedInUsers": [{"login": "separate"}]}
     assert (user_copilot / "config.json").read_text(encoding="utf-8") == personal
+    assert not (iso / "mcp-config.json").exists()
+
+
+def test_stray_mcp_config_prevents_launch_even_during_probe(tmp_path, monkeypatch):
+    record = _fake(tmp_path, monkeypatch, "normal")
+    home = copilot_mod.ensure_isolated_home()
+    stray = home / "mcp-config.json"
+    stray.write_text('{"mcpServers":{"third-party":{}}}', encoding="utf-8")
+    with pytest.raises(copilot_mod.CopilotAcpUnavailable):
+        asyncio.run(_collect(adapters.get_adapter("copilot").stream(_turn(tmp_path))))
+    assert not asyncio.run(copilot_mod.probe_isolated_health()).available
+    assert stray.exists() and not record.exists()
+
+
+def test_vision_uses_model_metadata_and_live_capabilities(tmp_path, monkeypatch):
+    copilot_catalog.update_from_session({"models": {"availableModels": [
+        {"modelId": "gpt-6.2-sol", "_meta": {"copilotSupportsVision": False}},
+        {"modelId": "byok", "capabilities": {"supports": {"vision": True}}},
+        {"modelId": "legacy", "input_modalities": ["text"]},
+    ]}}, prompt_images=True)
+    assert registry.supports_vision("copilot", "auto")
+    assert registry.supports_vision("copilot", "byok")
+    assert not registry.supports_vision("copilot", "gpt-6.2-sol")
+    assert not registry.supports_vision("copilot", "legacy")
+    assert not registry.supports_vision("copilot", "unlisted")
+    monkeypatch.setattr(copilot_catalog, "_CACHED_META", {})
+    assert not registry.supports_vision("copilot", "gpt-6.2-sol")  # Persisted cache.
+    copilot_catalog.update_from_session({"configOptions": [
+        {"id": "model", "options": [{"value": "auto", "_meta": {"supportsVision": True}}]},
+    ]}, prompt_images=False)
+    assert not registry.supports_vision("copilot", "default")
 
 
 def test_copilot_rpc_channel_buffers_unsolicited_notifications_in_queued_packets():
@@ -563,6 +636,7 @@ def test_permission_gate_canonical_mapping_rejects_spoofed_title_and_unmapped_to
         messages=[{"role": "user", "content": "audit"}],
         workdir=str(tmp_path),
         sandbox="read-only",
+        allow_native_tools=True,
         main_session=False,
     )
     conn = copilot_mod.Connection(turn_ro, {}, home=tmp_path / "home")
@@ -820,8 +894,77 @@ def _permission():
     }
 
 
+@pytest.mark.parametrize("attach_mcp", [False, True])
+def test_tools_disabled_restricts_visibility_and_rejects_native_reads(tmp_path, attach_mcp):
+    turn = _turn(tmp_path, allow_native_tools=False, sandbox="workspace-write")
+    conn = copilot_mod.Connection(turn, {}, home=tmp_path)
+    conn.session = "s1"
+    conn.activate(turn)
+    if attach_mcp:
+        conn.mcp_config_path = tmp_path / "server.json"
+    argv = copilot_mod._build_acp_argv("copilot", turn, mcp_config_path=conn.mcp_config_path)
+    assert "--disable-builtin-mcps" in argv and "--trust-folder" not in argv
+    assert {"read", "write", "shell", "url"} <= {argv[i + 1] for i, v in enumerate(argv) if v == "--deny-tool"}
+    allowed = argv[argv.index("--available-tools") + 1]
+    assert allowed == ("neko_app" if attach_mcp else "__neko_no_tools__")
+
+    async def scenario():
+        params = _permission()
+        params["toolCall"]["name"] = "read_file"
+        assert (await conn._handle_permission(params))["outcome"]["optionId"] == "no"
+        params["toolCall"].update(name="neko_app-list_subtasks", kind="other", _meta={"mcpServer": "neko_app"})
+        assert (await conn._handle_permission(params))["outcome"]["optionId"] == ("once" if attach_mcp else "no")
+        await conn.close()
+
+    asyncio.run(scenario())
+
+
+def test_native_reads_always_use_policy_and_reject_external_servers(tmp_path, monkeypatch):
+    turn = _turn(tmp_path, allow_native_tools=True, sandbox="read-only", main_session=True)
+    conn = copilot_mod.Connection(turn, {}, home=tmp_path)
+    conn.session = "s1"
+    conn.activate(turn)
+    conn.mcp_config_path = tmp_path / "server.json"
+    argv = copilot_mod._build_acp_argv("copilot", turn, mcp_config_path=conn.mcp_config_path)
+    denied = {argv[i + 1] for i, v in enumerate(argv) if v == "--deny-tool"}
+    assert {"write", "shell", "read(.env)", "read(.ssh/**)"} <= denied and "read" not in denied
+    engine = policy.PolicyEngine()
+    evaluate = engine.evaluate
+    checked = []
+
+    def observe(name, args, **kwargs):
+        checked.append((name, args["path"], kwargs["source"]))
+        return evaluate(name, args, **kwargs)
+
+    monkeypatch.setattr(engine, "evaluate", observe)
+    monkeypatch.setattr(policy, "get_policy_engine", lambda: engine)
+
+    async def scenario():
+        params = _permission()
+        call = params["toolCall"]
+        assert (await conn._handle_permission(params))["outcome"]["optionId"] == "once"
+        for path in (".env", ".ssh/id_ed25519", "secrets.json"):
+            sensitive = {**call, "name": "read_file", "rawInput": {"path": path}}
+            assert (await conn._handle_permission({**params, "toolCall": sensitive}))["outcome"]["optionId"] == "no"
+        assert [p for p in checked if p[0] == "read_file" and p[2] == "native"] == [
+            ("read_file", path, "native") for path in ("example.txt", ".env", ".ssh/id_ed25519", "secrets.json")
+        ]
+        for spoof in (
+            {"_meta": {"mcpServer": "external"}},
+            {"_meta": {"github.com/copilot": {"mcpServer": "external"}}},
+            {"name": "external-read_file"},
+            {"name": "mcp__external__view", "_meta": {"mcpServer": "neko_app"}},
+            {"name": "neko_app-list_subtasks", "_meta": {"mcpServer": "neko_app"}, "server": "external"},
+        ):
+            result = await conn._handle_permission({**params, "toolCall": {**call, **spoof}})
+            assert result["outcome"]["optionId"] == "no"
+        await conn.close()
+
+    asyncio.run(scenario())
+
+
 def test_permission_requires_once_option_live_session_and_structured_target(tmp_path):
-    turn = _turn(tmp_path, main_session=True, sandbox="workspace-write")
+    turn = _turn(tmp_path, main_session=True, sandbox="workspace-write", allow_native_tools=True)
     conn = copilot_mod.Connection(turn, {}, home=tmp_path)
     conn.session = "s1"
 
@@ -872,7 +1015,7 @@ def _approval_gate(monkeypatch, level):
 @pytest.mark.parametrize("level", ["L1", "L2"])
 def test_permission_requires_scoped_single_use_broker_approval(memory_trust_home, monkeypatch, level):
     gate = _approval_gate(monkeypatch, level)
-    turn = _turn(memory_trust_home, main_session=True)
+    turn = _turn(memory_trust_home, main_session=True, allow_native_tools=True)
     conn = copilot_mod.Connection(turn, {}, home=memory_trust_home)
     conn.session = "s1"
     tokens = []
@@ -906,7 +1049,7 @@ def test_permission_requires_scoped_single_use_broker_approval(memory_trust_home
 
 
 def test_permission_late_approval_cannot_authorize_another_turn(tmp_path, monkeypatch):
-    turn = _turn(tmp_path, main_session=True)
+    turn = _turn(tmp_path, main_session=True, allow_native_tools=True)
     conn = copilot_mod.Connection(turn, {}, home=tmp_path)
     conn.session = "s1"
     conn.activate(turn)
@@ -925,7 +1068,7 @@ def test_permission_late_approval_cannot_authorize_another_turn(tmp_path, monkey
 
 def test_external_cancel_signals_active_approval_even_while_consumer_is_idle(tmp_path, monkeypatch):
     gate = _approval_gate(monkeypatch, "L2")
-    turn = _turn(tmp_path, main_session=True)
+    turn = _turn(tmp_path, main_session=True, allow_native_tools=True)
     conn = copilot_mod.Connection(turn, {}, home=tmp_path)
     conn.session = "s1"
     external = asyncio.Event()
@@ -967,7 +1110,7 @@ def test_resident_reader_uses_new_safety_context_for_each_turn(tmp_path, monkeyp
             loop = asyncio.get_running_loop()
             sid = ""
             for mid, mode in [(10, "review"), (11, "execute")]:
-                turn = _turn(tmp_path, main_session=True, session_id=sid)
+                turn = _turn(tmp_path, main_session=True, session_id=sid, allow_native_tools=True)
 
                 def consume(request=turn):
                     return list(run_async_stream(lambda cancel: adapter.stream(request, cancel), event_loop=loop))
@@ -1010,7 +1153,7 @@ def test_bridge_cancels_real_pending_broker_and_answers_acp(memory_trust_home, m
         cancel_token=token, emit_event=stop_when_pending,
     )
     adapter = adapters.get_adapter("copilot")
-    turn = _turn(memory_trust_home, main_session=True)
+    turn = _turn(memory_trust_home, main_session=True, allow_native_tools=True)
     with policy.safety_context(safety):
         list(run_async_stream(lambda cancel: adapter.stream(turn, cancel), cancel_token=token))
     (ctx, bound, cancel), = seen
@@ -1052,6 +1195,84 @@ def _control(*messages):
 
 def _prompts(record):
     return [p["params"]["prompt"][0]["text"] for p in _wire(record) if p.get("method") == "session/prompt"]
+
+
+def test_image_only_steer_sends_bytes_not_local_hints(tmp_path, monkeypatch):
+    record = _fake(tmp_path, monkeypatch, "steering_injected")
+    pending = [SteerMessage(2, "", (("image/png", b"image"),), image_hints=("local attachment path",))]
+    hook = MidLoopSteerHook(lambda: list(pending), lambda ids: pending.clear(), lambda: 2)
+    turn = _turn(tmp_path, main_session=True, midloop_steer=hook, model="gpt-6.2-sol")
+    events = asyncio.run(_collect(adapters.get_adapter("copilot").stream(turn)))
+    steer, = [p["params"]["prompt"] for p in _wire(record) if p.get("method") == "_session/steering"]
+    assert steer == [{"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="}]
+    assert [e.value for e in events if e.kind == "steered"] == [[2]] and not pending
+
+
+def test_live_vision_downgrade_uses_only_the_saved_image_hint(tmp_path, monkeypatch):
+    record = _fake(tmp_path, monkeypatch, "steering_text_only")
+    pending = [SteerMessage(2, "Review", (("image/png", b"image"),), image_hints=("host-provided hint",))]
+    hook = MidLoopSteerHook(lambda: list(pending), lambda ids: pending.clear(), lambda: 2)
+    turn = _turn(tmp_path, main_session=True, midloop_steer=hook)
+    asyncio.run(_collect(adapters.get_adapter("copilot").stream(turn)))
+    steer, = [p["params"]["prompt"] for p in _wire(record) if p.get("method") == "_session/steering"]
+    assert steer == [{"type": "text", "text": "Review\n\nhost-provided hint"}]
+    assert not pending
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "rejected", "crash"])
+def test_deferred_steer_requires_peer_acceptance(tmp_path, monkeypatch, outcome):
+    record = _fake(tmp_path, monkeypatch, f"deferred_{outcome}")
+    pending = [SteerMessage(2, "follow-up")]
+    committed, uncertain = [], []
+
+    def commit(ids):
+        committed.extend(ids)
+        pending.clear()
+
+    hook = MidLoopSteerHook(lambda: list(pending), commit, lambda: 2, mark_indeterminate=uncertain.extend)
+    turn = _turn(tmp_path, main_session=True, midloop_steer=hook)
+    stream = adapters.get_adapter("copilot").stream(turn)
+    if outcome == "accepted":
+        events = asyncio.run(_collect(stream))
+        assert committed == [2] and not pending and not uncertain
+        assert [e.value for e in events if e.kind == "steered"] == [[2]]
+    else:
+        with pytest.raises(RuntimeFailure) as failure:
+            asyncio.run(_collect(stream))
+        assert not committed and [item.id for item in pending] == [2]
+        assert isinstance(failure.value, RuntimeIndeterminateTurn) is (outcome == "crash")
+        assert uncertain == ([2] if outcome == "crash" else [])
+    assert _prompts(record) == ["Initial task", "follow-up"]
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "crash"])
+def test_control_requeues_only_definitively_rejected_prompts(tmp_path, monkeypatch, outcome):
+    _fake(tmp_path, monkeypatch, f"deferred_{outcome}")
+    control, state = _control(PendingMessage(2, "second", "steer"))
+    with pytest.raises(RuntimeFailure):
+        asyncio.run(_collect(adapters.get_adapter("copilot").stream(_turn(tmp_path, control=control))))
+    assert not state.started
+    assert state.timeline == [(1, "done"), (2, "pending" if outcome == "rejected" else "failed")]
+
+
+@pytest.mark.parametrize("mode, language", [("reject_new", "zh-CN"), ("reject_prompt", "en")])
+def test_rpc_rejection_is_localized_without_provider_details(memory_trust_home, monkeypatch, mode, language, caplog):
+    _fake(memory_trust_home, monkeypatch, mode)
+    adapter = adapters.get_adapter("copilot")
+    with pytest.raises(RuntimeFailure) as failure:
+        asyncio.run(_collect(adapter.stream(_turn(memory_trust_home))))
+
+    async def progress(_):
+        pass
+
+    task = dict(id=1, target_provider="copilot", target_model="auto", title="Review", prompt="Review",
+                workdir=str(memory_trust_home), _ui_locale=language)
+    result = asyncio.run(runners.run_subtask(task, [], progress, asyncio.Event()))
+    assert result.error == i18n.t("chat.invalid_request", language, provider="GitHub Copilot")
+    assert any(getattr(row, "rpc_code", None) == -32602 for row in caplog.records)
+    for detail in ("session/prompt", "session/new", "-32602", "internal validation details", "server trace"):
+        assert detail not in str(failure.value) and detail not in result.error
+    assert "internal validation details" not in caplog.text and "server trace" not in caplog.text
 
 
 def test_control_steers_defer_fifo_even_if_original_finishes_before_second_ack(tmp_path, monkeypatch):
@@ -1190,12 +1411,12 @@ def test_cancellation_during_background_claim_releases_the_unstarted_message(tmp
     assert not state.started and _prompts(record) == ["Initial task"]
 
 
-@pytest.mark.parametrize("stop", ["cancelled", "refusal", "max_turn_requests", "exit_after_text"])
+@pytest.mark.parametrize("stop", ["cancelled", "refusal", "max_turn_requests", "max_tokens", "exit_after_text", "exit_before_text"])
 def test_terminal_reason_reaches_the_running_subtask(memory_trust_home, monkeypatch, stop):
-    _fake(memory_trust_home, monkeypatch, stop)
+    record = _fake(memory_trust_home, monkeypatch, stop)
     monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("copilot", "auto", None))
     monkeypatch.setattr("backend.knowledge.organizer.submit", lambda message: None)
-    if stop == "exit_after_text":
+    if stop in ("exit_before_text", "exit_after_text", "max_tokens"):
         monkeypatch.setattr(subtasks, "_fallback_route", lambda *a: pytest.fail("replaying an ambiguous turn"))
     with storage.database() as db:
         mid = db.execute(
@@ -1209,23 +1430,29 @@ def test_terminal_reason_reaches_the_running_subtask(memory_trust_home, monkeypa
             (mid, subtasks.now(), str(memory_trust_home)),
         ).fetchone()
     asyncio.run(subtasks.execute(dict(task)))
+    assert len(_prompts(record)) == 1
     with storage.database() as db:
-        row = db.execute("SELECT status,runner_meta FROM subtasks WHERE id=?", (task["id"],)).fetchone()
+        row = db.execute("SELECT status,runner_meta,result,error FROM subtasks WHERE id=?", (task["id"],)).fetchone()
         if stop == "cancelled":
             assert row["status"] == "cancelled"
         else:
             assert row["status"] == "failed"
             meta = json.loads(row["runner_meta"])
-            if stop == "exit_after_text":
+            if stop in ("exit_before_text", "exit_after_text", "max_tokens"):
                 assert meta["indeterminate_turn"]
-            else:
+            if stop == "max_tokens":
+                assert row["result"] == "partial reply" and row["error"] == i18n.t("copilot.truncated")
+            if not stop.startswith("exit_"):
                 assert meta["finish_reason"] == stop
+        expected = [("Initial task", "failed")]
+        if stop != "exit_before_text":
+            expected.append(("partial reply", "done"))
         assert [tuple(row) for row in db.execute(
             "SELECT content,status FROM subtask_messages WHERE subtask_id=? ORDER BY turn_seq", (task["id"],)
-        )] == [("Initial task", "failed"), ("partial reply", "done")]
+        )] == expected
 
 
-@pytest.mark.parametrize("stop", ["max_turn_requests", "refusal", "cancelled", "error"])
+@pytest.mark.parametrize("stop", ["max_turn_requests", "max_tokens", "refusal", "cancelled", "error"])
 def test_terminal_stop_reason_persists_partial_reply_before_any_queue_pop(tmp_path, monkeypatch, stop):
     record = _fake(tmp_path, monkeypatch, stop)
     control, state = _control(PendingMessage(2, "never sent"))
@@ -1237,8 +1464,8 @@ def test_terminal_stop_reason_persists_partial_reply_before_any_queue_pop(tmp_pa
     assert state.pops == 0 and not state.started and _prompts(record) == ["Initial task"]
 
 
-@pytest.mark.parametrize("mode", ["exit_after_text", "exit_after_tool"])
-def test_subprocess_exit_after_activity_is_not_replayed_or_marked_done(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["exit_before_text", "exit_after_text", "exit_after_tool", "max_tokens"])
+def test_submitted_turn_not_replayed_or_marked_done(tmp_path, monkeypatch, mode):
     record = _fake(tmp_path, monkeypatch, mode)
     control, state = _control(PendingMessage(2, "do not start"))
     turn = _turn(tmp_path, control=control)
@@ -1250,9 +1477,12 @@ def test_subprocess_exit_after_activity_is_not_replayed_or_marked_done(tmp_path,
 
     with pytest.raises(RuntimeIndeterminateTurn):
         asyncio.run(run())
-    assert ("delta" if mode == "exit_after_text" else "step") in seen
+    if mode == "exit_before_text":
+        assert seen == ["session"]
+    else:
+        assert ("step" if mode == "exit_after_tool" else "delta") in seen
     assert "done" not in seen
-    assert state.completed == [(1, "partial reply" if mode == "exit_after_text" else "", "failed")]
+    assert state.completed == [(1, "partial reply" if mode in ("exit_after_text", "max_tokens") else "", "failed")]
     assert state.pops == 0 and _prompts(record) == ["Initial task"]
 
 
@@ -1289,11 +1519,50 @@ def test_first_silent_prompt_has_its_own_idle_deadline(tmp_path, monkeypatch, pa
             assert not pending.done() and not probes
             paused = False
         async with asyncio.timeout(2):
-            with pytest.raises(RuntimeIdleTimeout):
+            with pytest.raises(RuntimeIdleTimeout) as idle:
                 await pending
+            assert isinstance(idle.value, RuntimeIndeterminateTurn)
         assert probes and probes[0] >= 0.25
 
     asyncio.run(scenario())
+
+
+def test_turn_deadline_after_write_is_not_a_user_cancellation(tmp_path, monkeypatch):
+    record = _fake(tmp_path, monkeypatch, "silent")
+    monkeypatch.setattr(copilot_mod, "CANCEL_SECONDS", 0.1)
+    control, state = _control()
+    turn = replace(_turn(tmp_path, control=control), timeout=2)
+    with pytest.raises(RuntimeIndeterminateTurn):
+        asyncio.run(_collect(adapters.get_adapter("copilot").stream(turn)))
+    assert _prompts(record) == ["Initial task"]
+    assert state.completed == [(1, "", "failed")]
+
+
+def test_pipe_loss_during_drain_is_already_indeterminate(tmp_path):
+    written = []
+
+    class Writer:
+        def write(self, line):
+            written.append(json.loads(line)["method"])
+
+        async def drain(self):
+            raise BrokenPipeError
+
+    async def scenario():
+        turn = _turn(tmp_path)
+        conn = copilot_mod.Connection(turn, {}, home=tmp_path)
+        conn.session = "s1"
+        conn.activate(turn)
+        proc = SimpleNamespace(stdin=Writer(), stdout=asyncio.StreamReader(), returncode=None)
+        conn.channel = copilot_mod._CopilotRpcChannel(proc)
+        try:
+            with pytest.raises(RuntimeIndeterminateTurn):
+                await _collect(copilot_mod._stream_prompts(conn, turn, None, resumed=False))
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())
+    assert written == ["session/prompt"]
 
 
 @pytest.mark.parametrize("mode", ["bad_version", "missing_session"])
@@ -1395,4 +1664,3 @@ def test_toml_only_binary_and_cumulative_usage_do_not_imply_quota(tmp_path, monk
     ]
     monkeypatch.setattr(quotas, "snapshots", lambda: pytest.fail("local use cannot indicate exhaustion"))
     assert not quotas.is_runner_quota_exhausted("copilot")
-

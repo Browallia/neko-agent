@@ -1528,9 +1528,10 @@ def generate_events(turn, cloud, provider, *, images=()):
         except MODEL_ERRORS as exc:
             outcome = type(exc).__name__
             error_key = request_error_key(exc)
+            copilot_error = exc.user_message(language) if isinstance(exc, copilot_acp.CopilotFailure) else ""
             logger.warning("%s Agent 回复失败 (%s, %s)", provider, outcome, error_key)
             if "_continuation_context" in turn:
-                turn["_continuation_error"] = i18n.t("chat.call_failed", language, outcome=outcome)
+                turn["_continuation_error"] = copilot_error or i18n.t("chat.call_failed", language, outcome=outcome)
             if not answer and not decision_card:
                 with database() as db:
                     approval = db.execute(
@@ -1546,11 +1547,11 @@ def generate_events(turn, cloud, provider, *, images=()):
                         get_approval_broker().cancel_for_message(reply_id(), i18n.t("chat.approval_cancelled", language))
                         answer = i18n.t("chat.approval_timeout", language)
                     elif isinstance(exc, adapters.RuntimeIdleTimeout):
-                        answer = i18n.t("chat.idle", language)
+                        answer = copilot_error or i18n.t("chat.idle", language)
                     else:
                         answer = i18n.t("chat.timeout", language)
                 else:
-                    answer = i18n.t(error_key, language, provider=provider)
+                    answer = copilot_error or i18n.t(error_key, language, provider=provider)
             outcomes = preference_outcomes([c for c in tool_calls_trace if is_write(c)])
             if outcomes:
                 suffix = "\n" + ("; " if language == "en" else "；").join(c["summary"] for c in outcomes)

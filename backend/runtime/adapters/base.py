@@ -71,6 +71,7 @@ class MidLoopSteerHook:
     peek_pending: Callable[[], list[SteerMessage]]
     commit_claimed: Callable[[list[int]], None]
     reply_id: Callable[[], int]
+    mark_indeterminate: Callable[[list[int]], None] | None = None
     _wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = field(default=None, init=False)
 
     def wake_event(self):

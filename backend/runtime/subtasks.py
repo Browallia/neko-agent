@@ -3648,11 +3648,13 @@ def task_messages(db, task):
             else:
                 base.insert(0, {"role": "system", "content": dep_digest})
     # Snapshots predate language preferences. Resolve at run time, also on retry.
-    language_rule = i18n.reply_instruction(get_settings(db))
+    settings = get_settings(db)
+    language_rule = i18n.reply_instruction(settings)
     if base and base[0].get("role") == "system":
         base[0] = {**base[0], "content": base[0]["content"] + "\n" + language_rule}
     if isinstance(task, dict):
         task["_language_rule"] = language_rule
+        task["_ui_locale"] = i18n.resolve_ui_locale(settings.get("ui_locale", ""))
         task["_dependency_digest"] = dep_digest
     return base
 
@@ -4233,6 +4235,9 @@ async def execute(task: dict):
         auto_fallback = False
     except runners.RuntimeFailure as exc:
         error = str(exc) or "模型服务执行失败"
+        if isinstance(exc, runners.RuntimeIndeterminateTurn):
+            auto_fallback = False
+            meta = {**(meta or {}), "indeterminate_turn": True}
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
         error = f"模型服务返回 HTTP {code}"

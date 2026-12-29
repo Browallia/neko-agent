@@ -83,15 +83,18 @@ def test_conflicts_singleflight_and_last_good():
     async def run():
         local = RuntimeProviderRegistry()
         good = Dummy("example")
+        assert local.main_selectable("copilot") is True
+        assert local.is_known_provider("copilot") is True
 
         class Plugin:
             async def get_runtime_providers(self):
-                return [Dummy("auto"), Dummy("codex"), good]
+                return [Dummy("auto"), Dummy("codex"), Dummy("copilot"), good]
 
         def package(pid):
             return SimpleNamespace(id=pid, manifest={}, timeout=1)
 
         await local.sync_plugin(package("first"), Plugin())
+        assert local.get("copilot") is None
         assert local.plugin_routes() == {"example": ["sample"]}
         await asyncio.gather(*(local.refresh_provider("example") for _ in range(5)))
         assert good.calls == 2 and set(local.snapshot()) == {"example"}

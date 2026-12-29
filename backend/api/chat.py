@@ -385,6 +385,26 @@ class ChatScheduler:
                 **({"reply_media_omitted": omitted_media} if omitted_media else {}),
             })
 
+    def _mark_indeterminate(self, execution, ids):
+        # The peer might have acted. Don't merge the request or let kick() replay it.
+        interrupted = []
+        with self.admission, execution.association_lock:
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                notice = i18n.ui_text(db, "chat.unconfirmed_turn")
+                for mid in ids:
+                    if db.execute(
+                        """UPDATE messages SET steer_status='done', turn_outcome='blocked',
+                           context_kind='interrupted', reply=? WHERE id=? AND steer_status='queued'""",
+                        (notice, mid),
+                    ).rowcount:
+                        storage.sync_message_fts(db, mid)
+                        interrupted.append(fetch_turn(db, mid))
+            execution.pending_steer = None
+            for turn in interrupted:
+                self.queued_meta.pop(turn["id"], None)
+                events.publish("chat_done", turn["id"], {"turn": turn})
+
     def execution(self, root, target, meta, *, allow_steer=None):
         execution = ChatExecution(root, target, meta)
         if allow_steer is None:
@@ -397,6 +417,7 @@ class ChatScheduler:
                 lambda: self._peek(execution),
                 lambda claimed: self._commit(execution, claimed),
                 lambda: execution.reply_message_id,
+                mark_indeterminate=lambda ids: self._mark_indeterminate(execution, ids),
             )
         return execution
 

@@ -29,7 +29,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from backend.core import config, file_lock, fs_security, process_control
+from backend.core import config, file_lock, fs_security, i18n, process_control
 from backend.runtime import app_mcp, copilot_catalog
 from backend.runtime.adapters import resident_common
 from backend.runtime.adapters.base import (
@@ -53,7 +53,7 @@ from backend.runtime.adapters.process import (
     subtask_env,
     wait_or_cancel,
 )
-from backend.runtime.step_summary import redact_sensitive, summarize_step
+from backend.runtime.step_summary import summarize_step
 from backend.safety import policy
 from backend.version import VERSION
 
@@ -75,20 +75,45 @@ _SECRET_ENV_REDACT_NAMES = (
 )
 
 
-class CopilotAcpUnavailable(RuntimeFailure):
+class CopilotFailure(RuntimeFailure):
+    """Only a host-owned message key and a normalized stop reason cross the UI boundary."""
+
+    def __init__(self, key: str = "chat.provider_error", *, reason: str = "") -> None:
+        self.message_key = key
+        self.stop_reason = reason
+        super().__init__(self.user_message())
+
+    def user_message(self, language: str = i18n.DEFAULT_LANGUAGE) -> str:
+        return i18n.t(self.message_key, language, provider="GitHub Copilot")
+
+
+class CopilotAcpUnavailable(CopilotFailure):
     """Raised when `copilot --acp` cannot initialize on this host."""
 
 
-class CopilotResumeRejected(RuntimeFailure):
+class CopilotResumeRejected(CopilotFailure):
     """Raised when `session/load` rejects a stale or mismatched sessionId."""
 
 
-class CopilotTurnFailed(RuntimeFailure):
-    """Retain the provider's structured stop reason without exposing its error payload."""
-
+class CopilotTurnFailed(CopilotFailure):
     def __init__(self, reason: str) -> None:
-        self.stop_reason = reason
-        super().__init__("Copilot ACP 未能完成本轮回复")
+        super().__init__("copilot.incomplete", reason=reason)
+
+
+class CopilotIndeterminateTurn(CopilotFailure, RuntimeIndeterminateTurn):
+    """A submitted operation must not be retried without user confirmation."""
+
+
+class CopilotIdleTimeout(CopilotIndeterminateTurn, RuntimeIdleTimeout):
+    """Preserve idle-timeout handling while preventing automatic replay."""
+
+
+def _rpc_error_key(code: int | None) -> str:
+    if code == -32000:
+        return "copilot.sign_in"
+    if code == -32602:
+        return "chat.invalid_request"
+    return "chat.provider_error"
 
 
 def _record(value: Any) -> dict[str, Any]:
@@ -102,21 +127,21 @@ def _text(value: Any) -> str:
 def _validate_initialize(result: dict[str, Any]) -> None:
     version = result.get("protocolVersion")
     if type(version) is not int or version != 1:
-        raise CopilotAcpUnavailable("Copilot CLI 不支持 ACP v1，请升级 CLI")
+        raise CopilotAcpUnavailable("copilot.install")
 
 
 def _new_session_id(result: dict[str, Any]) -> str:
     sid = _text(result.get("sessionId"))
     if not sid:
-        raise CopilotAcpUnavailable("Copilot ACP 未返回会话 ID")
+        raise CopilotAcpUnavailable()
     return sid
 
 
 def _stop_reason(result: dict[str, Any]) -> str:
     reason = _text(result.get("stopReason"))
-    if reason in ("cancelled", "refusal", "max_turn_requests"):
+    if reason in ("cancelled", "refusal", "max_turn_requests", "max_tokens"):
         return reason
-    if not result.get("error") and reason in ("end_turn", "max_tokens", "stop_sequence"):
+    if not result.get("error") and reason in ("end_turn", "stop_sequence"):
         return reason
     return "error"
 
@@ -140,9 +165,38 @@ def ensure_isolated_home(home: Path | None = None) -> Path:
     """Use only Neko's configured home; never import a personal CLI account."""
     target = (home or config.resolve_copilot_home()).resolve()
     real_user_copilot = (Path.home() / ".copilot").resolve()
-    if target == real_user_copilot or target.is_relative_to(real_user_copilot / "session-state"):
+    if target.is_relative_to(real_user_copilot):
         raise RuntimeFailure("COPILOT_HOME 不能直接指向用户默认 ~/.copilot 目录")
     fs_security.ensure_private_dir(target)
+    # --additional-mcp-config augments (never replaces) the user's JSONC configuration.
+    # Refuse it rather than modifying a user-managed file or launching unknown servers.
+    mcp = target / "mcp-config.json"
+    if mcp.exists() or fs_security.is_symlink_or_reparse(mcp):
+        raise CopilotAcpUnavailable("copilot.isolation")
+    for name in ("config.json", "settings.json"):
+        path = target / name
+        if fs_security.is_symlink_or_reparse(path):
+            raise CopilotAcpUnavailable("copilot.isolation")
+        if not path.exists():
+            continue
+        if not path.is_file() or path.stat().st_nlink != 1 or not fs_security.is_owned_by_current_user(path):
+            raise CopilotAcpUnavailable("copilot.isolation")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise CopilotAcpUnavailable("copilot.isolation") from None
+        if not isinstance(data, dict):
+            raise CopilotAcpUnavailable("copilot.isolation")
+        # Old isolated homes may still carry workspace trust from an interactive login.
+        clean = {}
+        for key, value in data.items():
+            field = key.lower().replace("_", "")
+            if field in {"installedplugins", "enabledplugins", "plugins", "hooks", "permissions"} and value:
+                raise CopilotAcpUnavailable("copilot.isolation")
+            if field not in {"trustedfolders", "mcpservers", "mcpconfig", "mcp"}:
+                clean[key] = value
+        if clean != data:
+            fs_security.atomic_write_text(path, json.dumps(clean, ensure_ascii=False), private=True)
     return target
 
 
@@ -161,7 +215,9 @@ def copilot_env(
             env[key] = val
     if extra:
         env.update(extra)
+    env.pop("COPILOT_ALLOW_ALL", None)
     env["COPILOT_HOME"] = str(isolated)
+    env["COPILOT_MCP_TOOL_CACHE"] = "false"
     return env
 
 
@@ -330,9 +386,9 @@ class _CopilotRpcChannel(JsonRpcChannel):
             # The reader outlives the originating chat's SafetyContext.
             self._reader_task = asyncio.create_task(self._read_loop(), context=Context())
 
-    async def _send(self, payload: dict[str, Any]) -> None:
+    async def _send(self, payload: dict[str, Any], on_sent: Callable[[], None] | None = None) -> None:
         async with self._write_lock:
-            await send_jsonl(self.proc, payload)
+            await send_jsonl(self.proc, payload, on_written=on_sent)
 
     async def cancel_permissions(self) -> None:
         # Answer ACP immediately, without waiting for the broker's database cleanup.
@@ -378,7 +434,7 @@ class _CopilotRpcChannel(JsonRpcChannel):
             while True:
                 packet = await read_jsonl(self.proc)
                 if packet is None:
-                    raise RuntimeFailure("Copilot ACP 进程已关闭输出流")
+                    raise RuntimeTransportClosed("Copilot closed the connection")
                 if "method" in packet and "id" in packet:
                     task = asyncio.create_task(self._dispatch_server_request(packet, self.prompt_id))
                     if packet["method"] == "session/request_permission":
@@ -427,10 +483,8 @@ class _CopilotRpcChannel(JsonRpcChannel):
             self._notif_callbacks.append(on_notification)
         try:
             await self._send(
-                {**self.version, "id": seq, "method": method, "params": params or {}}
+                {**self.version, "id": seq, "method": method, "params": params or {}}, on_sent
             )
-            if on_sent:
-                on_sent()
             packet = await wait_or_cancel(fut, cancel_event)
         finally:
             self._pending.pop(seq, None)
@@ -439,10 +493,10 @@ class _CopilotRpcChannel(JsonRpcChannel):
             if on_notification is not None and on_notification in self._notif_callbacks:
                 self._notif_callbacks.remove(on_notification)
         if "error" in packet:
-            err = packet["error"]
-            msg = err.get("message") if isinstance(err, dict) else str(err)
-            code = err.get("code") if isinstance(err, dict) else None
-            raise JsonRpcError(f"{method} failed: {msg}", code, err)
+            code = _record(packet["error"]).get("code")
+            code = code if type(code) is int else None
+            logger.warning("Copilot request rejected", extra={"rpc_method": method, "rpc_code": code})
+            raise JsonRpcError(i18n.t(_rpc_error_key(code), provider="GitHub Copilot"), code, None)
         result = packet.get("result")
         return result if isinstance(result, dict) else {}
 
@@ -500,15 +554,20 @@ def _copilot_launch_prefix(exe: str) -> list[str]:
     return _resolve_windows_npm_loader(exe) or [exe]
 
 
+_SENSITIVE_READS = (
+    ".env", ".env.*", ".envrc", ".ssh/**", ".aws/credentials", ".gnupg/private-keys-v1.d/**",
+    ".kube/config", ".netrc", ".git-credentials", ".npmrc", ".pypirc", ".docker/config.json",
+    "secrets.json", "server.env", "token", "plugin_secrets/**", "policy.toml", "audit/safety.jsonl",
+)
+
+
 def _build_acp_argv(
     exe: str,
     turn: RuntimeTurn,
     *,
     mcp_config_path: Path | None,
 ) -> list[str]:
-    argv = [*_copilot_launch_prefix(exe), "--acp"]
-    if turn.main_session or turn.auxiliary:
-        argv.append("--disable-builtin-mcps")
+    argv = [*_copilot_launch_prefix(exe), "--acp", "--disable-builtin-mcps"]
 
     model = (turn.model or "").strip()
     if model and model != "default":
@@ -522,10 +581,22 @@ def _build_acp_argv(
         argv.extend(["--additional-mcp-config", f"@{mcp_config_path}"])
         argv.extend(["--allow-tool", app_mcp.APP_MCP_NAME])
 
+    native = turn.allow_native_tools and not turn.auxiliary
     read_only = turn.sandbox == "read-only" or turn.auxiliary
-    if read_only:
-        argv.extend(["--deny-tool", "write", "--deny-tool", "shell"])
-    else:
+    if not native or read_only:
+        argv.extend(["--deny-tool", "write", "--deny-tool", "shell", "--deny-tool", "url", "--disallow-temp-dir"])
+        tools = ["view", "grep", "rg", "glob"] if native else []
+        if not native:
+            argv.extend(["--deny-tool", "read", "--no-custom-instructions"])
+        if mcp_config_path is not None:
+            tools.append(app_mcp.APP_MCP_NAME)
+        # An empty --available-tools is interpreted as *unrestricted* by the CLI.
+        argv.extend(["--available-tools", *(tools or ["__neko_no_tools__"])])
+    if native:
+        # The CLI can perform workspace reads without sending a permission request.
+        for pattern in _SENSITIVE_READS:
+            argv.extend(["--deny-tool", f"read({pattern})"])
+    if not read_only:
         argv.append("--sandbox")
 
     present_secrets = [k for k in _SECRET_ENV_REDACT_NAMES if os.environ.get(k)]
@@ -594,7 +665,7 @@ _ACP_READ_NAMES = frozenset({"read", "read_file", "view", "view_file", "glob", "
 
 
 def _canonicalize_acp_tool_call(
-    tool_call: dict[str, Any], *, app_mcp_enabled: bool
+    tool_call: dict[str, Any], *, app_mcp_enabled: bool, request_meta: dict[str, Any] | None = None
 ) -> tuple[str | None, dict[str, Any], bool]:
     """Map an ACP `toolCall` object to `(canonical_tool_name, normalized_args, is_app_mcp)`.
 
@@ -602,30 +673,32 @@ def _canonicalize_acp_tool_call(
     Returns `(None, raw_input, False)` for unmapped tools so callers fail closed.
     """
     raw_input = _record(tool_call.get("rawInput"))
-    meta = _record(tool_call.get("_meta"))
     kind = _text(tool_call.get("kind")).lower()
-    raw_name = (
-        _text(tool_call.get("name"))
-        or _text(tool_call.get("toolName"))
-        or _text(meta.get("toolName"))
-        or _text(meta.get("name"))
-    )
-    server_name = (
-        _text(meta.get("mcpServer"))
-        or _text(meta.get("serverName"))
-        or _text(tool_call.get("mcpServer"))
-        or _text(tool_call.get("serverName"))
-        or _text(tool_call.get("server"))
-    )
-
+    meta = _record(tool_call.get("_meta"))
+    outer = _record(request_meta)
+    sources = (tool_call, meta, _record(meta.get("github.com/copilot")), outer, _record(outer.get("github.com/copilot")))
+    servers = [
+        src[key] for src in sources for key in ("mcpServer", "mcpServerName", "serverName", "server")
+        if key in src
+    ]
+    names = [_text(src[key]) for src in sources for key in ("name", "toolName") if key in src]
+    if any(not name for name in names):
+        return None, raw_input, False
+    raw_name = names[0] if names else ""
     lower_name = raw_name.lower()
-    if server_name:
-        if (
-            app_mcp_enabled and server_name == app_mcp.APP_MCP_NAME and raw_name
-            and kind not in ("execute", "edit", "write", "delete")
-            and lower_name not in _ACP_SHELL_NAMES | _ACP_WRITE_NAMES
-        ):
-            return raw_name, raw_input, True
+    if servers:
+        app = app_mcp.APP_MCP_NAME
+        if (not app_mcp_enabled or any(server != app for server in servers) or not raw_name
+                or kind in ("execute", "edit", "write", "delete")):
+            return None, raw_input, False
+        # A conflicting qualified name cannot be laundered by a second, trusted server field.
+        for name in names:
+            tool = name.removeprefix(f"mcp__{app}__").removeprefix(f"{app}__").removeprefix(f"{app}-")
+            if (not tool.isidentifier() or "__" in tool
+                    or tool.lower() in _ACP_SHELL_NAMES | _ACP_WRITE_NAMES | _ACP_READ_NAMES):
+                return None, raw_input, False
+        return raw_name, raw_input, True
+    if any(name.lower() != lower_name for name in names):
         return None, raw_input, False
     if raw_name and lower_name not in _ACP_SHELL_NAMES | _ACP_WRITE_NAMES | _ACP_READ_NAMES:
         return None, raw_input, False
@@ -946,14 +1019,16 @@ class Connection:
         if not _text(tool_call.get("toolCallId")) or not isinstance(tool_call.get("rawInput"), dict):
             return deny
         canonical_tool, eval_input, is_app_mcp = _canonicalize_acp_tool_call(
-            tool_call, app_mcp_enabled=self.mcp_config_path is not None
+            tool_call, app_mcp_enabled=self.mcp_config_path is not None, request_meta=params.get("_meta")
         )
         if canonical_tool is None:
             return deny
         if is_app_mcp:
             # The configured app server runs its own policy and approval checks.
             return _permission_cancelled() if expired() else select(allow_id)
-        if (turn.sandbox == "read-only" or turn.auxiliary) and canonical_tool != "read_file":
+        if not turn.allow_native_tools or turn.auxiliary:
+            return deny
+        if turn.sandbox == "read-only" and canonical_tool != "read_file":
             return deny
 
         try:
@@ -970,6 +1045,10 @@ class Connection:
                     adapter="copilot",
                     source="native",
                 )
+                if canonical_tool == "read_file":
+                    path = policy._normalize_path(eval_input["path"], self.cwd)
+                    if path is None or any(path.match(pattern) for pattern in _SENSITIVE_READS):
+                        return deny
                 if decision.level in ("L1", "L2"):
                     broker = get_approval_broker()
 
@@ -1010,7 +1089,7 @@ class Connection:
     async def open(self, turn: RuntimeTurn, cancel: asyncio.Event | None) -> None:
         exe = copilot_binary()
         if not exe:
-            raise CopilotAcpUnavailable("未找到 copilot CLI，请先安装 @github/copilot")
+            raise CopilotAcpUnavailable("copilot.install")
         argv = _build_acp_argv(
             exe,
             turn,
@@ -1054,14 +1133,13 @@ class Connection:
             meta = _record(result.get("_meta"))
             self.steering_supported = _record(meta.get("steering")).get("supported") is True
             self.channel.drain_notifications()
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, CopilotFailure):
             self.broken = True
             raise
         except (OSError, RuntimeFailure, TimeoutError) as exc:
             self.broken = True
-            raise CopilotAcpUnavailable(
-                f"Copilot ACP 初始化失败：{redact_sensitive(str(exc), self.cwd)}"
-            ) from None
+            key = _rpc_error_key(exc.code) if isinstance(exc, JsonRpcError) else "chat.provider_error"
+            raise CopilotAcpUnavailable(key) from None
 
     async def select_session(
         self,
@@ -1083,7 +1161,7 @@ class Connection:
         params: dict[str, Any] = {"cwd": self.cwd, "mcpServers": []}
         if sid:
             if not self.load_session_supported:
-                raise CopilotResumeRejected("当前 Copilot CLI 版本不支持 session/load")
+                raise CopilotResumeRejected("copilot.resume")
             try:
                 res = await self.channel.request(
                     "session/load",
@@ -1092,17 +1170,16 @@ class Connection:
                 )
             except JsonRpcError as exc:
                 if exc.code in (-32601, -32602, -32002):
-                    raise CopilotResumeRejected("Copilot 无法恢复该会话") from None
+                    raise CopilotResumeRejected("copilot.resume") from None
                 raise
             if "sessionId" in res and res["sessionId"] != sid:
-                raise CopilotResumeRejected("Copilot 无法恢复该会话")
-            copilot_catalog.update_from_session(res)
+                raise CopilotResumeRejected("copilot.resume")
             self.session = sid
         else:
             res = await self.channel.request("session/new", params, cancel_event=cancel)
             self.session = _new_session_id(res)
-            copilot_catalog.update_from_session(res)
 
+        copilot_catalog.update_from_session(res, prompt_images=self.images)
         await self._apply_config_options(turn, cancel)
         self.channel.drain_notifications()
         return self.session
@@ -1142,6 +1219,8 @@ class Connection:
         self,
         prompt_blocks: list[dict[str, Any]],
         cancel: asyncio.Event | None = None,
+        *,
+        on_sent: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Send native `_session/steering` on an active Copilot turn without killing the process."""
         if self.channel is None or not self.session:
@@ -1150,6 +1229,7 @@ class Connection:
             "_session/steering",
             {"sessionId": self.session, "prompt": prompt_blocks},
             cancel_event=cancel,
+            on_sent=on_sent,
         )
 
     async def interrupt(self, task: asyncio.Task[Any]) -> bool:
@@ -1237,6 +1317,8 @@ class MainConnection:
             turn.model,
             turn.effort,
             turn.sandbox,
+            turn.allow_native_tools,
+            turn.auxiliary,
             turn.app_mcp_web,
             bool(turn.app_mcp_context),
             turn.safety_hook_url,
@@ -1362,10 +1444,9 @@ def _prompt_blocks(
     system_prefix: str = "",
 ) -> list[dict[str, Any]]:
     body = f"{system_prefix}\n\n{text}" if system_prefix.strip() else text
-    return [
-        {"type": "text", "text": body},
-        *({"type": "image", "mimeType": mime, "data": data} for mime, data in images),
-    ]
+    blocks = [{"type": "text", "text": body}] if body or not images else []
+    blocks.extend({"type": "image", "mimeType": mime, "data": data} for mime, data in images)
+    return blocks
 
 
 def _translate_notification(
@@ -1477,12 +1558,17 @@ class _Delivery:
     blocks: list[dict[str, Any]]
     message: PendingMessage | None = None
     items: tuple[SteerMessage, ...] = ()
+    unconfirmed: bool = False
+
+    def sent(self) -> None:
+        self.unconfirmed = True
 
 
 class _Inbox:
     """One ordered queue for unacknowledged steers and deferred prompts."""
 
     def __init__(self, turn: RuntimeTurn) -> None:
+        self.model = turn.model
         self.control = turn.control
         self.midloop = None if self.control else turn.midloop_steer
         self.wake = (
@@ -1490,6 +1576,7 @@ class _Inbox:
             else self.midloop.wake_event() if self.midloop else None
         )
         self.deferred_prompts: deque[_Delivery] = deque()
+        self.prompt_transmitted = False
         self.message_id = self.control.initial_message_id if self.control else None
         self.running = self.control is not None
 
@@ -1521,15 +1608,20 @@ class _Inbox:
             (mime, b64encode(data).decode("ascii"))
             for item in items for mime, data in item.images
         ]
-        if images and not current.images:
-            raise RuntimeFailure("当前 Copilot ACP 模型未公布图片输入能力")
-        delivery = _Delivery(_prompt_blocks("\n\n".join(item.text for item in items), images), items=items)
+        text = "\n\n".join(item.text for item in items)
+        if images and not (current.images and copilot_catalog.supports_vision(self.model)):
+            # A live capability downgrade must not consume an image-only queued request.
+            if any(item.images and (not item.text.strip() or not item.image_hints) for item in items):
+                return None
+            text += "\n\n" + "\n".join(hint for item in items for hint in item.image_hints)
+            images = []
+        delivery = _Delivery(_prompt_blocks(text, images), items=items)
         self.deferred_prompts.append(delivery)
         return delivery
 
     async def started(self, delivery: _Delivery, current: Connection) -> RuntimeEvent:
-        self.deferred_prompts.remove(delivery)
         if delivery.message is not None:
+            self.deferred_prompts.remove(delivery)
             assert self.control is not None
             msg = delivery.message
             self.message_id, self.running = msg.id, True
@@ -1539,7 +1631,8 @@ class _Inbox:
         assert self.midloop is not None
         ids = [item.id for item in delivery.items]
         self.midloop.commit_claimed(ids)
-        await current.rebind_steer(self.midloop.reply_id(), delivery.blocks[0]["text"])
+        self.deferred_prompts.remove(delivery)
+        await current.rebind_steer(self.midloop.reply_id(), delivery.blocks[0].get("text", ""))
         return RuntimeEvent("steered", ids)
 
     async def complete(self, text: str, status: str) -> None:
@@ -1548,10 +1641,11 @@ class _Inbox:
             await _settle(self.control.complete_turn(self.message_id, text, status))
 
     async def restore(self) -> None:
-        if self.control:
-            for entry in self.deferred_prompts:
-                if entry.message:
-                    await self.control.complete_turn(entry.message.id, "", "pending")
+        for entry in self.deferred_prompts:
+            if self.control and entry.message:
+                await self.control.complete_turn(entry.message.id, "", "failed" if entry.unconfirmed else "pending")
+            elif entry.unconfirmed and self.midloop and self.midloop.mark_indeterminate:
+                self.midloop.mark_indeterminate([item.id for item in entry.items])
 
 
 async def _run_prompt_with_steering(
@@ -1571,14 +1665,23 @@ async def _run_prompt_with_steering(
     interrupted = False
 
     def receive(packet: dict[str, Any]) -> None:
-        nonlocal last_activity
+        nonlocal last_activity, delivery
         if packet.get("method") not in ("session/update", "github.com/copilot/sessionEvent"):
             return
-        if _record(packet.get("params")).get("sessionId", current.session) != current.session:
+        params = _record(packet.get("params"))
+        if params.get("sessionId", current.session) != current.session:
             return
         last_activity = loop.time()
         if len(frames) >= 2000:
             raise RuntimeFailure("Copilot ACP 流事件积压")
+        # Account/config changes and late subagent traffic are not prompt acknowledgements.
+        if (delivery is not None and delivery.unconfirmed and channel.prompt_id is not None
+                and packet["method"] == "session/update" and params.get("sessionId") == current.session
+                and not params.get("agentId") and _record(params.get("update")).get("sessionUpdate") in (
+                    "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call",
+                )):
+            frames.append(("started", delivery))
+            delivery = None
         frames.append(("frame", packet))
         changed.set()
 
@@ -1614,9 +1717,9 @@ async def _run_prompt_with_steering(
                 raise RuntimeIdleTimeout("Copilot ACP 长时间无响应")
 
     def sent() -> None:
+        inbox.prompt_transmitted = True
         if delivery is not None:
-            frames.append(("started", delivery))
-            changed.set()
+            delivery.sent()
 
     async def steer() -> None:
         nonlocal interrupted
@@ -1625,8 +1728,9 @@ async def _run_prompt_with_steering(
             return
         if current.steering_supported:
             try:
-                result = await current.steer_in_place(item.blocks)
+                result = await current.steer_in_place(item.blocks, on_sent=item.sent)
             except JsonRpcError as exc:
+                item.unconfirmed = False
                 if exc.code != -32601:
                     raise
                 current.steering_supported = False
@@ -1634,8 +1738,10 @@ async def _run_prompt_with_steering(
                 outcome = _text(result.get("outcome"))
                 if outcome == "injected":
                     frames.append(("injected", item))
-                elif outcome != "promptRequired":
-                    raise RuntimeFailure("Copilot ACP 未确认纠偏请求")
+                elif outcome == "promptRequired":
+                    item.unconfirmed = False
+                else:
+                    raise CopilotIndeterminateTurn("chat.unconfirmed_turn")
                 return
         if not task.done():
             interrupted = await current.interrupt(task)
@@ -1667,19 +1773,41 @@ async def _run_prompt_with_steering(
                 steering.result()
                 steering = None
             if task.done():
-                result = task.result()
-                # A terminal error must not wait indefinitely for a racing steer ACK.
-                if steering is None or (
-                    current.steering_supported
-                    and _stop_reason(result) in ("cancelled", "refusal", "max_turn_requests", "error")
+                try:
+                    result = task.result()
+                except JsonRpcError:
+                    inbox.prompt_transmitted = False
+                    if delivery is not None:
+                        delivery.unconfirmed = False
+                    raise
+                reason = _stop_reason(result)
+                if not _text(result.get("stopReason")):
+                    raise CopilotIndeterminateTurn("chat.unconfirmed_turn")
+                inbox.prompt_transmitted = False
+                if delivery is not None and reason != "error":
+                    confirmed, delivery = delivery, None
+                    yield "started", confirmed
+                if steering is not None and current.steering_supported and reason in (
+                    "cancelled", "refusal", "max_turn_requests", "max_tokens", "error",
                 ):
+                    # The original terminal response can precede a promptRequired ACK
+                    # on the wire. Give the reader a bounded chance to disambiguate it.
+                    if any(entry.unconfirmed for entry in inbox.deferred_prompts):
+                        ready, _ = await asyncio.wait([steering, *guards], timeout=CANCEL_SECONDS,
+                                                      return_when=asyncio.FIRST_COMPLETED)
+                        if ready:
+                            continue
+                        current.broken = True
+                    yield "result", result
+                    return
+                if steering is None:
                     yield ("interrupted" if interrupted else "result"), result
                     return
-            if not task.done() and steering is None and inbox.wake and inbox.wake.is_set():
+            if delivery is None and not task.done() and steering is None and inbox.wake and inbox.wake.is_set():
                 steering = asyncio.create_task(steer())
             changed.clear()
             waiters = [asyncio.create_task(changed.wait())]
-            if inbox.wake and steering is None:
+            if delivery is None and inbox.wake and steering is None:
                 waiters.append(asyncio.create_task(inbox.wake.wait()))
             pending = [*guards, *waiters]
             if steering:
@@ -1724,7 +1852,7 @@ async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # n
 
     try:
         env = await asyncio.to_thread(copilot_env, home=config.resolve_copilot_home())
-        argv = [*_copilot_launch_prefix(exe), "--acp", "--disable-builtin-mcps"]
+        argv = _build_acp_argv(exe, RuntimeTurn(messages=[], auxiliary=True), mcp_config_path=None)
         with tempfile.TemporaryDirectory(prefix="neko-copilot-probe-") as cwd:
             async with asyncio.timeout(timeout), AsyncExitStack() as stack:
                 proc = await stack.enter_async_context(managed_process(argv, cwd, env, capture_stderr=True))
@@ -1744,7 +1872,11 @@ async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # n
                 sid = _new_session_id(res)
                 with suppress(JsonRpcError):
                     await rpc.request("session/close", {"sessionId": sid})
-                await asyncio.to_thread(copilot_catalog.update_from_session, res)
+                caps = _record(init.get("agentCapabilities"))
+                await asyncio.to_thread(
+                    copilot_catalog.update_from_session, res,
+                    prompt_images=_record(caps.get("promptCapabilities")).get("image") is True,
+                )
         label = f"Copilot CLI {version}" if version else "Copilot CLI"
         return RuntimeHealth(available=True, status="ready", detail=f"{label} 已就绪")
     except JsonRpcError as exc:
@@ -1768,13 +1900,13 @@ async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # n
 
 
 async def _stream_prompts(
-    current: Connection, turn: RuntimeTurn, cancel: asyncio.Event | None, *, resumed: bool
+    current: Connection, turn: RuntimeTurn, cancel: asyncio.Event | None, *, resumed: bool,
+    deadline: asyncio.Timeout | None = None,
 ) -> AsyncIterator[RuntimeEvent]:
     inbox = _Inbox(turn)
     delivery = None
     text = turn.fallback_prompt if turn.session_id and not resumed and turn.fallback_prompt else turn.user_text
     content = _prompt_blocks(text, turn.encoded_images, "" if resumed else turn.system_prompt)
-    activity = False
     try:
         while True:
             projection = _Projection(turn.workdir)
@@ -1789,7 +1921,6 @@ async def _stream_prompts(
                     if kind == "frame":
                         event = _translate_notification(payload, current.session, projection)
                         if event is not None:
-                            activity |= event.kind in ("delta", "step")
                             yield event
                     elif kind in ("injected", "started"):
                         if kind == "injected":
@@ -1804,12 +1935,14 @@ async def _stream_prompts(
             reason = _stop_reason(result)
             turn_text = "".join(projection.chunks)
             cancelled = (cancel and cancel.is_set()) or reason == "cancelled" and not interrupted
-            failed = reason in ("refusal", "max_turn_requests", "error")
+            failed = reason in ("refusal", "max_turn_requests", "max_tokens", "error")
             await inbox.complete(turn_text, "cancelled" if cancelled else "failed" if failed else "done")
             if projection.usage_totals:
                 copilot_catalog.record_usage_sample({**projection.usage_totals, "model": turn.model})
             if cancelled or cancel and cancel.is_set():
                 raise asyncio.CancelledError
+            if reason == "max_tokens":
+                raise CopilotIndeterminateTurn("copilot.truncated", reason=reason)
             if failed:
                 raise CopilotTurnFailed(reason)
 
@@ -1828,14 +1961,21 @@ async def _stream_prompts(
             )
             return
     except BaseException as exc:
-        cancelled = isinstance(exc, (asyncio.CancelledError, GeneratorExit)) or cancel and cancel.is_set()
+        timed_out = deadline is not None and deadline.expired()
+        cancelled = not timed_out and (
+            isinstance(exc, (asyncio.CancelledError, GeneratorExit)) or cancel and cancel.is_set()
+        )
+        unresolved = inbox.prompt_transmitted or any(entry.unconfirmed for entry in inbox.deferred_prompts)
         try:
             await inbox.complete("".join(projection.chunks), "cancelled" if cancelled else "failed")
         finally:
-            if inbox.control and inbox.deferred_prompts:
+            if inbox.deferred_prompts:
                 await _settle(inbox.restore())
-        if activity and isinstance(exc, (RuntimeTransportClosed, BrokenPipeError, ConnectionResetError)):
-            raise RuntimeIndeterminateTurn("Copilot ACP 进程已退出，无法确认本轮结果；未自动重试") from exc
+        if unresolved and not cancelled and not isinstance(exc, RuntimeIndeterminateTurn):
+            if isinstance(exc, RuntimeIdleTimeout):
+                raise CopilotIdleTimeout("chat.unconfirmed_turn") from None
+            if timed_out or isinstance(exc, (RuntimeFailure, OSError, RuntimeError)):
+                raise CopilotIndeterminateTurn("chat.unconfirmed_turn") from None
         raise
 
 
@@ -1850,6 +1990,9 @@ class CopilotAcpAdapter:
     def is_configured(self) -> bool:
         return bool(copilot_binary())
 
+    def supports_vision(self, model: str = "") -> bool:
+        return copilot_catalog.supports_vision(model)
+
     async def probe_health(self) -> RuntimeHealth:
         return await probe_isolated_health()
 
@@ -1857,9 +2000,9 @@ class CopilotAcpAdapter:
         self, turn: RuntimeTurn, cancel_event: asyncio.Event | None = None
     ) -> AsyncIterator[RuntimeEvent]:
         if turn.require_session and not turn.session_id:
-            raise CopilotResumeRejected("Copilot 无法恢复该会话")
+            raise CopilotResumeRejected("copilot.resume")
         try:
-            async with turn.timeout_context():
+            async with turn.timeout_context() as deadline:
                 async with _connection(turn, cancel_event) as current:
                     resumed = False
                     try:
@@ -1880,8 +2023,8 @@ class CopilotAcpAdapter:
                         current.broken = True
                         raise
 
-                    if turn.images and not current.images:
-                        raise RuntimeFailure("当前 Copilot ACP 模型未公布图片输入能力")
+                    if turn.images and not (current.images and self.supports_vision(turn.model)):
+                        raise CopilotFailure("chat.no_vision")
 
                     yield RuntimeEvent(
                         "session",
@@ -1890,14 +2033,15 @@ class CopilotAcpAdapter:
                     )
 
                     async with aclosing(
-                        _stream_prompts(current, turn, cancel_event, resumed=resumed)
+                        _stream_prompts(current, turn, cancel_event, resumed=resumed, deadline=deadline)
                     ) as prompts:
                         async for event in prompts:
                             yield event
-        except RuntimeIdleTimeout:
-            raise RuntimeIdleTimeout("Copilot ACP 长时间无响应，已关闭连接") from None
+        except CopilotFailure:
+            raise
         except JsonRpcError as exc:
-            msg = redact_sensitive(str(exc), turn.workdir)
-            if exc.code == -32000:
-                raise RuntimeFailure("请在 Neko 中完成 GitHub 授权") from None
-            raise RuntimeFailure(f"Copilot ACP 会话失败：{msg}") from None
+            raise CopilotFailure(_rpc_error_key(exc.code)) from None
+        except TimeoutError:
+            raise CopilotFailure("chat.timeout") from None
+        except (RuntimeFailure, OSError, ValueError):
+            raise CopilotFailure() from None
