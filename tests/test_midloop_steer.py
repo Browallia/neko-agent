@@ -2,6 +2,8 @@ import asyncio
 import json
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -11,7 +13,16 @@ from backend.agent import decisions
 from backend.api.chat import ChatProgress, chat_lock, recover_chat_state
 from backend.core import config, events, storage
 from backend.knowledge import organizer
+from backend.plugins.sdk import (
+    CodexProfileSpec,
+    ModelDescriptor,
+    ProviderCapabilities,
+    ProviderDescriptor,
+    ProviderHealth,
+)
 from backend.runtime.adapters import RuntimeFailure, RuntimeHealth, codex
+from backend.runtime.codex_profiles import HostCodexProfileFactory
+from backend.runtime.provider_registry import RegisteredProvider, registry
 from backend.safety.broker import get_approval_broker
 from backend.safety.policy import get_safety_context
 
@@ -47,9 +58,9 @@ async def send(http, content, provider="deepseek", **extra):
     return res.json()
 
 
-async def image(http, provider):
+async def image(http, provider, *, text=""):
     res = await http.post(
-        "/api/chat/upload", data={"provider": provider}, files={"file": ("image.png", PNG, "image/png")}
+        "/api/chat/upload", data={"provider": provider, "text": text}, files={"file": ("image.png", PNG, "image/png")}
     )
     assert res.status_code == 200, res.text
     return res.json()
@@ -102,21 +113,82 @@ def test_dsh_main_chat_installs_steer_hook(home, monkeypatch):
     assert len(hooks) == 1 and hooks[0] is not None
 
 
-def register_route(monkeypatch, kind):
-    from backend.plugins.sdk import (
-        ModelDescriptor,
-        ProviderCapabilities,
-        ProviderDescriptor,
-        ProviderHealth,
-    )
-    from backend.runtime.provider_registry import RegisteredProvider, registry
-
+def register_route(monkeypatch, kind, *, runner=None, provider_vision=False, model_vision=False):
     pid = "gateway"
-    descriptor = ProviderDescriptor(pid, "Gateway", capabilities=ProviderCapabilities(execution_kind=kind))
+    descriptor = ProviderDescriptor(pid, "Gateway", capabilities=ProviderCapabilities(
+        execution_kind=kind, supports_vision=provider_vision,
+    ))
+    # Like legacy discovery, pass supports_vision in the sixth positional slot.
+    model = ModelDescriptor("sample", "Sample", (), None, None, model_vision)
     monkeypatch.setitem(registry._entries, pid, RegisteredProvider(
-        "example-plugin", descriptor, None, None, (ModelDescriptor("sample"),), ProviderHealth(True, "ready")
+        "example-plugin", descriptor, None, SimpleNamespace(inner=runner) if runner else None,
+        (model,), ProviderHealth(True, "ready"), model_by_id={model.id: model},
     ))
     return pid
+
+
+def profile_runner(tmp_path, modalities):
+    catalog = tmp_path / "source-models.json"
+    catalog.write_text(json.dumps({"models": [{"slug": "sample", "input_modalities": modalities}]}))
+    return HostCodexProfileFactory(tmp_path, "example-plugin").create_adapter(
+        CodexProfileSpec("gateway", "Gateway", "https://example.com/v1",
+                         model_catalog_path=catalog, default_model="sample")
+    )
+
+
+@pytest.mark.parametrize("route,vision,with_text", [
+    ("profile", True, True),
+    ("profile", True, False),
+    ("profile", False, True),
+    ("profile", False, False),
+    ("api-model", True, True),
+    ("api-provider", True, True),
+    ("api-none", False, True),
+])
+def test_idle_upload_uses_model_vision_and_only_adds_hints_on_downgrade(
+    home, monkeypatch, tmp_path, route, vision, with_text,
+):
+    if route == "profile":
+        runner = profile_runner(tmp_path, ["text", "image"] if vision else ["text"])
+        provider = register_route(monkeypatch, "codex_profile", runner=runner, provider_vision=not vision)
+    else:
+        provider = register_route(monkeypatch, "api", provider_vision=route == "api-provider",
+                                  model_vision=route == "api-model")
+    assert registry.supports_vision(provider, "sample") is vision
+    if route == "api-model":
+        assert not registry.supports_vision(provider, "unlisted")
+    calls = []
+    text = "这是什么？" if with_text else ""
+
+    def run(turn, prompt, provider, model, *, images):
+        assert turn["content"] == turn["_batch_request"] == turn["_batch_prompt"] == text
+        calls.append((provider, model, prompt, images))
+        yield final("已回复。")
+
+    monkeypatch.setattr(web.agent, "run_turn", run)
+
+    async def verify():
+        async with client() as http:
+            assert (await image(http, provider, text=text))["status"] == "started"
+            await finished()
+
+    asyncio.run(verify())
+    (turn,) = turns()
+    assert turn["content"] == text
+    assert ("无法读取图片" in turn["reply"]) is not vision
+    if vision:
+        assert calls == [(provider, "sample", text, [("image/png", PNG)])]
+    elif with_text:
+        ((target, model, prompt, images),) = calls
+        assert (target, model, images) == (provider, "sample", ())
+        with storage.database() as db:
+            path = db.execute("SELECT file_path FROM attachments").fetchone()[0]
+        assert Path(path).read_bytes() == PNG
+        assert prompt.startswith(text + "\n\n")
+        assert f"［附件：image.png，路径：{path}（当前模型不支持直接看图，图片未直传）］" in prompt
+        assert "获准的本机图片读取工具" in prompt
+    else:
+        assert calls == []
 
 
 @pytest.mark.parametrize("provider", ["deepseek", "ollama", "gateway"])
@@ -184,13 +256,20 @@ def test_tool_batch_steer_and_image_fallback(home, monkeypatch, provider, with_i
 
 
 @pytest.mark.parametrize("mode", [
-    "queued_text", "queued_image", "accepted", "plugin", "image", "rejected", "timeout", "final",
+    "queued_text", "queued_image", "queued_plugin_image", "accepted", "plugin", "plugin_image", "image",
+    "rejected", "timeout", "final",
 ])
-def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
+def test_native_codex_steer_and_fallback(home, monkeypatch, tmp_path, mode):
     queued = mode.startswith("queued_")
+    with_image = mode.endswith("image")
     if not queued:
         enable_coalescing()
-    provider = register_route(monkeypatch, "codex_profile") if mode == "plugin" else "codex"
+    if "plugin" in mode:
+        runtime = profile_runner(tmp_path, ["text", "image"])
+        provider = register_route(monkeypatch, "codex_profile", runner=runtime)
+    else:
+        runtime = codex.CodexAppServerAdapter()
+        provider = "codex"
     active = threading.Event()
     finishing = threading.Event()
     methods = []
@@ -247,8 +326,6 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
                 "itemId": item, "delta": text, "phase": phase,
             }}
 
-    runtime = codex.CodexAppServerAdapter()
-
     async def initialize(*args):
         return Rpc(), False
 
@@ -265,7 +342,7 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
                 first = await send(http, "原始请求", provider)
                 await until(active.is_set)
                 pending = await (
-                    image(http, "codex") if mode in ("image", "queued_image")
+                    image(http, provider) if with_image
                     else send(http, "追加要求", provider)
                 )
                 assert pending["status"] == pending["turn"]["steer_status"] == "queued"
@@ -290,7 +367,7 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
                     "thread/start", "thread/resume",
                 ]
                 assert not any(item["type"] == "image" for item in starts[0]["input"])
-                if mode == "queued_image":
+                if with_image:
                     assert [item["url"] for item in starts[1]["input"] if item["type"] == "image"] == [
                         "data:image/png;base64,iVBORw0KGgpzYW1wbGU="
                     ]
@@ -304,9 +381,9 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
                     ("chat_started", one["id"]), ("chat_done", one["id"]),
                     ("chat_started", two["id"]), ("chat_done", two["id"]),
                 ]
-            elif mode in ("accepted", "image", "plugin"):
+            elif mode in ("accepted", "image", "plugin", "plugin_image"):
                 expected = [{"type": "text", "text": "追加要求", "text_elements": []}]
-                if mode == "image":
+                if with_image:
                     expected[0]["text"] = ""
                     expected.append({"type": "image", "url": "data:image/png;base64,iVBORw0KGgpzYW1wbGU="})
                 assert steer == [{

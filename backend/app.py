@@ -68,6 +68,7 @@ from backend.api.chat import (
     attachment_mime,
     chat_lock,
     has_queued_user_messages,
+    image_fallback_hint,
     recover_chat_state,
     start_chat,
 )
@@ -1341,10 +1342,11 @@ def generate_events(turn, cloud, provider, *, images=()):
         yield {"delta": turn["reply"]}
         return
     text = model_text(turn)
+    interrupted_paths = []
     if (not images and text and not turn["attachments"]
             and "_continuation_context" not in turn and not turn.get("_plugin_event")):
         with database() as db:
-            images = storage.previous_interrupted_images(db, turn["id"])
+            images = storage.previous_interrupted_images(db, turn["id"], attachment_paths=interrupted_paths)
     execution = turn.get("_execution")
 
     def reply_id():
@@ -1357,19 +1359,10 @@ def generate_events(turn, cloud, provider, *, images=()):
         turn["_continuation_error"] = notice
         yield {"delta": notice}
         return
-    can_see_image = effective_provider in ("agy", "codex", "claude", "dsh", "ollama")
-    if custom := runtime_registry.get(effective_provider):
-        can_see_image = custom.descriptor.capabilities.supports_vision
-    if images and effective_provider == "codex":
-        main_provider, override = selection()
-        selected_model = turn.get("_model") or (
-            (override if main_provider == "codex" else "")
-            or get_settings().get("codex_model", "")
-            or (subtasks.routes().get("codex") or [""])[0]
-        )
-        can_see_image = not selected_model.lower().startswith("deepseek")
+    custom = runtime_registry.get(effective_provider)
+    model = turn.get("_model") or chat_meta(effective_provider).model
     notice = ""
-    if images and not offline(provider) and not can_see_image:
+    if images and not offline(provider) and not runtime_registry.supports_vision(effective_provider, model):
         with database() as db:
             notice = i18n.ui_text(db, "chat.no_vision")
         yield {"delta": notice + ("\n\n" if text else "")}
@@ -1379,7 +1372,15 @@ def generate_events(turn, cloud, provider, *, images=()):
                 storage.sync_message_fts(db, turn["id"])
             return
         images = ()
-    if not model_text(turn) and not images and turn.get("attachment") and not offline(provider):
+        hints = (*turn.get("_image_hints", ()), *(
+            hint for name, path in interrupted_paths if (hint := image_fallback_hint(name, path))
+        ))
+        if hints:
+            text += (
+                "\n\n图片未直传。以下为本机附件信息；仅在有获准的本机图片读取工具且路径可用时尝试读取，"
+                "否则请说明无法查看。\n" + "\n".join(hints)
+            )
+    if not text and not images and turn.get("attachment") and not offline(provider):
         return
     local_model = bool(
         (text or images) and not offline(provider) and effective_provider == "ollama"
@@ -1394,7 +1395,6 @@ def generate_events(turn, cloud, provider, *, images=()):
         runtime_trace = telemetry.Trace()
         prompt = ""
         outcome = "interrupted"
-        model = ""
         context_epoch = None
         live_chunks: list[str] = []
         streamed_tail = ""
@@ -1406,38 +1406,16 @@ def generate_events(turn, cloud, provider, *, images=()):
                 (turn["id"],),
             ).fetchone()[0]
         try:
-            if local_model:
-                main_provider, override = selection()
-                model = turn.get("_model") or (
-                    (override if main_provider == "ollama" else "") or FAST or STRONG
-                )
-
-                def run(prompt):
-                    return agent.run_turn(
-                        turn,
-                        prompt,
-                        "ollama",
-                        model,
-                        images=images,
-                    )
-            elif effective_provider != "deepseek":
-                main_provider, override = selection()
-                cur_settings = get_settings()
-                model = turn.get("_model") or resolved_model(
-                    effective_provider, override if main_provider == effective_provider else "", cur_settings
-                )
-
+            if effective_provider != "deepseek":
                 def run(prompt):
                     return agent.run_turn(
                         turn, prompt, effective_provider, model, images=images,
                     )
             else:
-                model = turn.get("_model") or deepseek.active_model()
-
                 def run(prompt):
                     return agent.run_deepseek_turn(turn, prompt)
 
-            prompt = model_text(turn)
+            prompt = text
             auto_comp = None if turn.get("_plugin_event") else compaction.prepare_turn_rotation(
                 before_id=turn["id"], provider="ollama" if local_model else effective_provider,
                 model=model, input_chars=len(prompt), preference_choice=bool(turn.get("_preference_choice")),
@@ -2303,6 +2281,7 @@ def queued_chat_reply(turn, execution, inputs):
     turn["_batch_prompt"] = "\n\n".join(message.text for message in inputs if message.text)
     turn["_batch_request"] = "\n\n".join(message.content for message in inputs if message.content)
     images = [image for message in inputs for image in message.images]
+    turn["_image_hints"] = tuple(hint for message in inputs for hint in message.image_hints)
     resolved, original = meta.decision or (None, None)
     if resolved:
         choice = decisions.preference_choice(resolved)

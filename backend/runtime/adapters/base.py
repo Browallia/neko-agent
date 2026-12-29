@@ -59,6 +59,7 @@ class SteerMessage:
     text: str
     images: Sequence[tuple[str, bytes]] = ()
     content: str = ""
+    image_hints: tuple[str, ...] = ()
 
 
 @dataclass

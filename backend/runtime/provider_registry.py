@@ -386,6 +386,27 @@ class RuntimeProviderRegistry:
         m = self.model(pid, model)
         return m.context_window if m else None
 
+    def supports_vision(self, pid: str, model: str = "") -> bool:
+        if pid == "codex":
+            return self.get_adapter(pid).supports_vision(model)
+        if pid in ("agy", "claude", "dsh", "ollama"):
+            return True
+        entry = self.get(pid)
+        if entry is None:
+            return False
+        caps = entry.descriptor.capabilities
+        if caps.execution_kind == "codex_profile":
+            # Snapshot the bound runner once; a refresh can replace it concurrently.
+            runner = getattr(entry.adapter, "inner", None)
+            check = getattr(runner, "supports_vision", None)
+            return check(model) if callable(check) else True
+        if caps.execution_kind == "api":
+            descriptor = entry.model_by_id.get(model)
+            # False is also the SDK default for older plugins. It cannot veto
+            # a provider-level opt-in when the catalog has no model-level flag.
+            return bool(caps.supports_vision or (descriptor and descriptor.supports_vision))
+        return False
+
     def is_profile(self, pid):
         r = self.get(pid)
         return bool(r and r.descriptor.capabilities.execution_kind == "codex_profile")

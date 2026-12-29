@@ -3,14 +3,16 @@
 import json
 import re
 import shutil
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from backend.plugins import secrets
 from backend.plugins.manifest import PLUGIN_ID
 from backend.plugins.sdk import PROVIDER_ID_RE, CodexProfileSpec, ModelDescriptor
 from backend.plugins.sdk import atomic_write_text as atomic_text
+from backend.runtime.codex_catalog import valid_input_modalities
 from backend.runtime.provider_security import catalog, credential_env, endpoint, header
 
 
@@ -22,6 +24,7 @@ class CodexProfileRuntimeConfig:
     secret_env_resolver: Callable[[], dict[str, str]]
     models: tuple[ModelDescriptor, ...]
     supports_web_search: bool
+    model_vision: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
 
 
 class HostCodexProfileFactory:
@@ -140,6 +143,8 @@ class HostCodexProfileFactory:
         data = catalog(spec.model_catalog_path) if spec.model_catalog_path else None
         home = self._home(spec.profile_id)
         files = {}
+        models = spec.models
+        model_vision = {}
 
         def q(s):
             return json.dumps(s, ensure_ascii=False)
@@ -154,7 +159,7 @@ class HostCodexProfileFactory:
             indexed = {
                 m.get("slug") or m.get("id"): m for m in raw if isinstance(m, dict)
             }
-            models = spec.models or tuple(
+            models = models or tuple(
                 ModelDescriptor(k)
                 for k in indexed
                 if k and indexed[k].get("visibility") != "hidden"
@@ -182,9 +187,11 @@ class HostCodexProfileFactory:
                     ],
                 )
                 # Retain standard Codex catalog metadata but not another model's identity.
-                item.update(
-                    {k: v for k, v in indexed.get(m.id, {}).items() if k in item}
-                )
+                source = indexed.get(m.id, {})
+                item.update({k: v for k, v in source.items() if k in item})
+                if modalities := valid_input_modalities(source.get("input_modalities")):
+                    item["input_modalities"] = modalities
+                    model_vision[m.id] = "image" in modalities
                 items.append(item)
             data = {"models": items}
         if data is not None:
@@ -223,8 +230,9 @@ class HostCodexProfileFactory:
                 spec.profile_id,
                 spec.display_name,
                 resolve,
-                spec.models,
+                models,
                 spec.supports_web_search,
+                model_vision=MappingProxyType(model_vision),
             )
         )
 
