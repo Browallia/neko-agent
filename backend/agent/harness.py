@@ -131,10 +131,10 @@ def build_shared_rules(*, can_delegate: bool, behavior: str | None = None) -> st
             "Delegate edits and deep investigations via `dispatch_subtask`. For Git writes verify repo root and "
             "local branch/full SHA; clarify ambiguity. Use `task_kind=code` in the assigned isolated worktree; "
             "no uncommitted or dependency patches. "
-            "Same PR re-review or task/investigation follow-up: prefer `send_subtask_message` to wake the original "
-            "session, or `dispatch_subtask(depends_on=[tid])` (same mode/cwd). If missing the ID, use `list_subtasks` "
-            "first; don't start fresh blindly. Pointers aren't authorization. Inspect via `get_subtask_result`; "
-            "chain authorized work with `schedule_continuation` (`all_succeeded` if gated)."
+            "Same PR re-review or task/investigation follow-up: prefer `send_subtask_message` to resume, or "
+            "`dispatch_subtask(depends_on=[tid])` (same mode/cwd). No ID? use `list_subtasks` first; don't guess. "
+            "Pointers aren't authorization. Inspect: `get_subtask_result`; authorized chains: "
+            "`schedule_continuation` (`all_succeeded` if gated)."
         )
     sections.append(BEHAVIOR_HEADING + "\n" + behavior)
     return "\n\n".join(sections)
@@ -210,6 +210,10 @@ _PR_PATH = re.compile(rf"^/({_SLUG}/{_SLUG})/(?:pulls?|pull-requests|-/merge_req
 _URL = re.compile(r"https?://[^\s<>`\"'，。；、！？”）]+", re.IGNORECASE)
 _WORD = re.compile(rf"(?<![a-z0-9_.-]){_SLUG}")
 _NAMED_REPO = re.compile(rf"(?:\brepo(?:sitory)?\s+|仓库\s*)({_SLUG})")
+_GENERIC_REPO_WORDS = frozenset({
+    "work", "workspace", "code", "app", "src", "tmp", "home", "test", "tests", "repo", "project",
+    "review", "recheck", "continue", "follow-up", "follow", "please", "the", "and", "this", "that",
+})
 _FOLLOWUP = re.compile(r"复审|复查|跟进|继续|调查|\b(?:review|recheck|follow[- ]up|continue)\b")
 
 
@@ -270,6 +274,7 @@ def _related_resumable(db, topic_id, request, recent_ids):
     repo_names.update(name.rstrip(".") for name in _NAMED_REPO.findall(plain))
     if _FOLLOWUP.search(plain):
         repo_names.update(word for word in words if len(word) >= 3)
+    repo_names.difference_update(_GENERIC_REPO_WORDS)
     named_hosts = {word.removeprefix("www.") for word in words if "." in word}
     if not (topic_id or prs or hosts or repo_names or named_hosts):
         return []
@@ -277,7 +282,7 @@ def _related_resumable(db, topic_id, request, recent_ids):
     matches = []
     pr_repos: dict[str, set[str]] = {}
     numbers = {num for _, num in prs}
-    for row in _resumable_rows(db, 7, match_context=True):
+    for row in _resumable_rows(db, 7, limit=200, match_context=True):
         old_prs, old_hosts, old_plain = _entities("\n".join(
             (row["title"], row["prompt"], row["content"] or ""),
         ))

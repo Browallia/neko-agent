@@ -71,9 +71,9 @@ class Signals:
             key = self._ref(ref)
             if not key:
                 return False
-            plan = db.execute("""UPDATE continuation_plans SET status='cancelled',updated_at=? WHERE wait_for_event=?
+            plans = db.execute("""UPDATE continuation_plans SET status='cancelled',updated_at=? WHERE wait_for_event=?
                        AND status IN ('pending','triggered','paused_budget') AND message_id IS NULL
-                       RETURNING source_message_id,message_id""", (continuations._now(), key)).fetchone()
-            if plan:
+                       RETURNING source_message_id,message_id""", (continuations._now(), key)).fetchall()
+            for plan in plans:
                 storage.invalidate_continuation_status(db, plan)
             return True
