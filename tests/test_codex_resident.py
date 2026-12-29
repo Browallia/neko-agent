@@ -363,6 +363,27 @@ def test_cancel_interrupts_and_reaps(fake):
     asyncio.run(scenario())
 
 
+def test_default_idle_window_reuses_slot_after_quarter_hour(fake, monkeypatch):
+    adapter, turn, _ = fake
+    monkeypatch.delenv("NEKO_CODEX_IDLE_TTL_SECONDS", raising=False)
+
+    async def scenario():
+        async with resident.resident_scope():
+            await run(adapter, turn)
+            conn = resident.host().current
+            conn.idle_since -= 15 * 60
+            await run(adapter, turn)
+            assert resident.host().current is conn
+            # A configured shorter TTL still takes precedence.
+            monkeypatch.setenv("NEKO_CODEX_IDLE_TTL_SECONDS", "60")
+            conn.idle_since -= 61
+            await run(adapter, turn)
+            assert resident.host().current is not conn and not conn.alive
+        assert resident.host() is None
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("reason", ["ttl", "rss", "shutdown"])
 def test_resource_reap_no_process_or_directory(fake, monkeypatch, reason):
     adapter, turn, _ = fake

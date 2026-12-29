@@ -32,6 +32,7 @@ from mcp.server.stdio import stdio_server
 
 from backend.core import config, retrieval, telemetry
 from backend.knowledge.router import SECRET
+from backend.runtime import app_task_tools
 from backend.runtime.tool_output import POLICIES, encode, format_tool_output
 
 APP_MCP_NAME = "neko_app"
@@ -433,9 +434,6 @@ def execute_mcp_call(
         reply_sanitizer,
         tool_schemas,
     )
-    from backend.agent.tools import GLOBAL_TASK_TOOLS, execute_tool
-    from backend.plugins import manager as plugins
-    from backend.runtime.provider_registry import registry
 
     started = time.monotonic()
     args = arguments if isinstance(arguments, dict) else {}
@@ -540,6 +538,9 @@ def execute_mcp_call(
     if plugin_only and (name in valid_names or not worker_tool(name)):
         return {"ok": False, "error": "执行任务不能使用此工具"}
     if name not in valid_names or plugin_only:
+        from backend.agent.tools import execute_tool
+        from backend.plugins import manager as plugins
+
         if plugins.host():
             return execute_tool(name, args, turn, plugin_only=True, model_facing=True)[1]
         result = _plugin_rpc({
@@ -551,29 +552,22 @@ def execute_mcp_call(
         return result or {"ok": False, "error": f"插件工具不可用：{name}"}
 
     skill_response = {}
-    if name == "read_skill" and plugins.host() is None:
-        skill_response = _plugin_rpc(
-            {"operation": "read_skill", "slug": args.get("slug")}, timeout=5,
-        )
+    if name == "read_skill":
+        from backend.plugins import manager as plugins
+
+        if plugins.host() is None:
+            skill_response = _plugin_rpc({"operation": "read_skill", "slug": args.get("slug")}, timeout=5)
 
     if name == "attach_reply_image":
         turn["_app_mcp"] = True
         turn["_background_app_mcp"] = plugin_only or bool(turn.get("subtask_id"))
 
     subtask_row = None
-    if (name in GLOBAL_TASK_TOOLS and plugins.host() is None
-            and (os.getenv("PA_SAFETY_SECRET_FILE") or os.getenv("PA_SAFETY_SECRET"))):
-        # Only the live host can confirm a main turn and signal running workers.
-        # Never fall back to local execution if the host rejected the request.
-        reply = _plugin_rpc({
-            "operation": "main_task", "name": name, "arguments": args,
-            "call_id": call_id,
-            "message_id": turn.get("id"), "known_tasks": sorted(turn.get("_known_tasks", ())),
-        }, timeout=660)
-        if not isinstance((reply or {}).get("result"), dict):
+    if app_task_tools.host_routed(name):
+        result = app_task_tools.call_host(_plugin_rpc, name, args, turn, f"{_DISPATCH_PROCESS}:{epoch}:{call_id}")
+        if result is None:
             return {"ok": False, "error": "当前主会话无法操作后台任务"}
-        result_obj = reply["result"]
-        ok, summary, subtask_row = result_obj.get("ok") is True, reply["summary"], reply.get("subtask")
+        ok, result_obj, summary, subtask_row = result
     elif skill_response.get("ok") is True:
         item = skill_response["skill"]
         ok = True
@@ -584,6 +578,10 @@ def execute_mcp_call(
         result_obj = skill_response
         summary = f"读取 Skill 未成功：{skill_response['error']}"
     else:
+        from backend.agent.tools import execute_tool
+        from backend.plugins import manager as plugins
+        from backend.runtime.provider_registry import registry
+
         routes = nullcontext()
         if plugins.host() is None:
             routes = registry.remote_routes(
@@ -591,7 +589,7 @@ def execute_mcp_call(
             )
         with routes:
             ok, result_obj, summary, subtask_row = execute_tool(
-                name, args, dict(turn, _tool_call_id=f"{_DISPATCH_PROCESS}:{epoch}:{call_id}") if name == "dispatch_subtask" else turn, request_approval=_remote_safety_check
+                name, args, turn, request_approval=_remote_safety_check
             )
     if name == "list_subtasks" and ok and isinstance(turn.get("_known_tasks"), set):
         turn["_known_tasks"].update(item["id"] for item in result_obj.get("subtasks", []))

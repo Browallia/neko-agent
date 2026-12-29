@@ -11,6 +11,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from backend.safety.secret_detector import redact_secrets
 
+MAIN_CHAT_STEP_BUDGET = 3
+
 VALID_KINDS = frozenset({
     "thinking",
     "command",
@@ -574,6 +576,12 @@ def summarize_step(
         "detail": detail,
         "files": files,
     }
+
+
+def completed_tool_step(step: dict) -> bool:
+    return step.get("kind") in {"command", "file_read", "file_edit", "mcp", "search", "web"} and (
+        step.get("status") in {"done", "failed"}
+    )
 
 
 def format_progress_line(step: dict[str, Any]) -> str:

@@ -41,7 +41,11 @@ from backend.runtime.request_errors import (
     RuntimeRequestRejected,
     runtime_request_failure,
 )
-from backend.runtime.step_summary import summarize_step
+from backend.runtime.step_summary import (
+    MAIN_CHAT_STEP_BUDGET,
+    completed_tool_step,
+    summarize_step,
+)
 from backend.runtime.web_cli import MCP_NAME, codex_mcp_args
 from backend.runtime.web_routing import NativeCapability, NativeSearchFailure
 from backend.runtime.web_tools import WEB_TOOLS
@@ -210,6 +214,20 @@ def _message_phase(payload: dict[str, Any]) -> str | None:
     if not isinstance(phase, str):
         return None
     return {"final": "final_answer", "finalAnswer": "final_answer"}.get(phase, phase)
+
+
+async def _steer_turn(rpc, thread_id, turn_id, inputs, cancel_event):
+    try:
+        async with asyncio.timeout(2.0):
+            result = await rpc.request(
+                "turn/steer", {"threadId": thread_id, "expectedTurnId": turn_id, "input": inputs},
+                cancel_event=cancel_event,
+            )
+    except RuntimeOutputTooLarge:
+        raise
+    except (RuntimeFailure, OSError, TimeoutError):
+        return False
+    return result.get("turnId") == turn_id
 
 
 async def _next_notification_or_steer(
@@ -941,6 +959,11 @@ class CodexAppServerAdapter:
             usage: dict[str, int] = {}
             context_tokens = None
             first_step_usage: dict[str, int] | None = None
+            nudge_main = (
+                resident_common.main_turn(turn) and turn.allow_native_tools and turn.app_mcp_context
+                and not (control or use_bridge) and turn_id
+            )
+            native_tool_steps = 0
             steer_sent = False
             final_output = False
             empty_assistant_item = False
@@ -972,23 +995,7 @@ class CodexAppServerAdapter:
                             for message in pending for mime, data in message.images
                         )
                         ids = [message.id for message in pending]
-                        try:
-                            async with asyncio.timeout(2.0):
-                                result = await rpc.request(
-                                    "turn/steer",
-                                    {
-                                        "threadId": thread_id,
-                                        "expectedTurnId": turn_id,
-                                        "input": inputs,
-                                    },
-                                    cancel_event=cancel_event,
-                                )
-                        except RuntimeOutputTooLarge:
-                            raise
-                        except (RuntimeFailure, OSError, TimeoutError):
-                            steer_wake = None
-                            continue
-                        if result.get("turnId") != turn_id:
+                        if not await _steer_turn(rpc, thread_id, turn_id, inputs, cancel_event):
                             steer_wake = None
                             continue
                         midloop.commit_claimed(ids)
@@ -1199,6 +1206,17 @@ class CodexAppServerAdapter:
                                     "builtin_web": builtin_web,
                                     "mcp_server": item.get("server") or item.get("namespace"),
                                 })
+                                if nudge_main and not final_output and completed_tool_step(step):
+                                    native_tool_steps += 1
+                                    if native_tool_steps == MAIN_CHAT_STEP_BUDGET:
+                                        # Host guidance, not a user follow-up: no claim, re-anchor or stream reset.
+                                        await _steer_turn(rpc, thread_id, turn_id, [{
+                                            "type": "text", "text_elements": [],
+                                            "text": f"Main chat has used {native_tool_steps} tool steps. Conclude from the "
+                                                    "evidence now, or use dispatch_subtask for remaining authorized "
+                                                    "work instead of another local check. Do not duplicate a dispatch "
+                                                    "or act on a pending choice.",
+                                        }], cancel_event)
                                 # Hybrid can switch to built-in tools in the same turn
                                 # after an item fails. Turn-level rejection is handled separately.
                                 if (

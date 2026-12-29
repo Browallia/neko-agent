@@ -31,6 +31,7 @@ from backend.agent.harness import (
     context_delta,
     context_hash,
 )
+from backend.agent.native_context import _cold_stats_header, _wrap_turn_context
 from backend.agent.reply_sanitizer import sanitize_reply
 from backend.core import config, media, storage, telemetry
 from backend.core.context_budget import complete_lines
@@ -52,6 +53,7 @@ from backend.runtime.adapters.base import RuntimeEvent
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.request_errors import RuntimeRequestRejected
+from backend.runtime.step_summary import MAIN_CHAT_STEP_BUDGET, completed_tool_step
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
@@ -395,33 +397,6 @@ def _collect_pending_callbacks(
         pending = ", ".join(f"#{tid}" for tid in deferred)
         callbacks.append({"role": "assistant", "content": f"另有 {len(deferred)} 条普通回传待展开：{pending}。可按任务编号查询。"})
     return callbacks, updated_revs
-
-
-def _cold_stats_header(provider: str, model: str, turn_mid: int | None) -> str:
-    """Build a compact 1-line cold numeric header (ctx / active subtasks / turn)."""
-    try:
-        from backend.agent import compaction as _compaction
-
-        with storage.database() as db:
-            state = _compaction.turn_waterline(db, provider, model, before_id=turn_mid)
-            active_subs = db.execute(
-                "SELECT count(*) FROM subtasks WHERE owner='main' AND local_analysis=0 AND status IN ('queued','running','waiting_approval')"
-            ).fetchone()[0]
-        depth, limit = state["context_tokens"], state["rotate_limit_tokens"]
-        ctx_str = f"{depth / 1000:g}k/{limit / 1000:g}k ({state['usage_pct']}%)"
-        turn_str = f"#{turn_mid}" if turn_mid is not None else "-"
-        return f"[ctx:{ctx_str} | active_subtasks:{active_subs} | turn:{turn_str}]"
-    except Exception:
-        return ""
-
-
-def _wrap_turn_context(user_text: str, sys_dynamic: str, cold_header: str = "") -> str:
-    """Prepend volatile per-turn context in a compact <turn_context> block so system prefix stays cache-hot."""
-    parts = [p.strip() for p in (cold_header, sys_dynamic) if p and p.strip()]
-    if not parts:
-        return user_text
-    ctx_block = "<turn_context>\n" + "\n".join(parts) + "\n</turn_context>"
-    return f"{ctx_block}\n\n{user_text}" if user_text else ctx_block
 
 
 @dataclass(frozen=True)
@@ -983,9 +958,10 @@ def stream(
     native_context = None
     native_event_key = ""
     native_cb_revs = {}
+    direct_input = (mcp_turn_ctx or {}).get("turn", {}).get("_non_user_turn") is False
     cold_header = (
-        _cold_stats_header(provider, model, turn_mid)
-        if (use_app_mcp and (provider in ("codex", "claude") or runtime_registry.is_profile(provider) or native_prompt is not None) and turn_mid is not None)
+        _cold_stats_header(provider, model, turn_mid, paths=allow_native_tools and direct_input)
+        if (use_app_mcp and (is_codex or provider == "claude" or native_prompt is not None) and turn_mid is not None)
         else ""
     )
     is_idle_paused = None
@@ -1288,8 +1264,7 @@ def stream(
                 is_idle_paused=is_idle_paused,
                 main_session=allow_tools and (provider == "dsh" or is_codex or (provider in ("agy", "claude") and not memory_retry)),
                 networked_read_only_shell=bool(
-                    allow_native_tools and is_codex and not memory_retry
-                    and (mcp_turn_ctx or {}).get("turn", {}).get("_non_user_turn") is False
+                    allow_native_tools and is_codex and not memory_retry and direct_input
                 ),
                 trust_turn_id=trust_turn_id,
                 midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
@@ -1507,11 +1482,11 @@ def stream(
                     action_boundary = len(segments)
                     used_native_tool = True
                     current_seg = None
-                    if evt.value.get("status") in ("done", "failed"):
+                    if completed_tool_step(evt.value):
                         native_tool_steps += 1
                     if (
                         not slow_hint_sent
-                        and (native_tool_steps >= 4 or time.monotonic() - turn_started >= 20.0)
+                        and (native_tool_steps >= MAIN_CHAT_STEP_BUDGET or time.monotonic() - turn_started >= 20.0)
                     ):
                         slow_hint_sent = True
                         last_status = "耗时较长，可随时转后台子任务继续…"
@@ -1546,7 +1521,7 @@ def stream(
                         last_status = _ACTIVE_STATUS
                         yield {"status": last_status}
                 elif use_app_mcp and not explicit_reply_body and (
-                    phase == "final_answer" or (phase is None and provider in ("agy", "claude", "codex", "dsh"))
+                    phase == "final_answer" or (phase is None and (is_codex or provider in ("agy", "claude", "dsh")))
                 ):
                     # True streaming: in MCP mode text is never JSON tool calls, so forward live.
                     streamed_live = True

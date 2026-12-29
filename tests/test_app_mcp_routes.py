@@ -1,9 +1,13 @@
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 
+import httpx
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from backend.api.chat import ChatExecution
+from backend.api.plugins import router
 from backend.core import config, storage
 from backend.plugins import manager
 from backend.plugins.sdk import (
@@ -18,6 +22,8 @@ from backend.runtime.provider_registry import (
     RuntimeProviderRegistry,
     registry,
 )
+from backend.safety.broker import get_approval_broker
+from backend.safety.policy import SafetyContext
 
 
 @pytest.fixture
@@ -33,6 +39,7 @@ def bridge(tmp_path, monkeypatch):
             (subtasks.now(),),
         ).lastrowid
     host = RuntimeProviderRegistry()
+    model = ModelDescriptor("sample", reasoning_efforts=("low", "high"))
     host._entries["example-worker"] = RegisteredProvider(
         plugin_id="example-plugin",
         descriptor=ProviderDescriptor(
@@ -43,20 +50,34 @@ def bridge(tmp_path, monkeypatch):
         ),
         provider=None,
         adapter=None,
-        models=(ModelDescriptor("sample", reasoning_efforts=("low", "high")),),
+        models=(model,), model_by_id={model.id: model},
         health=ProviderHealth(True, "ready", "private diagnostic"),
         profiles=object(),
     )
+    app = FastAPI()
+    app.include_router(router)
+    app.state.chat_execution = ChatExecution(mid, mid, None, safety=SafetyContext(scope_type="main_chat"))
+    client = TestClient(app, client=("127.0.0.1", 50000))
     calls = []
 
     def rpc(payload, *, timeout):
+        if payload["operation"] == "main_task":
+            calls.append(payload)
+            with monkeypatch.context() as m:
+                m.setattr(registry, "_entries", host._entries)
+                response = client.post(app_mcp.PLUGIN_BRIDGE_PATH, json=payload, headers={
+                    "X-PA-Safety-Secret": get_approval_broker().hook_secret,
+                })
+            response.raise_for_status()
+            return response.json()
         assert payload == {"operation": "routing_snapshot"} and timeout <= 2
         calls.append(payload)
         return host.routing_snapshot()
 
     monkeypatch.setattr(manager, "host", lambda: None)
     monkeypatch.setattr(app_mcp, "_plugin_rpc", rpc)
-    return host, calls, {"turn": {"id": mid, "domain": "work"}}
+    with client:
+        yield host, calls, {"turn": {"id": mid, "domain": "work", "_known_tasks": []}}
 
 
 def test_remote_dispatch_and_retry(bridge):
@@ -75,6 +96,7 @@ def test_remote_dispatch_and_retry(bridge):
     assert result["target_model"] == "sample" and result["target_effort"] == "high"
     assert len(calls) == 1 and registry.get("example-worker") is None
     tid = result["subtask_id"]
+    assert calls[0]["operation"] == "main_task" and tid in ctx["turn"]["_known_tasks"]
     with storage.database() as db:
         db.execute("UPDATE subtasks SET status='failed' WHERE id=?", (tid,))
     args = {"subtask_id": tid, "target_model": "new-model"}
@@ -86,6 +108,19 @@ def test_remote_dispatch_and_retry(bridge):
     assert result["ok"], result
     assert subtasks.detail(tid)["target_model"] == "new-model"
     assert len(calls) == 3 and registry.get("example-worker") is None
+
+
+def test_dispatch_requires_active_non_event_turn(bridge):
+    _, calls, ctx = bridge
+    args = {"prompt": "verify", "target_provider": "example-worker"}
+    with storage.database() as db:
+        db.execute("UPDATE messages SET context_kind='plugin_event' WHERE id=?", (ctx["turn"]["id"],))
+    # A normal-looking client context cannot override the host's stored origin.
+    with pytest.raises(httpx.HTTPStatusError) as denied:
+        app_mcp.execute_mcp_call("dispatch_subtask", args, ctx)
+    assert denied.value.response.status_code == 403 and len(calls) == 1
+    with storage.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM subtasks").fetchone()[0] == 0
 
 
 def test_remote_routing_rule(bridge):
@@ -134,10 +169,10 @@ def test_snapshot_isolation_and_fallback(bridge, monkeypatch):
             assert registry.get("example-worker") is None
         assert registry.supported_efforts("example-worker", "sample") == ("low", "high")
     app_mcp.execute_mcp_call("list_subtasks", {}, ctx)
-    monkeypatch.setattr(
-        manager, "host", lambda: SimpleNamespace(binding=lambda name: None)
-    )
-    args = {"prompt": "test", "target_provider": "example-worker"}
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
+    args = {"prompt": "test", "target_provider": "ollama"}
+    # A denied/unavailable host must never fall back to local dispatch.
+    monkeypatch.setattr(app_mcp, "_plugin_rpc", lambda *a, **kw: {})
     assert not app_mcp.execute_mcp_call("dispatch_subtask", args, ctx)["ok"]
     assert not calls
 
@@ -261,6 +296,9 @@ def test_remote_dispatch_replays_original_request_even_if_provider_goes_offline(
     with storage.database() as db:
         row = db.execute("UPDATE subtasks SET status='done' WHERE id=? RETURNING dispatch_key", (tid,)).fetchone()
         assert row[0] == f"main:{ctx['turn']['id']}:{app_mcp._DISPATCH_PROCESS}:{ctx['_dispatch_epoch']}:42"
+    another_connection = {"turn": ctx["turn"].copy()}
+    other = app_mcp.execute_mcp_call("dispatch_subtask", args, another_connection, request_id=42)
+    assert other["subtask_id"] != tid
     host._entries.clear()
     replay = app_mcp.execute_mcp_call("dispatch_subtask", args, ctx, request_id=42)
     assert (replay["subtask_id"], replay["status"]) == (tid, "done")

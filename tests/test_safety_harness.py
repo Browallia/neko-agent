@@ -624,9 +624,10 @@ def test_approvals_api_and_internal_pre_tool_hook(safety_env, monkeypatch):
     assert "暂不需要定时" in payload.get("error", "")
 
 
-def test_builtin_app_mcp_uses_local_app_policy(safety_env, monkeypatch):
-    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("claude", "default", None))
-    monkeypatch.setattr(subtasks, "is_runner_quota_exhausted", lambda p: False)
+def test_standalone_app_mcp_uses_local_policy_but_cannot_dispatch(safety_env, monkeypatch):
+    monkeypatch.delenv("PA_SAFETY_SECRET", raising=False)
+    monkeypatch.delenv("PA_SAFETY_SECRET_FILE", raising=False)
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
 
     def unexpected_approval(*args):
         pytest.fail(f"应用工具触发了审批：{args[0]}")
@@ -638,9 +639,12 @@ def test_builtin_app_mcp_uses_local_app_policy(safety_env, monkeypatch):
         ).lastrowid
     events_file = safety_env["root"] / "app-mcp-events.jsonl"
     ctx = {"turn": {"id": mid, "domain": "work"}, "events_file": str(events_file)}
+    denied = app_mcp.execute_mcp_call("dispatch_subtask", {"prompt": "评审 PR", "target_provider": "ollama"}, ctx)
+    assert not denied["ok"]
+    with storage.database() as db:
+        assert not db.execute("SELECT 1 FROM subtasks").fetchone()
     body = "评审已准备好，请选择下一步。"
     for name, args in [
-        ("dispatch_subtask", {"prompt": "评审 PR", "target_provider": "claude"}),
         ("list_subtasks", {}),
         ("manage_todo", {"action": "create", "content": "提交评审意见"}),
         ("present_options", {"body": body, "question": "继续吗？", "options": [{"label": "继续"}, {"label": "暂停"}]}),

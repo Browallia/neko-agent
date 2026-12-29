@@ -594,26 +594,27 @@ async def internal_mcp(request: Request):
         if (
             not execution or not execution.safety or execution.cancel_token.is_cancelled
             or type(mid) is not int or mid not in (execution.root_message_id, execution.reply_message_id)
-            or not isinstance(name, str)
+            or not isinstance(name, str) or name not in GLOBAL_TASK_TOOLS
             or not isinstance(args, dict) or not isinstance(known, list)
             or not all(type(tid) is int for tid in known)
         ):
             raise HTTPException(403, "当前主会话没有此任务操作权限")
 
-        def is_plugin_event():
-            with storage.database() as db:
-                return any(event_analysis.is_event_turn(db, turn_id)
-                           for turn_id in {execution.root_message_id, execution.reply_message_id})
+        reply_id = execution.reply_message_id
 
-        plugin_event = await asyncio.to_thread(is_plugin_event)
+        def main_turn():
+            with storage.database() as db:
+                if any(event_analysis.is_event_turn(db, tid) for tid in {execution.root_message_id, reply_id}):
+                    return None
+                row = db.execute("SELECT domain FROM messages WHERE id=?", (reply_id,)).fetchone()
+                if row is not None:
+                    return {"id": reply_id, "domain": row["domain"], "_trust_turn_id": execution.root_message_id,
+                            "_tool_call_id": body.get("call_id"), "_known_tasks": set(known)}
+
+        turn = await asyncio.to_thread(main_turn)
         if (execution.cancel_token.is_cancelled or execution is not getattr(request.app.state, "chat_execution", None)
-                or plugin_event or name not in GLOBAL_TASK_TOOLS):
+                or execution.reply_message_id != reply_id or turn is None):
             raise HTTPException(403, "当前主会话没有此任务操作权限")
-        turn = {
-            "id": execution.reply_message_id, "_trust_turn_id": execution.root_message_id,
-            "_tool_call_id": body.get("call_id"),
-            "_known_tasks": set(known),
-        }
 
         def run_tool():
             with safety_context(execution.safety):

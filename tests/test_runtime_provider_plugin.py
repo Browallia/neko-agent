@@ -115,6 +115,35 @@ def test_conflicts_singleflight_and_last_good():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("shutdown", [True, False])
+def test_unload_preserves_thread_bindings_only_on_shutdown(memory_trust_home, monkeypatch, shutdown):
+    from backend.plugins import manager
+
+    local = RuntimeProviderRegistry()
+    monkeypatch.setattr(manager, "runtime_registry", local)
+    package = manager.Package({"id": "example", "runtime": {"type": "python_inproc"}},
+                              memory_trust_home, False, {}, "", True, {}, {})
+    provider = Dummy("example-model")
+
+    class Plugin:
+        async def get_runtime_providers(self):
+            return [provider]
+
+    async def scenario():
+        await local.sync_plugin(package, Plugin())
+        bindings = {storage.native_thread_key(provider.pid, field): value
+                    for field, value in (("id", "native-thread"), ("key", "matching-key"))}
+        other = storage.native_thread_key("other-profile", "id")
+        storage.set_settings({**bindings, other: "other-thread"})
+        await PluginManager(memory_trust_home).unload(package, shutdown=shutdown)
+        assert provider.closed and local.get(provider.pid) is None
+        latest = storage.get_settings()
+        assert {k: latest[k] for k in bindings if k in latest} == (bindings if shutdown else {})
+        assert latest[other] == "other-thread"
+
+    asyncio.run(scenario())
+
+
 def test_custom_plugin_dispatch_lifecycle(tmp_path, monkeypatch):
     repo = os.getenv("NEKO_TEST_PLUGIN_REPO")
     if not repo:

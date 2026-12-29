@@ -2,6 +2,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
@@ -80,6 +81,10 @@ def test_quota_snapshot_isolation(monkeypatch):
         return httpx.Response(200, json=payload, request=httpx.Request("GET", endpoint))
 
     monkeypatch.setattr(httpx, "get", get)
+    published = Event()
+    monkeypatch.setattr(quotas.events, "publish", lambda kind: published.set())
+    assert quotas.snapshots() == {}
+    assert published.wait(2)
     cards = quotas.snapshots()
     assert cards["codex_provider"]["rings"] == [ring]
     assert cards["api_source:a"]["manage_url"] == url
@@ -89,6 +94,46 @@ def test_quota_snapshot_isolation(monkeypatch):
     assert not quotas.is_runner_quota_exhausted("codex")
     cards["codex"]["rings"][0]["percent"] = 0
     assert quotas.is_runner_quota_exhausted("codex")
+
+
+def test_quota_refresh_is_single_flight_and_drops_invalidated_observations(monkeypatch):
+    entered, release, published = Event(), Event(), Event()
+    previous = {"codex": {"rings": [{"percent": 0}]}}
+    monkeypatch.setattr(quotas, "_cache", {"data": previous})
+    monkeypatch.setattr(quotas, "fetch", lambda key: {})
+    probes = []
+
+    def extras():
+        probes.append(1)
+        if len(probes) == 1:
+            entered.set()
+            assert release.wait(2)
+            return {"old-account": {}}
+        return {"new-account": {}}
+
+    def notify(_):
+        if "until" in quotas._cache:
+            published.set()
+
+    monkeypatch.setattr(quotas, "custom_codex_quotas", extras)
+    monkeypatch.setattr(quotas.events, "publish", notify)
+    try:
+        assert quotas.is_runner_quota_exhausted("codex")
+        assert entered.wait(2)
+        assert quotas.snapshots() is previous
+        quotas.invalidate()
+        assert quotas.snapshots() == {}
+    finally:
+        release.set()
+        assert published.wait(2)
+    assert len(probes) == 2
+    cards = quotas.snapshots()
+    assert "new-account" in cards and "old-account" not in cards
+
+
+def test_profile_dispatch_does_not_schedule_quota_probes(monkeypatch):
+    monkeypatch.setattr(quotas, "snapshots", lambda: pytest.fail("unrelated CLI quota probe"))
+    assert not quotas.is_runner_quota_exhausted("example-profile")
 
 
 @pytest.mark.parametrize("url", [
@@ -273,6 +318,36 @@ def codex_wire(monkeypatch, tmp_path):
         return [event async for event in runtime.stream(turn)]
 
     return setup, run
+
+
+@pytest.mark.parametrize("main,steps,expected", [(True, 2, 0), (True, 3, 1), (False, 4, 0)])
+def test_main_tool_budget_steers_once_without_claiming_user_input(codex_wire, main, steps, expected):
+    setup, run = codex_wire
+
+    def handle(packet, feed, reply):
+        if packet.get("method") == "turn/start":
+            reply({"turn": {"id": "t1"}})
+            for index in range(steps):
+                for method, kind in [("item/completed", "reasoning"), ("item/started", "commandExecution"),
+                                     ("item/completed", "commandExecution")]:
+                    feed({"method": method, "params": {"item": {"type": kind, "id": f"{kind}{index}"}}})
+            if not expected:
+                feed(_TURN_END)
+        elif packet.get("method") == "turn/steer":
+            assert packet["params"]["expectedTurnId"] == "t1"
+            assert "dispatch_subtask" in packet["params"]["input"][0]["text"]
+            reply({"turnId": "t1"})
+            # A later fourth tool must not trigger another nudge.
+            feed({"method": "item/completed", "params": {"item": {"type": "fileRead", "id": "last"}}}, _TURN_END)
+        else:
+            return False
+        return True
+
+    runtime, packets = setup(handle)
+    events = asyncio.run(run(runtime, main_session=main, allow_native_tools=True))
+    assert sum(p.get("method") == "turn/steer" for p in packets) == expected
+    assert not any(e.kind == "steered" for e in events)
+    assert events[-1].kind == "done"
 
 
 @pytest.mark.parametrize("timing", ["parallel", "steer", "timeout_then_parallel"])

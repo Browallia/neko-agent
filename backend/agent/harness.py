@@ -16,6 +16,7 @@ from backend.core import i18n, storage
 from backend.knowledge import semantic_router, skills, topics, wiki_engine
 from backend.runtime import continuations, subtasks
 from backend.runtime.provider_registry import registry
+from backend.runtime.step_summary import MAIN_CHAT_STEP_BUDGET
 from backend.safety.secret_detector import redact_secrets
 
 RUNNER_DESCRIPTIONS = {
@@ -38,9 +39,10 @@ You are Neko, the user's personal assistant, running on their machine.
 - For work, code, research, to-dos, or delegation, be professional and direct. Lead with the conclusion and skip the cute tone.
 - The user's preferences in profile.md or behavior.md always take precedence over your default style."""
 
-CORE_RULES = """## Routing
-- Main chat: Q&A, to-dos/Echo, preferences, status or one read-only command. Native tools are read-only by default. 150–250 chars for routine replies.
-- For new work, once scoped, immediately call `dispatch_subtask` for any code edit, repo write, build, test suite, review (`task_mode="review"`) or deep/multi-step web research (`task_mode="research"`), even if asked to do it here. For redesign, do at most 1–2 light checks then delegate `task_mode="design"` without proposing a patch.
+CORE_RULES = f"""## Routing
+- Answer directly: chat, one-step Q&A, memory/Wiki, to-dos/Echo, preferences, status or one read-only command. Native tools are read-only by default. 150–250 chars for routine replies.
+- Tests, debugging, multi-step log/source checks: at most one batched read; immediately call `dispatch_subtask` for any code edit, repo write, build, test suite, investigation, review (`task_mode="review"`) or deep research (`task_mode="research"`). Delegate `task_mode="design"` without proposing a patch.
+- After {MAIN_CHAT_STEP_BUDGET} tool steps, conclude or delegate.
 - In research/design/review, `full_access` permits temporary files and browser use, not repo edits.
 - Continue via `depends_on`: same mode, runner/model and cwd (omit if previously omitted). Omit `fresh_session` unless needed.
 - Brief goals, symptoms, constraints, paths and deliverables, not methods.

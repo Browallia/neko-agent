@@ -24,6 +24,7 @@ from backend.core.storage import (
 from backend.knowledge import echoes, routines, semantic_router, skills, topics, wiki
 from backend.knowledge.router import SECRET
 from backend.runtime import continuations, subtasks
+from backend.runtime.app_task_tools import GLOBAL_TASK_TOOLS, TASK_INTERVENTIONS
 from backend.runtime.provider_registry import registry as runtime_registry
 
 logger = logging.getLogger(__name__)
@@ -351,10 +352,6 @@ TOOL_LABELS = {
     "manage_echo": "决策复盘",
     "present_options": "生成确认选项",
 }
-
-
-TASK_INTERVENTIONS = frozenset({"send_subtask_message", "cancel_subtask", "retry_subtask"})
-GLOBAL_TASK_TOOLS = TASK_INTERVENTIONS | {"list_subtasks", "get_subtask_result"}
 
 
 def plugin_tool_risk(binding):

@@ -56,6 +56,46 @@ def test_non_cli_delta_precedes_provider_completion(memory_trust_home, monkeypat
     assert end["round_end"]["streamed"]
 
 
+def test_profile_mcp_streams_unphased_text_before_completion(memory_trust_home, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from backend.agent import cli_chat, runtime_chat
+    from backend.runtime.adapters.base import RuntimeEvent
+
+    release = Event()
+
+    class Profile:
+        supports_mcp = True
+
+        def web_capability_key(self):
+            return "example"
+
+        async def stream(self, turn, cancel):
+            assert turn.effort == "high"
+            uri = (memory_trust_home / "agent.sqlite3").as_uri() + "?mode=ro"
+            assert uri in turn.user_text and uri not in turn.system_static
+            yield RuntimeEvent("delta", "draft", {"phase": "commentary", "message_id": "c"})
+            yield RuntimeEvent("delta", "first", {"message_id": "a"})
+            assert await asyncio.to_thread(release.wait, 2)
+            yield RuntimeEvent("delta", " second", {"message_id": "a"})
+            yield RuntimeEvent("done")
+
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: Profile())
+    monkeypatch.setattr(cli_chat.runtime_registry, "is_profile", lambda pid: pid == "example-profile")
+    stream = runtime_chat.stream_round(
+        "example-profile", "sample", [{"role": "user", "content": "hello"}], [], "high",
+        mcp_turn_ctx={"turn": {"id": 1, "_non_user_turn": False}},
+    )
+    try:
+        assert next(e for e in stream if "delta" in e) == {"delta": "first", "live": True}
+    finally:
+        release.set()
+    delta, end = list(stream)
+    assert delta == {"delta": " second", "live": True}
+    assert end["round_end"]["content"] == "first second" and end["round_end"]["streamed"]
+
+
 def test_light_path_preserves_provider_model_and_effort(memory_trust_home, monkeypatch):
     from backend.agent import agent, tool_schemas
     from backend.runtime import app_mcp

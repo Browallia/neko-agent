@@ -67,7 +67,7 @@ def eligible(turn: RuntimeTurn, *, use_bridge=False):
 
 
 def _idle_ttl():
-    return host().limit("IDLE_TTL_SECONDS", 600, 30, 3600)
+    return host().limit("IDLE_TTL_SECONDS", 1800, 30, 3600)
 
 
 @dataclass

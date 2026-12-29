@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import logging
 import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
-from threading import Lock
+from threading import Lock, Thread
 
 import httpx
 
@@ -201,7 +202,8 @@ def fetch(key):
 
 
 _lock = Lock()
-_refresh_lock = Lock()
+_refreshing = False
+_QUOTA_SOURCES = ("agy", "codex", "deepseek")
 _cache = {}
 _generation = 0
 
@@ -214,34 +216,50 @@ def invalidate():
     events.publish("quotas")
 
 
-def snapshots():
-    # A slow CLI must not block a key change or publish pre-login observations.
-    with _refresh_lock:
-        while True:
-            with _lock:
-                if time.monotonic() < _cache.get("until", 0):
-                    return _cache["data"]
-                version = _generation
-            keys = ["agy", "codex", "deepseek"]
+def _refresh(version):
+    global _refreshing
+    while True:
+        try:
             with ThreadPoolExecutor(4) as pool:
                 extras = pool.submit(custom_codex_quotas)
-                data = dict(zip(keys, pool.map(fetch, keys), strict=True))
+                data = dict(zip(_QUOTA_SOURCES, pool.map(fetch, _QUOTA_SOURCES), strict=True))
                 data.update(extras.result())
-            with _lock:
-                if version == _generation:
-                    _cache.update(data=data, until=time.monotonic() + 60)
-                    return data
+        except Exception:
+            logging.getLogger(__name__).warning("Quota refresh unavailable")
+            data = None
+        with _lock:
+            if version != _generation:
+                # Credentials changed during the probes. Never publish that generation.
+                version = _generation
+                continue
+            if data is not None:
+                _cache["data"] = data
+            _cache["until"] = time.monotonic() + 60
+            _refreshing = False
+            break
+    if data is not None:
+        events.publish("quotas")
+
+
+def snapshots():
+    """Serve the previous observation (unknown on cold start); refresh once off-path."""
+    global _refreshing
+    with _lock:
+        if not _refreshing and time.monotonic() >= _cache.get("until", 0):
+            Thread(target=_refresh, args=(_generation,), name="quota-refresh").start()
+            _refreshing = True
+        return _cache.get("data", {})
 
 
 def is_runner_quota_exhausted(provider):
-    """Refresh stale data once for all providers. Unknown is not exhausted."""
+    """Only runners with a quota source can be exhausted. Unknown is not exhausted."""
     if provider == "dsh":
         from backend.runtime.adapters import dsh_config
 
         if not dsh_config.shared_balance():
             return False
         provider = "deepseek"
-    if provider == "ollama":
+    if provider not in _QUOTA_SOURCES:
         return False
     snapshot = snapshots().get(provider, {})
     rings = snapshot.get("rings", [])

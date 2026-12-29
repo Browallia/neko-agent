@@ -566,7 +566,7 @@ class PluginManager:
         instance, package.instance = package.instance, None
         package.call_released.set()
         retired = runtime_registry.detach(package.id)
-        if retired:
+        if retired and not shutdown:
             with storage.database() as db:
                 for r in retired:
                     db.execute(
