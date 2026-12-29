@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from backend.agent import decisions, preferences, reply_sanitizer
 from backend.core import config, delivery_gate, events, i18n, media, storage, telemetry
+from backend.core.reply_limits import LONG_REPLY_REPORT_CHARS
 from backend.core.storage import (
     TURN_SQL,
     add_usage,
@@ -103,7 +104,6 @@ _ENV_EXPLICIT = re.compile(
 )
 FAILURE_QUESTION = "后台任务未完成，接下来希望怎么处理？"
 FAILURE_CHOICES = "可用当前模型重试（也可指定其他模型），或暂不处理。"
-REPORT_LIMIT = 1500
 DEPENDENCY_DIGEST_LIMIT = 8000
 _UNSET = object()
 
@@ -1021,7 +1021,7 @@ def _read_report(tid: int, file: str | None, *, limit: int | None = None):
 
 
 def _long_report(text: str) -> bool:
-    return len(text) > REPORT_LIMIT
+    return len(text) > LONG_REPLY_REPORT_CHARS
 
 
 def _save_report(tid: int, attempt: int, text: str) -> str:
@@ -2718,8 +2718,11 @@ def finish(
         new_report_path = None
         new_report_chars = None
         if status == "done" and result and _long_report(result):
-            new_report_path = _save_report(tid, attempt, result)
-            new_report_chars = len(result)
+            try:
+                new_report_path = _save_report(tid, attempt, result)
+                new_report_chars = len(result)
+            except OSError:
+                logger.warning("Could not archive report for task %s; delivering full text", tid)
         stored_report_path = new_report_path or row["report_path"]
         stored_report_chars = new_report_chars if new_report_path else row["report_chars"]
 

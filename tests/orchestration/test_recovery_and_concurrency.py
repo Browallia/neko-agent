@@ -365,9 +365,10 @@ def test_p1_03_queue_downstream_does_not_abort_subtask_review(harness, monkeypat
             child = harness.dispatch(depends_on=[tid])
         finally:
             release.set()
-        assert reviewing.result(timeout=5)["summary"] == polished
+        review = reviewing.result(timeout=5)
+        assert review and review["decision"] and not review["summary"]
     callback = harness.check.queue_upstream_independent(tid, child)
-    assert polished in callback["reply"]
+    assert callback["reply"] == "交付内容。"  # Do not replace a complete inline delivery.
     assert json.loads(callback["decision"])["status"] == "pending"
 
 

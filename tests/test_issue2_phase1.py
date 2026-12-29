@@ -191,7 +191,7 @@ def test_all_done_never_swallows_blocked_callback_or_plugin_attention(source, mo
 
 def test_followup_auth_uses_current_attempt_report_path_across_consumers(source):
     upstream = add_task(source)
-    subtasks.finish(upstream, 1, "done", "报告正文" * 300)
+    subtasks.finish(upstream, 1, "done", "报告正文" * 460)
     old_report = subtasks.detail(upstream)["report_path"]
     assert old_report
     assert subtasks.send_message(upstream, "再核查授权", source="main_chat")["action"] == "resumed"

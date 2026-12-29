@@ -8,11 +8,10 @@ import stat
 from pathlib import Path
 
 from backend.core import config, i18n, storage
+from backend.core.reply_limits import LONG_REPLY_REPORT_CHARS, REPORT_PREVIEW_CHARS
 from backend.runtime.step_summary import redact_sensitive
 
 MAX_MAIN_REPORT_BYTES = 512 * 1024
-MAIN_CHAT_REPORT_LIMIT = 2000
-CHAT_REPORT_PREVIEW_LIMIT = 250
 
 _CODE_FENCE_RE = re.compile(
     r"(?m)^[ \t]*(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n"
@@ -282,7 +281,7 @@ def sanitize_reply(text: str | None) -> str:
 
 def should_archive_main_reply(text: str | None) -> bool:
     """Return True when a main-chat reply is long enough to archive to memory/reports/."""
-    return len((text or "").strip()) > MAIN_CHAT_REPORT_LIMIT
+    return len((text or "").strip()) > LONG_REPLY_REPORT_CHARS
 
 
 def _is_preview_heading(line: str) -> bool:
@@ -334,7 +333,7 @@ def _sentence_prefix(text: str, limit: int) -> str:
 
 
 def summarize_main_reply(
-    text: str | None, limit: int = CHAT_REPORT_PREVIEW_LIMIT, *, language: str = i18n.DEFAULT_LANGUAGE,
+    text: str | None, limit: int = REPORT_PREVIEW_CHARS, *, language: str = i18n.DEFAULT_LANGUAGE,
 ) -> str:
     """Prefer a lead/summary; otherwise fit whole heading + first-body groups."""
     body = _summary_prose(text or "")

@@ -8,6 +8,7 @@ import { nekoCssLayers } from "./build/css-layers";
 export default defineConfig({
   server: { fs: { allow: [
     fileURLToPath(new URL(".", import.meta.url)),
+    fileURLToPath(new URL("../backend/core/reply_limits.json", import.meta.url)),
     fileURLToPath(new URL("../backend/plugins/theme_palettes.json", import.meta.url)),
     fileURLToPath(new URL("../backend/plugins/theme_textures.json", import.meta.url)),
   ] } },

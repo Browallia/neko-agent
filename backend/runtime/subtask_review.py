@@ -11,6 +11,7 @@ from typing import Any
 
 from backend.agent import decisions, reply_sanitizer
 from backend.core import i18n, storage
+from backend.core.reply_limits import REPORT_PREVIEW_CHARS
 from backend.core.storage import database, get_settings
 from backend.knowledge.router import SECRET
 from backend.runtime import aux_llm, closeout, continuations, subtasks
@@ -577,7 +578,9 @@ def review_subtask(
     # not lose their full text when asynchronous review finishes.
     full_delivery = status == "done" and "delivery_report_path" in task_meta and not task_meta["delivery_report_path"]
     useful_review = not waiting_auth and _should_replace_reply(body, review_reply)
-    can_polish = useful_review and not full_delivery
+    can_polish = useful_review and not full_delivery and (
+        not delivery.get("report_path") or len(review_reply) <= REPORT_PREVIEW_CHARS
+    )
     if useful_review and allow_options:
         options = _model_options(model_data) or options
 
@@ -600,7 +603,11 @@ def review_subtask(
     updated_reply = original
     if can_polish:
         notice = closeout.delivery_notice(data, review_reply, task_status=status, sandbox=subtasks.task_sandbox(delivery))
-        updated_reply = "\n\n".join(filter(None, [review_reply, notice, *retained]))
+        candidate = "\n\n".join(filter(None, [review_reply, notice, *retained]))
+        if not delivery.get("report_path") or len(candidate) <= REPORT_PREVIEW_CHARS:
+            updated_reply = candidate
+        else:
+            can_polish = False
 
     with database() as db:
         db.execute("BEGIN IMMEDIATE")

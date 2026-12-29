@@ -3690,7 +3690,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {isInlineOnlySubtask ? (
                             <>
                               <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
-                              {inlineReply && <ChatMarkdown text={inlineReply} unfolded />}
+                              {inlineReply && <ChatMarkdown text={inlineReply} reportPath={inlineReport} />}
                             </>
                           ) : (
                             <>
@@ -3700,7 +3700,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                 </CatThinking>
                               ) : reply ? (
-                                <ChatMarkdown text={reply} unfolded={!!preview || isCallback} />
+                                <ChatMarkdown text={reply} reportPath={t.report_path || t.subtask_report_path} />
                               ) : t.decision || t.reply_media?.length ? null : (
                                 tr("回复已中断")
                               )}

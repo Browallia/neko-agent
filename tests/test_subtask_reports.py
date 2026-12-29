@@ -94,7 +94,7 @@ def test_long_report_summary_authenticated_read_and_safe_path(monkeypatch, tmp_p
     storage.init()
     storage.init()
     tid = _task()
-    full = "## 核心结论摘要\n\n- 第一条明确结论\n- 第二条明确结论\n\n## 详细正文\n\n" + "研究依据与讨论。" * 200
+    full = "## 核心结论摘要\n\n- 第一条明确结论\n- 第二条明确结论\n\n## 详细正文\n\n" + "研究依据与讨论。" * 240
     subtasks.finish(tid, 1, "done", result=full)
     with storage.database() as db:
         task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
@@ -228,7 +228,7 @@ def test_code_delivery_prefers_takeaways_and_shows_only_material_risks(
     tid = _task()
     report = "## 结论\n\n缓存键已更新。"
     if has_report:
-        report += "\n\n## 详细正文\n\n" + "修改说明与测试过程。" * 170
+        report += "\n\n## 详细正文\n\n" + "修改说明与测试过程。" * 200
     subtasks.finish(
         tid, 1, "done", result=report + (
             f"\n\n<closeout>\nstatus: {status}\n"

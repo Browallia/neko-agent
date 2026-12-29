@@ -366,7 +366,7 @@ def test_compact_long_report_keeps_closeout_blocker(task_env):
     tid = add()
     subtasks.finish(
         tid, 1, "done",
-        result=("记录核验结果。" * 225 + "\n\n"
+        result=("记录核验结果。" * 270 + "\n\n"
                 "<closeout>\nstatus: done\nblocker_kind: env_sandbox\nverified: pytest failed\n</closeout>"),
     )
     ok, detail, _, _ = tools.execute_tool(

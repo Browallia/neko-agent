@@ -993,7 +993,8 @@ def health():
     version_source = (root / "backend/version.py").read_text()
     package = {
         str(file.relative_to(root)): file.read_bytes()
-        for file in (root / "backend").rglob("*.py")
+        # The release ships runtime package data as well as Python sources.
+        for file in (root / "backend").rglob("*") if file.suffix in {".py", ".json"} and file.is_file()
     }
     package.update({
         "start.sh": b"#!/bin/sh",

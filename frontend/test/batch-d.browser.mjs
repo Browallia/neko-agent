@@ -253,7 +253,7 @@ test("new and historical reports show only a preview until the report drawer ope
   assert.deepEqual(errors, []);
 });
 
-test("chat folds medium replies and long user messages; code and tables fit at 390px", async t => {
+test("chat folds unarchived oversized replies and long user messages; code and tables fit at 390px", async t => {
   const { state, open, errors } = await setup(t);
   const code = count => Array.from({ length: count }, (_, index) => `line ${index + 1}`).join("\n");
   const row = value => `|${Array(7).fill(value).join("|")}|`;
@@ -263,7 +263,7 @@ test("chat folds medium replies and long user messages; code and tables fit at 3
   const ending = "\n\n## 回复结尾";
   const mediumReply = "这是较长的 Markdown 正文。\n\n".repeat(100).slice(0, 2000 - ending.length) + ending;
   const userEnd = "用户消息结尾。";
-  const userText = ("这是一段由用户发送的长消息。\n").repeat(60).slice(0, 900 - userEnd.length) + userEnd;
+  const userText = ("这是一段由用户发送的长消息。\n").repeat(80).slice(0, 1000 - userEnd.length) + userEnd;
   state.replyTurns = [turn(38, "请看代码和表格", { reply: shortReply }), turn(39, userText, { reply: mediumReply })];
 
   async function checkFold(fold, label, height, endText) {
@@ -320,10 +320,10 @@ test("short subtask callbacks show the full body and execution steps without a r
   const body = "这是完整子任务正文。\n\n";
   const ending = "\n\n## 子任务正文末尾";
   const long = size => body.repeat(200).slice(0, size - ending.length) + ending;
-  const short = long(1500);
+  const short = long(1800);
   state.subtaskReports = {};
   state.replyTurns = [turn(36, "", { reply: short, callback_subtask_id: 50, callback_status: "done" })];
-  for (const [index, size] of [1501, 500].entries()) {
+  for (const [index, size] of [1801, 500].entries()) {
     const id = 51 + index;
     const filename = `subtask-${id}-attempt-1-report.md`;
     state.subtaskReports[id] = { filename, title: `任务 ${id} 完整报告`, chars: size, content: long(size) };

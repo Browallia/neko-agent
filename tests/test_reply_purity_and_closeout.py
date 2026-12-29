@@ -386,11 +386,11 @@ def test_preview_falls_back_to_complete_sentence_within_budget():
     )
 
 
-@pytest.mark.parametrize("size", [1500, 1501, 2000, 2001])
-def test_auto_archive_uses_strict_2000_character_threshold(size):
+@pytest.mark.parametrize("size", [1799, 1800, 1801, 2001])
+def test_auto_archive_uses_strict_1800_character_threshold(size):
     headings = "## 一\n段落\n## 二\n段落\n## 三\n段落\n"
     body = headings + "字" * (size - len(headings))
-    assert reply_sanitizer.should_archive_main_reply(body) == (size > 2000)
+    assert reply_sanitizer.should_archive_main_reply(body) == (size > 1800)
 
 
 @pytest.mark.parametrize("has_final", [True, False])
@@ -537,7 +537,7 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_preserves_markdown(
     assert report_file.read_text(encoding="utf8") == long_clean
 
     assert turn["reply"] == long_clean
-    assert 0 < len(turn["reply_preview"]) <= 250
+    assert 0 < len(turn["reply_preview"]) <= 320
     frames = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
     assert [frame["delta"] for frame in frames if "delta" in frame] == [turn["reply"]]
     assert turn["decision"] == card
@@ -594,8 +594,8 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_preserves_markdown(
     assert client.get(url, headers=headers).status_code == 404
 
 
-@pytest.mark.parametrize("size", [22, 1500, 1501, 2000])
-def test_main_chat_reply_up_to_2000_is_sent_and_stored_without_report(monkeypatch, tmp_path, size):
+@pytest.mark.parametrize("size", [22, 1500, 1501, 1800])
+def test_main_chat_reply_up_to_1800_is_sent_and_stored_without_report(monkeypatch, tmp_path, size):
     root = _init_env(monkeypatch, tmp_path, token="short-token")
 
     text = ("## 核对结果\n\n" + "无待办。" * size)[:size]
@@ -679,7 +679,7 @@ def _seed_subtask(workdir: str, title: str, prompt: str, *, status: str = "runni
 
 
 @pytest.mark.parametrize("mode", ["callback", "inline"])
-@pytest.mark.parametrize("size", [480, 1500, 1501])
+@pytest.mark.parametrize("size", [480, 1800, 1801])
 def test_subtask_report_threshold_preserves_visible_markdown(monkeypatch, tmp_path, size, mode):
     root = _init_env(monkeypatch, tmp_path)
     tid = _seed_subtask(str(tmp_path), "核验结果", "列出全部结果")
@@ -694,7 +694,7 @@ def test_subtask_report_threshold_preserves_visible_markdown(monkeypatch, tmp_pa
         task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         reply = storage.fetch_turn(db, task["result_message_id"] if mode == "callback" else task["message_id"])
     assert task["result"] == body
-    if size <= 1500:
+    if size <= 1800:
         assert reply["reply"] == body
         assert not reply["subtask_report_path"] and not reply["report_path"] and not task["report_path"]
         assert not (root / "reports").exists()

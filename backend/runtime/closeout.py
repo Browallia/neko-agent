@@ -10,6 +10,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from backend.core.reply_limits import LONG_REPLY_REPORT_CHARS, REPORT_PREVIEW_CHARS
 from backend.knowledge.router import SECRET
 from backend.runtime import step_summary
 
@@ -157,8 +158,6 @@ _MATERIAL_GAP_RE = re.compile(
 )
 _RISK_NOTE_RE = re.compile(r"^> \*\*(?:部分完成|待收尾|受阻|失败|交付风险)\*\*(?:：.+)?$")
 _GENERIC_REPORT_FALLBACK = "子任务已结项，详细结果见完整报告。"
-_SUMMARY_LIMIT = 550
-_REPORT_RECEIPT_LIMIT = 250
 
 _CODE_FENCE_RE = re.compile(
     r"(?m)^[ \t]*(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*(?:\n|$)"
@@ -486,7 +485,7 @@ def _summary_units(text: str) -> Iterator[tuple[str, str]]:
             yield separator, "\n".join(item)
 
 
-def _excerpt(text: str, *, limit: int = _SUMMARY_LIMIT, max_units: int = 5) -> str:
+def _excerpt(text: str, *, limit: int = REPORT_PREVIEW_CHARS, max_units: int = 5) -> str:
     parts: list[str] = []
     used = 0
     for separator, unit in _summary_units(text):
@@ -529,7 +528,7 @@ def _format_child_headings(section: str) -> str:
     return _HEADING_RE.sub(lambda m: f"\n**{m.group(2).strip('*# ')}**\n", section)
 
 
-def summarize_report(text: str, *, limit: int = _SUMMARY_LIMIT) -> str:
+def summarize_report(text: str, *, limit: int = REPORT_PREVIEW_CHARS) -> str:
     """Extract the conclusion section or opening takeaways without cutting Markdown blocks."""
     if not text:
         return ""
@@ -727,7 +726,7 @@ def format_closeout_receipt(
 ) -> str:
     """Format a user-facing chat receipt or full structured fallback for metadata-only results."""
     raw_answer = _clean_value(closeout.get("answer") or "", multiline=True)
-    limit = _REPORT_RECEIPT_LIMIT if has_report and not full else _SUMMARY_LIMIT
+    limit = REPORT_PREVIEW_CHARS if has_report else LONG_REPLY_REPORT_CHARS
     answer = ""
     if raw_answer and "[已隐藏" not in raw_answer and not is_process_only(raw_answer):
         answer = raw_answer if full else _space_long_answer(
@@ -745,13 +744,19 @@ def format_closeout_receipt(
 
     lines = [answer] if answer else []
     if not full and (notice := delivery_notice(closeout, answer, task_status=task_status, sandbox=sandbox)):
+        if has_report:
+            # Keep risk/blocked notices even when the preview already fills the budget.
+            room = max(0, REPORT_PREVIEW_CHARS - len(notice) - 2)
+            lines = [answer[:room].rstrip()] if room else []
+            notice = notice[:REPORT_PREVIEW_CHARS]
         lines.append(notice)
     if not full:
         if not has_report:
             next_step = _clean_value(closeout.get("next") or "")
             if next_step and next_step != "[已隐藏]":
                 lines.append(_NEXT_PREFIX + next_step)
-        return "\n\n".join(lines) or "后台任务已完成。"
+        receipt = "\n\n".join(lines) or "后台任务已完成。"
+        return receipt[:REPORT_PREVIEW_CHARS] if has_report else receipt
 
     details: list[str] = []
     for key, label in (
@@ -807,7 +812,7 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
         combined = answers[0]
         for extra in answers[1:]:
             candidate = f"{combined}\n\n补充：{extra}"
-            if len(candidate) <= _SUMMARY_LIMIT:
+            if len(candidate) <= LONG_REPLY_REPORT_CHARS:
                 combined = candidate
             else:
                 combined = extra
