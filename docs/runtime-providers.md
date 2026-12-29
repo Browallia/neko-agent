@@ -21,3 +21,12 @@ NEKO_TEST_CODEX_BIN="$(command -v codex)" python -m pytest -q tests/test_codex_p
 ```
 
 The tests inspect the request received by the local server. A read-only task sees the source checkout's current instructions. An isolated write task sees the committed version. Both discover the repository skill and selected profile context without importing the separate personal `AGENTS.md`. See [configuration and scope](deployment-and-ops.md#codex-子任务的项目约定与技能).
+
+## Native GitHub Copilot CLI (ACP v1)
+
+When `@github/copilot` (`copilot`) is installed and signed in on the host (`copilot login`), Neko discovers it as the built-in `copilot` runtime provider (`backend/runtime/adapters/copilot.py`) using the ACP v1 stdio protocol (`copilot --acp`).
+
+- **Isolated state**: Neko always runs `copilot` with `COPILOT_HOME` set to `$AGENT_HOME/native/copilot` (override via `PERSONAL_AGENT_COPILOT_HOME` or `[runtimes.copilot].copilot_home`) and never writes to `~/.copilot/session-state`.
+- **Safety gate**: Tool permission requests (`session/request_permission`) are canonicalized by structured tool identity and evaluated fail-closed through `PolicyEngine` and `ApprovalBroker`; read-only and auxiliary turns deny both `write` and `shell` tools.
+- **Queue & live steering**: Supports native `TurnControl` queuing and in-place `_session/steering` (with automatic `session/cancel` + re-prompt fallback on older CLI builds).
+
