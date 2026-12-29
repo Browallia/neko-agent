@@ -773,3 +773,30 @@ async def test_event_worker_closeout_cannot_import_host_artifacts(source, monkey
         completed = db.execute("SELECT status, result FROM subtasks WHERE id=?", (tid,)).fetchone()
         assert completed["status"] == "done" and "Reviewed changes" in completed["result"]
         assert not db.execute("SELECT 1 FROM reply_media").fetchone()
+
+
+@pytest.mark.parametrize("reference", [None, ""])
+def test_empty_event_ref_acts_like_an_omitted_reference(reference):
+    args = {"task_mode": "review", "prompt": "Review changes", "event_ref": reference}
+    assert event_analysis.allows("dispatch_subtask", args)
+    for invalid in (False, [], 0, "a" * 513):
+        assert not event_analysis.allows("dispatch_subtask", {**args, "event_ref": invalid})
+    assert event_analysis.choose_reference({"refs_json": '["repo:1"]'}, reference) == "repo:1"
+    assert event_analysis.choose_reference({"refs_json": '["repo:1", "repo:2"]'}, reference) is None
+
+
+@pytest.mark.anyio
+async def test_prefetch_degrades_when_plugin_raises_http_exception(source, monkeypatch):
+    from fastapi import HTTPException
+
+    async def fetch(ref):
+        assert ref == "repo:1"
+        raise HTTPException(503, "temporary upstream failure")
+
+    async def perform(package, instance, hook, ref, *, read_request):
+        return await hook(ref)
+
+    source.instance.fetch_event_context = fetch
+    monkeypatch.setattr(manager.host(), "perform", perform, raising=False)
+    monkeypatch.setattr(event_analysis, "_task_source", lambda _: {"plugin_id": "mail", "reference": "repo:1"})
+    assert await event_analysis.prefetch({}, asyncio.Event()) is None

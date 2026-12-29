@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 
+from fastapi import HTTPException
+
 from backend.core import attention, i18n, storage
 from backend.plugins import continuation, manager, secrets
 from backend.plugins.models import PluginError
@@ -42,7 +44,7 @@ def tool_schemas(schemas):
         properties = {k: v for k, v in params["properties"].items()
                       if k in DISPATCH_FIELDS}
         properties["task_mode"] = {"type": "string", "enum": ["review", "research"]}
-        properties["event_ref"] = {"type": "string", "maxLength": 512,
+        properties["event_ref"] = {"type": ["string", "null"], "maxLength": 512,
                                    "description": "Optional exact reference from facts.context_refs; never a new URL."}
         yield {**schema, "function": {**fn, "parameters": {
             **params, "properties": properties, "required": ["prompt", "task_mode"], "additionalProperties": False,
@@ -50,9 +52,10 @@ def tool_schemas(schemas):
 
 
 def allows(name, args):
+    reference = args.get("event_ref")
     return name in EVENT_TOOLS and (name != "dispatch_subtask" or (
         args.keys() <= DISPATCH_FIELDS and args.get("task_mode") in ("review", "research")
-        and ("event_ref" not in args or isinstance(args["event_ref"], str) and 0 < len(args["event_ref"]) <= 512)
+        and (reference is None or isinstance(reference, str) and len(reference) <= 512)
     ))
 
 
@@ -79,7 +82,7 @@ def is_event_turn(db, message_id):
 
 def choose_reference(source, requested):
     refs = json.loads(source["refs_json"]) if source else []
-    if requested is not None:
+    if requested is not None and requested != "":
         if requested not in refs:
             raise ValueError("event_ref must match a reference in this event")
         return requested
@@ -123,7 +126,7 @@ async def prefetch(task, cancel):
         evidence = await asyncio.to_thread(_prepare_evidence, data, tuple(package.secrets.values()))
         if generation.current() and continuation.enabled(host, pid) and not cancel.is_set():
             return evidence
-    except (PluginError, TimeoutError, TypeError, ValueError, RecursionError) as exc:
+    except (HTTPException, PluginError, TimeoutError, TypeError, ValueError, RecursionError) as exc:
         logger.debug("Event context unavailable (%s)", type(exc).__name__)
     return None
 
