@@ -8,11 +8,18 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from backend.core import events
 from backend.knowledge import wiki
 from backend.runtime import budget_guard
-from backend.runtime.adapters.base import RuntimeIdleTimeout, RuntimeIndeterminateTurn
+from backend.runtime.adapters.base import (
+    RuntimeFailure,
+    RuntimeIdleTimeout,
+    RuntimeIndeterminateTurn,
+)
+from backend.runtime.aux_llm import AuxiliaryResponseError
+from backend.runtime.request_errors import RuntimeRequestRejected
 
 RETRY_PREFIX = "dreaming_retry_state:"
 WATERMARK_KEY = "dreaming_watermarks"
@@ -180,8 +187,13 @@ def watermarks(db, plugin_facts):
 
 
 def failure_reason(exc):
-    """Classify known provider/transport errors without storing their text."""
-    if isinstance(exc, (budget_guard.BudgetExceeded, RuntimeIndeterminateTurn)):
+    """Distinguish output failures from retryable transport and terminal errors."""
+    if isinstance(exc, (AuxiliaryResponseError, json.JSONDecodeError, ValidationError)):
+        return "output"
+    if isinstance(
+        exc,
+        (budget_guard.BudgetExceeded, RuntimeIndeterminateTurn, RuntimeRequestRejected),
+    ):
         return "terminal"
     status = (
         exc.response.status_code
@@ -214,4 +226,8 @@ def failure_reason(exc):
         message,
     ):
         return "retry"
+    # RuntimeFailure inherits ValueError but also covers upstream stream and
+    # response failures without a status. Its base type cannot prove bad config.
+    if isinstance(exc, RuntimeFailure):
+        return "output"
     return "terminal" if isinstance(exc, (ValueError, HTTPException)) else None

@@ -260,17 +260,14 @@ def _dream(now, at, manual, *, plugin_facts=None, scheduled_start=None, watermar
         aux_llm.surface_failure.reset(token)
 
 
-def _dream_with_budget(now, at, manual, budget, plugin_facts, scheduled_start, watermarks):
+def _dream_with_budget(now, at, manual, budget, plugin_facts=None, scheduled_start=None, watermarks=None):
     run = job_runs.current()
 
-    def stage(name, fn, default=None):
-        return run.stage(name, fn, default, budget=budget,
-                         fail_if=dreaming_schedule.failure_reason if not manual else None)
+    def abort_for_scheduling(exc):
+        return not manual and dreaming_schedule.failure_reason(exc) in ("retry", "terminal")
 
-    def required_stage(name, fn):
-        if not manual and budget and budget.paused:
-            raise budget_guard.BudgetExceeded(budget.hit)
-        return run.stage(name, fn, required=True)
+    def stage(name, fn, default=None):
+        return run.stage(name, fn, default, budget=budget, fail_if=abort_for_scheduling)
 
     result = stage("topics", lambda: topics.backfill_topics(
         now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW), {})
@@ -329,7 +326,7 @@ def _dream_with_budget(now, at, manual, budget, plugin_facts, scheduled_start, w
         with database() as db:
             return dreaming.collect_review_delta(db, now.date())
 
-    review_data = required_stage("review", review)
+    review_data = run.stage("review", review, required=True)
     if plugin_facts is None:
         plugin_facts = _dream_facts(now, briefing_day, stage)
 
@@ -347,10 +344,8 @@ def _dream_with_budget(now, at, manual, budget, plugin_facts, scheduled_start, w
             report["attention"] = attention
         return report
 
-    report = required_stage("report", build)
+    report = run.stage("report", build, required=True)
     stage("loose_ends", lambda: loose_ends.scan(now, report))
-    if not manual and budget and budget.paused:
-        raise budget_guard.BudgetExceeded(budget.hit)
     lang = report.get("language", i18n.DEFAULT_LANGUAGE)
     if budget and (budget.paused or budget.cloud_limit_hit):
         report["brief_note"] = " ".join(filter(None, (report.get("brief_note"), "Nightly limit reached; some analysis was skipped." if lang == "en" else budget_guard.PAUSE_NOTICE)))
@@ -692,7 +687,8 @@ def _run(sid, manual, now, probe, is_dream, is_weekly, *, slot=None, chat_busy=N
                     db.execute("BEGIN IMMEDIATE")
                     failed_at = now + timedelta(seconds=time.monotonic() - started)
                     if slot and _same_dream_slot(db, sid, probe, scheduled_day):
-                        if dreaming_schedule.failure_reason(exc) == "retry" and failed_at < slot[1]:
+                        reason = dreaming_schedule.failure_reason(exc)
+                        if reason in ("retry", "output") and failed_at < slot[1]:
                             dreaming_schedule.defer(db, probe, slot, failed_at, "retry")
                         else:
                             dreaming_schedule.close(db, sid, scheduled_day)

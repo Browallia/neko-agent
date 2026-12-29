@@ -126,12 +126,18 @@ def primary_route():
     return route, "local" if route_is_local(route) else "cloud"
 
 
+class AuxiliaryResponseError(ValueError):
+    """Inference returned no usable response."""
+
+
 def _object(text: str) -> dict[str, Any]:
     # CLIs or models may surround the answer with a Markdown fence or a short preamble.
-    start = text.index("{")
+    start = text.find("{")
+    if start < 0:
+        raise AuxiliaryResponseError("expected JSON object")
     obj = json.JSONDecoder().raw_decode(text, start)[0]
     if not isinstance(obj, dict):
-        raise ValueError("expected JSON object")
+        raise AuxiliaryResponseError("expected JSON object")
     return obj
 
 
@@ -323,7 +329,7 @@ def complete(
                 )
             )
             if not text or meta.get("exit_code", 0) != 0:
-                raise ValueError("empty or failed auxiliary response")
+                raise AuxiliaryResponseError("empty or failed auxiliary response")
             completed = True
             if entry:
                 registry.auxiliary_result(entry, True)
@@ -340,16 +346,16 @@ def complete(
                 registry.auxiliary_result(entry, False)
             if budget is not None and tier == "local_free":
                 budget.local_unavailable = True
-            if failure_policy and failure_policy(exc):
+            reason = failure_policy(exc) if failure_policy else None
+            if reason in ("retry", "terminal") and (failure is None or reason == "retry"):
                 # A reachable fallback recovering from a provider error wins.
                 # If all fail, prefer a transient route we can try again.
-                if failure is None or failure_policy(exc) == "retry":
-                    failure = exc
+                failure = exc
             logger.warning("辅助调用失败 (%s, %s)", provider, type(exc).__name__)
         finally:
             if reservation is not None:
                 budget_guard.settle_call(reservation, tokens, text, usage=meta)
-    if failure is not None:
+    if failure is not None and not (budget and budget.paused):
         raise failure
     return {} if structured else ""
 

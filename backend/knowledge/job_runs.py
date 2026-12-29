@@ -186,7 +186,11 @@ class Run:
             if required or (fail_if and fail_if(exc)):
                 raise
             return default
-        self.log(name, "success", started)
+        if budget and budget.paused:
+            self.skipped += 1
+            self.log(name, "partial", started, "budget")
+        else:
+            self.log(name, "success", started)
         return result
 
 

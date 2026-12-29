@@ -1,5 +1,5 @@
 import threading
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic, sleep
 
 import pytest
@@ -27,7 +27,7 @@ def test_recovery_and_safe_errors(memory_trust_home):
 
 
 def test_dream_timeout_independent_of_morning(memory_trust_home, monkeypatch):
-    now = datetime.now().astimezone().replace(hour=10)
+    now = datetime(2026, 12, 30, 3, tzinfo=UTC)
     started, release, morning = threading.Event(), threading.Event(), threading.Event()
     original = routines._publish_morning_message
 
@@ -48,11 +48,11 @@ def test_dream_timeout_independent_of_morning(memory_trust_home, monkeypatch):
     with storage.database() as db:
         db.execute("DELETE FROM schedules")
     routines.create(routines.Schedule(kind="dreaming", at="03:00"))
-    routines.create(routines.Schedule(kind="morning", at="09:30"))
+    routines.create(routines.Schedule(kind="morning", at="03:01"))
     try:
-        routines.tick(now.replace(hour=8))
-        assert started.wait(2)
         routines.tick(now)
+        assert started.wait(2)
+        routines.tick(now + timedelta(minutes=1))
         assert morning.wait(2)
         deadline = monotonic() + 2
         while routines._workers and monotonic() < deadline:

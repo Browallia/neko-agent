@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from backend import app as web
 from backend.core import events, storage
@@ -21,7 +22,8 @@ from backend.knowledge import (
     wiki_archive,
     wiki_engine,
 )
-from backend.runtime import aux_llm
+from backend.runtime import aux_llm, budget_guard
+from backend.runtime.adapters.base import RuntimeFailure
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 
 NOW = datetime(2026, 12, 30, 3, tzinfo=UTC)
@@ -261,6 +263,190 @@ def test_http_429_survives_auxiliary_fallback_and_retries_inside_window(
     assert routines.run(sid, now=NOW + timedelta(hours=3)) is None
     assert schedule_state(sid)["last_scheduled_day"] == NOW.date().isoformat()
     assert retry_state(sid) is None
+
+
+@pytest.mark.parametrize("response", ["", "no JSON object", '{"unclosed":'])
+def test_optional_auxiliary_output_errors_publish_a_report(
+    memory_trust_home, monkeypatch, response
+):
+    sid = schedule_id()
+    storage.write_behavior("- Rule A\n- Rule B\n")
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("mock-provider", "m")])
+    calls = []
+
+    async def reply(_provider, _model, messages, _structured, **_kwargs):
+        if "memory" in json.loads(messages[-1]["content"]):
+            calls.append(response)
+            return response, 7, {}
+        return "{}", None, {}
+
+    monkeypatch.setattr(aux_llm, "_invoke", reply)
+    result = routines.run(sid, now=NOW)
+    assert calls == [response]
+    assert result["dreaming"]["last_status"] == "done"
+    assert result["last_scheduled_day"] == NOW.date().isoformat()
+    assert dreaming.recent_reports(storage.MEM / "dreams", NOW)[0]["report"]["headline"]
+    assert retry_state(sid) is None
+
+
+class SkillOutput(BaseModel):
+    evidence_id: int
+
+
+@pytest.mark.parametrize("output_failure", ["validation", "adapter"])
+def test_optional_stage_output_errors_use_stage_fallback(
+    memory_trust_home, monkeypatch, output_failure
+):
+    sid = schedule_id()
+    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+
+    def skills(*args, **kwargs):
+        if output_failure == "validation":
+            SkillOutput.model_validate({"evidence_id": "not an id"})
+        raise RuntimeFailure("provider stream ended before it produced a result")
+
+    monkeypatch.setattr(dreaming, "discover_skills", skills)
+    result = routines.run(sid, now=NOW)
+    assert result["dreaming"]["last_status"] == "done"
+    assert result["last_scheduled_day"] == NOW.date().isoformat()
+    run = routines.recent_runs()[0]
+    assert run["status"] == "partial"
+    assert {stage["stage"]: stage["status"] for stage in run["stages"]}[
+        "skills"
+    ] == "failed"
+    assert retry_state(sid) is None
+
+
+def test_required_stage_output_error_can_retry(memory_trust_home, monkeypatch):
+    sid = schedule_id()
+    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    collect = dreaming.collect_review_delta
+
+    def invalid_output(*args):
+        return json.loads('{"unclosed":')
+
+    monkeypatch.setattr(dreaming, "collect_review_delta", invalid_output)
+    with pytest.raises(json.JSONDecodeError):
+        routines.run(sid, now=NOW)
+    pending = retry_state(sid)
+    assert pending["failures"] == 1
+    assert schedule_state(sid)["last_scheduled_day"] is None
+    assert routines.run(sid, now=NOW + timedelta(seconds=30)) is None
+    monkeypatch.setattr(dreaming, "collect_review_delta", collect)
+    result = routines.run(sid, now=datetime.fromisoformat(pending["next_at"]))
+    assert result["dreaming"]["last_status"] == "done"
+    assert retry_state(sid) is None
+
+
+@pytest.mark.parametrize(
+    "error", [provider_error(403), ValueError("Invalid provider configuration")]
+)
+def test_auxiliary_request_failure_still_closes_slot(
+    memory_trust_home, monkeypatch, error
+):
+    sid = schedule_id()
+    storage.write_behavior("- Rule A\n- Rule B\n")
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("mock-provider", "m")])
+
+    async def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(aux_llm, "_invoke", fail)
+    with pytest.raises(type(error)):
+        routines.run(sid, now=NOW)
+    assert schedule_state(sid)["last_scheduled_day"] == NOW.date().isoformat()
+    assert retry_state(sid) is None
+
+
+@pytest.mark.parametrize("pause_at", ["topics", "loose_ends", "route_fallback"])
+def test_scheduled_budget_pause_publishes_report_and_completes_slot(
+    memory_trust_home, monkeypatch, pause_at
+):
+    sid = schedule_id()
+    storage.set_settings(
+        {
+            "budget_enabled": "true",
+            "budget_preset": "custom",
+            "budget_dreaming_calls": "1",
+            "reply_language": "zh-CN",
+        }
+    )
+    monkeypatch.delenv("NEKO_BUDGET_GUARD_DISABLED", raising=False)
+    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    attention = [{"code": "service_log_errors", "errors": 1, "critical": 0}]
+    monkeypatch.setattr(dreaming_health, "check", lambda: attention)
+    calls = []
+    received_report = []
+
+    async def reply(provider, *args, **kwargs):
+        calls.append(provider)
+        if pause_at == "route_fallback":
+            raise provider_error(429)
+        return "{}", 7, {}
+
+    def complete():
+        return aux_llm.complete([], structured=True, route=("mock-provider", "m"))
+
+    def backfill(*args, **kwargs):
+        if pause_at == "route_fallback":
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    aux_llm,
+                    "routes",
+                    lambda: [("mock-provider", "m"), ("fallback-provider", "m")],
+                )
+                assert aux_llm.complete([], structured=True) == {}
+        else:
+            assert complete() == {}
+            if pause_at == "topics":
+                assert complete() == {}
+        if pause_at != "loose_ends":
+            assert budget_guard.dreaming_budget.get().paused
+        return {"reclassified": []}
+
+    def loose_ends_scan(now, report):
+        assert pause_at == "loose_ends"
+        received_report.append(report)
+        assert complete() == {}
+        assert budget_guard.dreaming_budget.get().paused
+
+    monkeypatch.setattr(aux_llm, "_invoke", reply)
+    monkeypatch.setattr(routines.topics, "backfill_topics", backfill)
+    monkeypatch.setattr(routines.loose_ends, "scan", loose_ends_scan)
+
+    # A prior busy retry must be cleared when the degraded report is published.
+    routines.run(sid, now=NOW, chat_busy=lambda: True)
+    start = NOW + timedelta(minutes=10)
+    result = routines.run(sid, now=start)
+    assert calls == ["mock-provider"]
+    assert result["dreaming"]["last_status"] == "done"
+    assert result["last_run"] == start.isoformat()
+    assert result["last_scheduled_day"] == start.date().isoformat()
+    assert retry_state(sid) is None
+    assert routines.run(sid, now=start + timedelta(seconds=30)) is None
+
+    saved = dreaming.recent_reports(storage.MEM / "dreams", start)[0]["report"]
+    assert saved["headline"] and budget_guard.PAUSE_NOTICE in saved["brief_note"]
+    assert saved["attention"] == attention
+    with storage.database() as db:
+        snapshot = db.execute("SELECT highlights_json FROM dream_briefings").fetchone()
+        assert json.loads(snapshot[0])["attention"] == attention
+        assert dreaming_schedule.get(db, dreaming_schedule.WATERMARK_KEY) is None
+    run = routines.recent_runs()[0]
+    assert run["status"] == "partial"
+    stage_status = {stage["stage"]: stage["status"] for stage in run["stages"]}
+    assert (
+        stage_status["review"]
+        == stage_status["report"]
+        == stage_status["publish"]
+        == "success"
+    )
+    if pause_at == "loose_ends":
+        assert stage_status["loose_ends"] == "partial"
+        assert saved["wiki_audit"] == received_report[0]["wiki_audit"]
+        assert json.loads(snapshot[0])["wiki_audit"] == saved["wiki_audit"]
+    else:
+        assert stage_status["loose_ends"] == "skipped" and not received_report
 
 
 @pytest.mark.parametrize(

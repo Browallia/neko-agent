@@ -406,7 +406,11 @@ def test_lifespan_recovers_pending_and_reuses_created_turn(source, monkeypatch):
     async def shutdown():
         pass
 
-    monkeypatch.setattr(web.routines, "scheduler", idle)
+    async def idle_scheduler(*, chat_busy):
+        assert callable(chat_busy)
+        await idle()
+
+    monkeypatch.setattr(web.routines, "scheduler", idle_scheduler)
     monkeypatch.setattr(subtasks, "worker", idle)
     monkeypatch.setattr(web.embeddings, "worker", idle)
     monkeypatch.setattr(web.providers, "shutdown", shutdown)

@@ -451,7 +451,12 @@ def test_fastapi_lifespan_owns_slot_and_sync_chat_uses_it(fake, monkeypatch):
     monkeypatch.setattr(web.plugin_manager, "set_host", lambda _: None)
     monkeypatch.setattr(web.events, "shutdown_event", type(web.events.shutdown_event)())
     monkeypatch.setattr(web, "set_auth_token", lambda *args: None)
-    for obj, name in ((web.routines, "scheduler"), (web.watches, "watch_scheduler"),
+    async def park_scheduler(*, chat_busy):
+        assert callable(chat_busy)
+        await park()
+
+    monkeypatch.setattr(web.routines, "scheduler", park_scheduler)
+    for obj, name in ((web.watches, "watch_scheduler"),
                       (web.routines, "todo_scheduler"), (web.subtasks, "worker"),
                       (web.embeddings, "worker"), (web.media, "maintenance"),
                       (web, "continuation_worker")):
