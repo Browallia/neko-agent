@@ -198,6 +198,12 @@ def _code_worker(task: dict) -> bool:
     )
 
 
+def _search_settings(lead: LeadTurn | None, *, auxiliary=False) -> WebSearchConfig:
+    if auxiliary or (lead and not lead.direct_input):
+        return WebSearchConfig(mode="off")
+    return storage.web_search_settings()
+
+
 def _full_access():
     settings = storage.web_search_settings()
     return settings is not None and settings.full_access
@@ -233,6 +239,11 @@ def task_mode_contract(task_mode: str | None) -> str:
     return _DEFAULT_EXECUTE_BOUNDARY
 
 
+def owned_task_contract(mode: str | None) -> str:
+    """Shared by CLI and API workers returning results to an independent session."""
+    return "\n\n".join([task_mode_contract(mode), closeout.OWNED_CLOSEOUT_CONTRACT])
+
+
 def build_cli_prompt(task: dict, context_messages: list[dict]) -> str:
     """Build a Task-First, self-contained prompt with concise background and footer protocol for CLI workers."""
     if task.get("main"):
@@ -263,9 +274,11 @@ def build_cli_prompt(task: dict, context_messages: list[dict]) -> str:
     if experience:
         parts.append(experience)
 
-    # Footer: concise mode contract + output formatting + structured <closeout> protocol
-    footer_items = [task_mode_contract(mode), _OUTPUT_FORMAT_NOTE, closeout.CLOSEOUT_PROMPT_CONTRACT, _language_rule(task)]
-    parts.append("## 执行边界与结项协议\n" + "\n\n".join(footer_items))
+    if task.get("owner", "main") != "main":
+        contract = owned_task_contract(mode)
+    else:
+        contract = "\n\n".join([task_mode_contract(mode), _OUTPUT_FORMAT_NOTE, closeout.CLOSEOUT_PROMPT_CONTRACT])
+    parts.append("## 执行边界与结项协议\n" + contract + "\n\n" + _language_rule(task))
     return "\n\n".join(parts)
 
 
@@ -280,22 +293,29 @@ def build_followup_prompt(
     """Build a self-contained continuation prompt when native session resume is unavailable."""
     if task.get("main"):
         return f"{handoff}\n\n{new_instruction}" if handoff else new_instruction
-    parts = [
-        f"你正在继续处理后台子任务「{task['title']}」。请基于已有上下文直接执行用户的最新追加要求，输出清晰结论。\n\n"
-        + closeout.CLOSEOUT_PROMPT_CONTRACT
-    ]
-    mode = str(task.get("task_mode") or "execute").strip().lower()
-    if mode in _ANALYSIS_MODES:
-        parts.append(task_mode_contract(mode))
+    if task.get("owner", "main") != "main":
+        # A fresh process has neither the original scope nor the native session's instructions.
+        parts = [f"## 子任务：{task['title']}\n\n{task['prompt']}", owned_task_contract(task.get("task_mode"))]
+    else:
+        parts = [
+            f"你正在继续处理后台子任务「{task['title']}」。请基于已有上下文直接执行用户的最新追加要求，输出清晰结论。\n\n"
+            + closeout.CLOSEOUT_PROMPT_CONTRACT
+        ]
+        mode = str(task.get("task_mode") or "execute").strip().lower()
+        if mode in _ANALYSIS_MODES:
+            parts.append(task_mode_contract(mode))
     dependency_digest = (task.get("_dependency_digest") or "").strip()
     if dependency_digest:
         parts.append(dependency_digest)
     lines: list[str] = []
     for item in history_messages[-8:]:
-        role = "用户" if item.get("role") == "user" else "助手"
+        is_user = item.get("role") == "user"
+        role = "用户" if is_user else "助手"
         content = " ".join((item.get("content") or "").split())
         if content and not SECRET.search(content):
-            lines.append(f"- {role}：{content[:600]}")
+            if not is_user or task.get("owner", "main") == "main":
+                content = content[:600]
+            lines.append(f"- {role}：{content}")
     if lines:
         parts.append("## 此前执行记录与对话摘要\n" + "\n".join(lines))
     elif task.get("result"):
@@ -321,6 +341,9 @@ def _native_worker_prompt(task, context_messages):
     full = build_followup_prompt(task, history, followup, handoff=handoff, include_language=not resumed)
     if not resumed:
         return full, "", ""
+    # A session ID can be persisted before the first input reaches the native runner.
+    if task.get("owner", "main") != "main" and not any(m.get("role") == "assistant" for m in history):
+        return full, "", task.get("_language_rule", "")
     prompt = f"{handoff}\n\n{followup}" if handoff else followup
     return prompt, full, task.get("_language_rule", "")
 
@@ -489,7 +512,7 @@ async def run_agy(
     adapter = adapters.get_adapter("agy")
     assert adapter is not None
 
-    search_settings = storage.web_search_settings()
+    search_settings = _search_settings(task.get("_lead"))
     history: list[dict[str, Any]] = list(task.get("_history_messages") or [])
     followup_text = task.get("_followup_prompt")
     if followup_text:
@@ -710,6 +733,7 @@ async def run_codex(
         if raw_effort
         else ""
     )
+    direct_chat = bool(lead and lead.direct_input)
     sandbox = subtask_sandbox(task)
 
     pid = task.get("target_provider", "codex")
@@ -727,6 +751,7 @@ async def run_codex(
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
         owner_tools=bool(lead),
+        owner_web=direct_chat,
         system_static=language_rule,
         provider_id=pid,
         metered_request=metered_request if pid == "codex" and model in codex_deepseek.MODELS
@@ -737,7 +762,7 @@ async def run_codex(
         effort=effort,
         isolated_checkout=bool(task.get("_isolated_checkout")),
         sandbox=sandbox,
-        allow_native_tools=not task.get("main"),
+        allow_native_tools=not lead and not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
         development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
@@ -784,7 +809,7 @@ async def run_codex(
     await on_progress("正在准备 Codex 分析环境…")
     try:
         async for evt in stream_with_web(
-            adapter, turn, WebSearchConfig(mode="off") if lead else storage.web_search_settings(), cancel_event
+            adapter, turn, _search_settings(lead), cancel_event
         ):
             if on_activity is not None:
                 await on_activity()
@@ -941,7 +966,7 @@ async def run_claude(
     await on_progress(f"正在启动 {label} 执行环境…")
     try:
         async for evt in stream_with_web(
-            adapter, turn, storage.web_search_settings(), cancel_event
+            adapter, turn, _search_settings(task.get("_lead")), cancel_event
         ):
             if on_activity is not None:
                 await on_activity()
@@ -1101,10 +1126,7 @@ async def run_api_model(
     meta: dict[str, Any] = {"sandbox": subtask_sandbox(task), **_provider_meta(provider, task["target_model"])}
     auxiliary = bool(task.get("auxiliary"))
     lead = task.get("_lead")
-    search_settings = (
-        WebSearchConfig(mode="off") if auxiliary or lead
-        else storage.web_search_settings()
-    )
+    search_settings = _search_settings(lead, auxiliary=auxiliary)
     entry = runtime_registry.get(provider)
     custom_tools = bool(entry and entry.descriptor.capabilities.supports_tools)
     if lead and entry and not custom_tools:
@@ -1200,9 +1222,9 @@ async def run_api_model(
             mount_plugin_tools(registry)
         local_schemas = registry.schemas() if registry and (use_local_tools or use_plugin_tools) else []
         schemas = [s for s in local_schemas if s["function"]["name"] not in WEB_TOOLS]
-        schemas += web_registry.schemas()
         if lead:
             schemas = list(lead.schemas.values())
+        schemas += web_registry.schemas()
         if compat is None:
             await on_progress("正在使用本机模型分析…")
 
@@ -1364,7 +1386,7 @@ async def run_api_model(
                 result = f"{TOOL_ERROR_PREFIX}：本轮工具不可用"
                 dispatcher = web_registry if tool_name in WEB_TOOLS else registry
                 failed_tool = False
-                if lead and tool_name in allowed:
+                if lead and tool_name in allowed and tool_name not in WEB_TOOLS:
                     # Ollama may number calls from zero again on every round.
                     key = f"{turns_completed}:{index}:{item_id}" if provider == "ollama" else item_id
                     receipt = await lead.invoke(tool_name, tool_args, key)

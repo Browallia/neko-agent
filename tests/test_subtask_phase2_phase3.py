@@ -501,7 +501,7 @@ def test_send_subtask_message_tool_http_api_and_context_pinning(monkeypatch, tmp
         subtasks, "resolve_route", lambda *args, **kwargs: ("codex", "default", None)
     )
     assert "send_subtask_message" in CORE_TOOLS
-    assert "send_subtask_message" in harness.CAPABILITIES_BLOCK
+    assert "send_subtask_message" in harness.build_static_prefix()
 
     with storage.database() as db:
         m1 = db.execute(

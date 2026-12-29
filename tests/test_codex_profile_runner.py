@@ -1,8 +1,10 @@
 import asyncio
 import json
+import os
 import secrets
 import shutil
 import stat
+import subprocess
 import tomllib
 from dataclasses import replace
 
@@ -12,7 +14,7 @@ from backend.core import config, storage
 from backend.plugins.manager import PluginManager
 from backend.plugins.sdk import CodexProfileSpec, ModelDescriptor
 from backend.plugins.secrets import ScopedVault, SecretStore, redact
-from backend.runtime import runners
+from backend.runtime import runners, task_workspace
 from backend.runtime.codex_profiles import HostCodexProfileFactory
 from backend.runtime.provider_registry import registry
 
@@ -116,6 +118,7 @@ for line in sys.stdin:
     method = m['method']
     if method == 'thread/start':
         assert m['params']['sandbox'] == 'read-only' and m['params']['modelProvider'] == 'custom'
+        assert Path(m['params']['cwd']).resolve() == Path.cwd() == Path(__file__).resolve().parent
     result = {'thread/start':{'thread':{'id':'session'}}, 'account/read':{'requiresOpenaiAuth':False}, 'turn/start':{'turn':{'id':'turn'}}}.get(method,{})
     print(json.dumps({'id':m['id'],'result':result}),flush=True)
     if method == 'turn/start':
@@ -168,6 +171,37 @@ for line in sys.stdin:
     assert sentinel.stat().st_mtime_ns == stamp and sentinel.read_text() == "unchanged"
 
 
+def _sample_skill(root, name):
+    skill = root / "skills" / name
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Sample guide\n---\nSample instructions\n"
+    )
+
+
+def _native_workspace(tmp_path, monkeypatch, mode):
+    """Use the host's actual worktree layout, with different committed and local instructions."""
+    repo = tmp_path.resolve() / "test repository"
+    repo.mkdir()
+    monkeypatch.setattr(config, "ROOT", tmp_path.resolve() / "data")
+    for key in os.environ.copy():
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+
+    git("init", "-q", "-b", "main")
+    (repo / "AGENTS.md").write_text("baseline-project-guidance")
+    _sample_skill(repo / ".agents", "project-skill")
+    git("add", "AGENTS.md", ".agents")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+    (repo / "AGENTS.md").write_text("uncommitted-project-guidance")
+    if mode == "execute":
+        return task_workspace.validate(task_workspace.prepare(str(repo), 17))
+    return str(repo)
+
+
 @pytest.mark.parametrize("mode,development", [("design", False), ("execute", False), ("execute", True)])
 def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch, mode, development):
     """Optional interoperability smoke; neither account login nor a cloud model is used."""
@@ -175,12 +209,14 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
     from threading import Thread
 
     factory, sentinel, _ = setup
+    workdir = _native_workspace(tmp_path, monkeypatch, mode)
+    (sentinel.parent / "AGENTS.md").write_text("private-unselected-guidance")
     seen = []
 
     class Gateway(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            seen.append((self.path, body["model"]))
+            seen.append((self.path, body["model"], body["input"]))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -233,6 +269,9 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
                     default_model="sample",
                 )
             )
+            home = adapter._codex_home()
+            (home / "AGENTS.md").write_text("selected-user-guidance")
+            _sample_skill(home, "selected-skill")
 
             async def run():
                 assert (await adapter.probe_health()).available
@@ -244,10 +283,10 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
                     {
                         "title": "test",
                         "prompt": "test",
-                        "workdir": str(tmp_path),
+                        "workdir": workdir,
+                        "_isolated_checkout": mode == "execute",
                         "task_mode": mode,
                         # The host binds every code/execute attempt to an isolated checkout.
-                        "_isolated_checkout": development,
                         "id": 33 if development else None,
                         "task_kind": "code",
                         "attempt": 1,
@@ -266,15 +305,26 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
             if development:
                 from backend.safety.policy import SafetyContext, safety_context
 
-                ctx = SafetyContext(scope_type="subtask", subtask_id=33, subtask_attempt=1, workdir=str(tmp_path))
+                ctx = SafetyContext(scope_type="subtask", subtask_id=33, subtask_attempt=1, workdir=workdir)
                 with safety_context(ctx):
                     asyncio.run(asyncio.wait_for(run(), 30))
             else:
                 asyncio.run(asyncio.wait_for(run(), 30))
-            assert (
-                "/v1/responses",
-                "sample",
-            ) in seen and sentinel.read_text() == "unchanged"
+            inputs = [items for path, model, items in seen if (path, model) == ("/v1/responses", "sample")]
+            assert inputs and sentinel.read_text() == "unchanged"
+            # Check the native model input, not a model's self-report of which files it read.
+            messages = inputs[-1]
+            user = json.dumps([m for m in messages if m.get("role") == "user"])
+            assert "selected-user-guidance" in user
+            context = json.dumps(messages)
+            assert "selected-skill" in context and "project-skill" in context
+            assert "private-unselected-guidance" not in context
+            if mode == "execute":
+                assert "baseline-project-guidance" in user
+                assert "uncommitted-project-guidance" not in user
+            else:
+                assert "uncommitted-project-guidance" in user
+                assert "baseline-project-guidance" not in user
         finally:
             upstream.shutdown()
             worker.join()
@@ -282,8 +332,6 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
 
 @pytest.fixture
 def root_cli():
-    import os
-
     if not (binary := os.getenv("NEKO_TEST_CODEX_BIN")):
         pytest.skip(
             "set NEKO_TEST_CODEX_BIN to opt into installed CLI interoperability tests"

@@ -454,3 +454,35 @@ def test_c1_dynamic_step_drives_main_chat_boundary_and_audit(
     assert out[-1]["round_end"]["content"] == ""  # Pre-tool draft must not become the final reply.
     with storage.database() as db:
         assert not storage.turn_taint_sources(db, mid)
+
+
+def test_distinct_provider_selection(tmp_path, monkeypatch):
+    from backend.runtime.adapters.codex import CodexAppServerAdapter
+
+    catalog = tmp_path / "models.json"
+    catalog.write_text(json.dumps({"models": [
+        {"slug": "shared", "context_window": 983040, "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}]},
+        {"slug": "extra", "visibility": "list"},
+        {"slug": "hidden", "visibility": "hide"},
+    ]}))
+    provider = dict(name="codex-example", base_url="http://127.0.0.1:9999",
+                    model_catalog_json=str(catalog), separate_models=True)
+    monkeypatch.setattr(config, "read_toml_config", lambda: {"runtimes": {"codex": {"provider": provider}}})
+    monkeypatch.setattr(config, "CODEX_BIN", "codex")
+    monkeypatch.setattr(codex_catalog, "_native_visible", lambda: {"shared": ("low",)})
+    key = "provider/codex-example/shared"
+    assert codex_catalog.channel_meta()[key] == dict(channel="Example", kind="provider", base_model="shared")
+    assert codex_catalog.channel_meta()["shared"]["kind"] == "native"
+    assert codex_catalog.choices()[key] == ("high",)
+    assert codex_catalog.choices()["shared"] == ("low",)
+    assert codex_catalog.context_window(key) == 983040
+    assert codex_catalog.context_window("provider/missing/shared") is None
+    assert codex_catalog.provider_for("shared") is None
+    assert codex_catalog.upstream_model(key, codex_catalog.provider_for(key)) == "shared"
+    assert set(codex_catalog.provider_models(provider)) == {"shared", "extra"}
+    assert "provider/codex-example/hidden" not in codex_catalog.visible()
+    adapter = CodexAppServerAdapter()
+    assert 'model_provider="codex-example"' in adapter._command(model=key)
+    assert 'model_provider="codex-example"' not in adapter._command(model="shared")
+    with pytest.raises(ValueError):
+        codex_catalog.upstream_model(key, None)

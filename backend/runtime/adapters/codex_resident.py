@@ -29,6 +29,7 @@ class ProcessIdentity:
     safety_url: str
     compact_result: str
     mcp_config: str
+    shell_network: bool = False
 
 
 @dataclass(frozen=True)

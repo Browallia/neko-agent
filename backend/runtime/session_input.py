@@ -4,6 +4,7 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
+from typing import NamedTuple
 
 from backend.core import storage
 from backend.safety.secret_detector import redact_secrets
@@ -53,7 +54,12 @@ def register(package, owner, request_id, text):
         ).rowcount == 1
 
 
-def claim(owner, request_id, text):
+class ClaimedInput(NamedTuple):
+    instruction: str
+    direct: bool
+
+
+def claim(owner, request_id, text) -> ClaimedInput | None:
     """A receipt can resume only the matching tasks' original instruction."""
     if not isinstance(text, str) or not text.strip():
         return None
@@ -67,7 +73,7 @@ def claim(owner, request_id, text):
             if not row["response"] or row["fingerprint"] != _fingerprint(text):
                 return None
             db.execute("UPDATE owned_calls SET response='' WHERE owner=? AND request_id=?", (owner, key))
-            return text
+            return ClaimedInput(text, direct=True)
         # The host generated the delivery id and checked task attempts before delivery.
         rows = db.execute(
             """SELECT c.response FROM owned_outbox o, json_each(o.payload,'$.items') i
@@ -84,7 +90,8 @@ def claim(owner, request_id, text):
             """INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at)
                VALUES(?,?,?,'',strftime('%s','now'))""", (owner, key, _fingerprint(text))
         )
-        return json.loads(scopes.pop()).get("instruction")
+        instruction = json.loads(scopes.pop()).get("instruction")
+        return ClaimedInput(instruction, direct=False) if instruction else None
 
 
 def main_input(turn):

@@ -120,11 +120,13 @@ class RuntimeTurn:
     auxiliary: bool = False
     isolated_auxiliary: bool = False  # Dedicated scratch cwd, not a tool-disabled chat turn.
     main_session: bool = False
+    networked_read_only_shell: bool = False
     web_backend: str = ""
     web_mcp: bool = False
     # Main chat can reuse its app MCP; plugin-only subprocesses use a separate server.
     app_mcp_web: bool = False
     owner_tools: bool = False
+    owner_web: bool = False
     trust_turn_id: int | None = None
     subtask_id: int | None = None
     isolated_checkout: bool = False
@@ -150,6 +152,15 @@ class RuntimeTurn:
     provider_id: str = ""
     provider_protocol: str = ""
     metered_request: Callable | None = field(default=None, repr=False)
+
+    @property
+    def shell_network_enabled(self) -> bool:
+        if not self.allow_native_tools or self.sandbox != "read-only" or self.auxiliary or self.owner_tools:
+            return False
+        # Workers use the host sandbox policy. Only a chat turn needs verified direct input.
+        if self.subtask_id is not None:
+            return True
+        return self.networked_read_only_shell and self.web_backend in ("native", "builtin", "hybrid")
 
     @property
     def encoded_images(self) -> list[tuple[str, str]]:

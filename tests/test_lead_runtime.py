@@ -160,7 +160,9 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
         async def progress(_):
             pass
 
-        for prompt in ("first-project-input", "next-project-input"):
+        preferences = ["pref-alpha", "pref-beta", storage.BEHAVIOR_HEADING]
+        for prompt, preference in zip(("first-project-input", "next-project-input", "clear-project-input"), preferences, strict=True):
+            monkeypatch.setattr(storage, "read_behavior", lambda value=preference: value)
             rid = str(uuid4())
             if not sessions:
                 with session_input.incoming(port._owners.generation.package, {"request_id": rid, "text": prompt}, ["p"]):
@@ -177,12 +179,18 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
             [], progress, asyncio.Event(), on_session=session,
         )
         assert missing.error and not missing.meta.get("thread_id")
-        assert len(sessions) == 2 and sessions[0] == sessions[1]
-        assert len(requests) == 2
+        assert len(sessions) == 3 and len(set(sessions)) == 1
+        assert len(requests) == 3
         assert "first-project-input" in json.dumps(requests[0]["input"])
         assert "first-project-input" in json.dumps(requests[1]["input"])
         assert "next-project-input" in json.dumps(requests[1]["input"])
         for i, request in enumerate(requests):
+            current = json.dumps(request["input"][-1])
+            assert "Shared rules (behavior.md)" in current
+            if i < 2:
+                assert preferences[i] in current
+            else:
+                assert "pref-alpha" not in current and "pref-beta" not in current
             tools = json.dumps(request["tools"])
             assert "neko_app" in tools
             assert {name for name in TASK_TOOLS if name in tools} == (
@@ -327,7 +335,7 @@ def user_turn(access, owner, request, cancel, workdir):
     rid = str(request)
     with session_input.incoming(access.generation.package, {"request_id": rid, "text": text}, [turn.subject]):
         assert RuntimeExecutionPort(_owners=access).bind_session_input(turn.subject, rid, text)
-    turn.instruction = session_input.claim(owner, rid, text)
+    turn.instruction = session_input.claim(owner, rid, text).instruction
     assert turn.instruction == text
     return turn
 
@@ -340,6 +348,12 @@ def test_lead_task_calls_and_scoped_mcp(memory_trust_home, monkeypatch):
         access = access_for(host)
         turn = user_turn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
         assert set(turn.schemas) == set(TASK_TOOLS)
+        descriptions = {
+            tool.name: tool.description for tool in app_mcp.list_mcp_tools({"owner_tools": turn.schemas})
+        }
+        assert "automatically" in descriptions["dispatch_subtask"]
+        assert "this session" in descriptions["schedule_continuation"]
+        assert "main chat" not in descriptions["schedule_continuation"]
         args = {"prompt": "检查", "target_provider": "ollama"}
         for key in ("owner", "request_id", "owner_id", "dispatch_key"):
             assert not (await turn.invoke("dispatch_subtask", {**args, key: "x"}, "a"))["ok"]
@@ -672,9 +686,259 @@ def test_input_is_one_shot_bound_to_owner_and_message(memory_trust_home):
             assert not port.bind_session_input("note", rid, text)
         assert session_input.claim(access.owner("other"), rid, text) is None
         assert session_input.claim(owner, rid, "改为推送") is None
-        assert session_input.claim(owner, rid, text) == text
+        assert session_input.claim(owner, rid, text) == session_input.ClaimedInput(text, True)
         assert session_input.claim(owner, rid, text) is None
         for extra in ({"system_record": 1}, {"callback_subtask_id": 1}, {"_continuation_context": {}}):
             assert session_input.main_input({"id": 3, **extra}) is None
+
+    asyncio.run(run())
+
+
+def test_owner_web_follows_settings_only_for_verified_input(memory_trust_home, monkeypatch):
+    from backend.agent.tool_schemas import TOOLS
+    from backend.core.web_search_config import WebSearchConfig
+    from backend.runtime import runners
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        original = json.dumps(TOOLS)
+        settings = WebSearchConfig(mode="builtin")
+        monkeypatch.setattr(storage, "web_search_settings", lambda: settings)
+        seen = []
+
+        async def execute(task, messages, *args):
+            lead = task["_lead"]
+            seen.append((runners._search_settings(lead).mode, "dispatch_subtask" in lead.schemas))
+            assert runners._search_settings(lead, auxiliary=True).mode == "off"
+            if lead.direct_input:
+                fields = lead.schemas["dispatch_subtask"]["function"]["parameters"]["properties"]
+                dispatch = next(s["function"] for s in TOOLS if s["function"]["name"] == "dispatch_subtask")
+                assert fields["task_mode"] == dispatch["parameters"]["properties"]["task_mode"]
+            return runners.RunnerResult(text="ok")
+
+        port = RuntimeExecutionPort(executor=execute, _owners=access)
+        rid, text = str(uuid4()), "核对公开文档"
+        with session_input.incoming(access.generation.package, {"request_id": rid, "text": text}, ["p"]):
+            assert port.bind_session_input("p", rid, text)
+        task = dict(owner_id="p", request_id=rid, target_provider="codex", input_text=text, prompt=text)
+        for _ in range(2):
+            await port.run_turn(task, [], None, asyncio.Event())
+        assert seen == [("builtin", True), ("off", False)]
+        assert json.dumps(TOOLS) == original
+        assert runners._search_settings(None) is settings
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "scheduled", "not_read"])
+def test_only_answered_results_skip_plain_receipts(memory_trust_home, monkeypatch, outcome):
+    from backend.runtime import owned_tasks
+    from backend.runtime.adapters.base import RunnerResult
+
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        owner = access.owner("p")
+        tid = owned_tasks.dispatch(owner, "one", {"target_provider": "ollama", "prompt": "核对"})["id"]
+        if outcome == "scheduled":
+            owned_tasks.invoke(owner, "plan", "schedule_continuation",
+                               {"wait_for_subtask_ids": [tid], "instruction": "合并结果"})
+        subtasks.claim()
+        subtasks.finish(tid, 1, "done", "结果已核实")
+        row, body = owned_tasks._claim()
+        owned_tasks._ack(row, {"accepted": True, "status": "queued"})
+        calls = []
+
+        async def model(task, messages, *args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1 and outcome != "not_read":
+                reply = await task["_lead"].invoke("get_subtask_result", {"subtask_id": tid}, "read")
+                assert reply["data"]["subtask"]["result"] == "结果已核实"
+                if outcome == "failure":
+                    return RunnerResult(None, error="连接失败")
+            return RunnerResult("已经答复")
+
+        port = RuntimeExecutionPort(executor=model, _owners=access)
+        task = dict(owner_id="p", target_provider="ollama", target_model="local", prompt="核对")
+        await port.run_turn(dict(task, request_id=str(uuid4())), [], None, asyncio.Event())
+        assert not owned_tasks.result_seen(access.owner("other"), body["delivery_id"])
+        result = await port.run_turn(dict(task, request_id=body["delivery_id"], skip_seen_receipt=True),
+                                     [], None, asyncio.Event())
+        assert bool(result.meta.get("receipt_seen")) == (outcome == "success")
+        assert len(calls) == (1 if outcome == "success" else 2)
+
+    asyncio.run(run())
+
+
+def test_read_only_worker_network_does_not_depend_on_chat_or_resident_flags():
+    from dataclasses import replace
+
+    worker = RuntimeTurn(messages=[], subtask_id=42, sandbox="read-only", allow_native_tools=True)
+    assert worker.shell_network_enabled
+    assert not replace(worker, subtask_id=None, main_session=True).shell_network_enabled
+    assert not replace(worker, owner_tools=True).shell_network_enabled
+    assert not replace(worker, auxiliary=True).shell_network_enabled
+    assert not replace(worker, allow_native_tools=False).shell_network_enabled
+    assert not replace(worker, sandbox="workspace-write").shell_network_enabled
+
+
+@pytest.mark.parametrize("owner,direct", [(False, True), (True, True), (True, False), (False, False)])
+@pytest.mark.parametrize("backend", ["builtin", "off"])
+def test_codex_chat_shell_policy(monkeypatch, owner, direct, backend):
+    from contextlib import asynccontextmanager
+
+    from backend.core import config
+    from backend.runtime.adapters import codex
+
+    sid = str(uuid4())
+
+    @asynccontextmanager
+    async def process(argv, *args, **kwargs):
+        assert ("shell_tool" not in argv) == (not owner)
+        assert "multi_agent" in argv
+        yield object()
+
+    class Rpc:
+        async def request(self, method, params, **kwargs):
+            if method == "thread/resume":
+                assert params["sandbox"] == "read-only"
+                return {"thread": {"id": sid}}
+            assert method == "turn/start"
+            if direct and not owner and backend != "off":
+                assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": True}
+            else:
+                assert "sandboxPolicy" not in params
+            return {"turn": {"id": "turn"}}
+
+        async def next_notification(self, cancel):
+            return {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
+
+    async def initialize(*args):
+        return Rpc(), False
+
+    adapter = codex.CodexAppServerAdapter()
+    monkeypatch.setattr(config, "CODEX_BIN", "codex")
+    monkeypatch.setattr(adapter, "_env", lambda: {})
+    monkeypatch.setattr(adapter, "_initialize", initialize)
+    monkeypatch.setattr(adapter, "_mcp_configs", lambda cwd: [])
+    monkeypatch.setattr(codex, "managed_process", process)
+    monkeypatch.setattr(codex, "codex_app_mcp_args", lambda *a, **kw: [])
+
+    async def run():
+        turn = RuntimeTurn(messages=[{"role": "user", "content": "查询"}], networked_read_only_shell=direct,
+                           owner_tools=owner, owner_web=owner and direct, app_mcp_context="ctx",
+                           session_id=sid, web_backend=backend if not owner or direct else "off", allow_native_tools=not owner)
+        assert "done" in [event.kind async for event in adapter.stream(turn)]
+        if owner:
+            from dataclasses import replace
+
+            with pytest.raises(RuntimeFailure):
+                await anext(adapter.stream(replace(turn, allow_native_tools=True)))
+
+    asyncio.run(run())
+
+
+def test_shared_rules_follow_current_behavior_without_personal_context(memory_trust_home, monkeypatch):
+    from backend.agent import harness
+    from backend.runtime.adapters.base import RunnerResult
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        observed = []
+
+        async def model(task, messages, *args):
+            assert messages[0]["role"] == "system"
+            assert messages[1]["role"] == "user"
+            observed.append(messages[0]["content"])
+            return RunnerResult("ok")
+
+        port = RuntimeExecutionPort(executor=model, _owners=access)
+        for index, value in enumerate(("review-scope-alpha", "review-scope-beta", storage.BEHAVIOR_HEADING)):
+            monkeypatch.setattr(storage, "read_behavior", lambda v=value: v)
+            rid = str(uuid4())
+            if index < 2:
+                with session_input.incoming(access.generation.package, {"request_id": rid, "text": "test"}, ["p"]):
+                    assert port.bind_session_input("p", rid, "test")
+            task = dict(owner_id="p", request_id=rid, target_provider="codex", input_text="test", prompt="test")
+            await port.run_turn(task, [{"role": "system", "content": "plugin-only"}], None, asyncio.Event())
+            personal = harness.build_static_prefix()
+            shared = harness.build_shared_rules(can_delegate=index < 2)
+            assert shared in observed[-1] and "plugin-only" not in observed[-1]
+            assert ("dispatch_subtask" in observed[-1]) == (index < 2)
+            if index < 2:
+                assert shared in personal and observed[-1].count(value) == personal.count(value) == 1
+            for private in (harness.PERSONA_BLOCK, harness.MEMORY_RULES, "present_options", "manage_profile",
+                            "cancel_subtask", harness.ROUTING_HEADING):
+                assert private not in observed[-1]
+        assert "review-scope-alpha" not in observed[1]
+        assert "review-scope-beta" not in observed[2]
+        assert "review-scope-alpha" not in observed[2]
+
+    asyncio.run(run())
+
+
+def test_native_rules_refresh_only_after_success(memory_trust_home, monkeypatch):
+    from backend.runtime.adapters.base import RunnerResult
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        sid, other = str(uuid4()), str(uuid4())
+        prompts = []
+
+        async def execute(task, messages, *args):
+            prompts.append(task["prompt"])
+            assert "Shared rules (behavior.md)" in messages[0]["content"]
+            if len(prompts) == 3:
+                return RunnerResult(text=None, error="failed")
+            return RunnerResult("ok", meta={"thread_id": task.get("native_session_id", sid)})
+
+        port = RuntimeExecutionPort(executor=execute, _owners=access)
+        for session, pref in [(None, "alpha"), (sid, "alpha"), (sid, "beta"), (sid, "beta"),
+                              (sid, "beta"), (sid, ""), (sid, ""), (other, "")]:
+            monkeypatch.setattr(storage, "read_behavior", lambda v=pref: v)
+            task = dict(owner_id="p", request_id=str(uuid4()), target_provider="codex", prompt="check")
+            if session:
+                task.update(native_session_id=session, require_session=True)
+            await port.run_turn(task, [], None, asyncio.Event())
+        assert ["behavior.md" in p for p in prompts] == [True, False, True, True, False, True, False, True]
+        assert "beta" in prompts[3] and "beta" not in prompts[5]
+        assert all("check" in p and "仅查阅" in p for p in prompts)
+
+        # The same native thread must bootstrap once for a new plugin generation.
+        restarted = RuntimeExecutionPort(executor=execute, _owners=access_for(manager.PluginManager(memory_trust_home)))
+        for _ in range(2):
+            await restarted.run_turn(dict(task, request_id=str(uuid4())), [], None, asyncio.Event())
+        assert "behavior.md" in prompts[-2] and "behavior.md" not in prompts[-1]
+
+    asyncio.run(run())
+
+
+def test_receipt_matching_original_text_is_not_new_user_input(memory_trust_home, monkeypatch):
+    from backend.runtime import owned_tasks, runners
+
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        owner = access.owner("p")
+        text = "核对结果"
+        tid = owned_tasks.dispatch(owner, "one", {"target_provider": "ollama", "prompt": text}, instruction=text)["id"]
+        subtasks.claim()
+        subtasks.finish(tid, 1, "done", "结果已核实")
+        row, body = owned_tasks._claim()
+        owned_tasks._ack(row, {"accepted": True, "status": "queued"})
+        seen = []
+
+        async def execute(task, *args):
+            lead = task["_lead"]
+            seen.append((lead.instruction, lead.direct_input, runners._search_settings(lead).mode))
+            return runners.RunnerResult(text="ok")
+
+        port = RuntimeExecutionPort(executor=execute, _owners=access)
+        task = dict(owner_id="p", request_id=body["delivery_id"], target_provider="ollama",
+                    target_model="local", input_text=text, prompt=text)
+        await port.run_turn(task, [], None, asyncio.Event())
+        assert seen == [(text, False, "off")]
 
     asyncio.run(run())

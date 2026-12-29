@@ -28,6 +28,8 @@ from backend.agent.harness import (
     ROUTING_HEADING,
     RUNNER_HEADING,
     PromptEnvelope,
+    context_delta,
+    context_hash,
 )
 from backend.agent.reply_sanitizer import sanitize_reply
 from backend.core import config, media, storage, telemetry
@@ -279,9 +281,6 @@ def _collect_pending_callbacks(
     except (OSError, sqlite3.Error):
         return callbacks, updated_revs
 
-    def signature(text):
-        return hashlib.sha256(text.encode()).hexdigest()[:16]
-
     candidates = []
     for row in rows:
         mid = row["id"]
@@ -301,10 +300,10 @@ def _collect_pending_callbacks(
             title, hint = storage.system_notice_parts(card)
             parts = {"body": raw_reply, "card": hint, "media": image_hint, "header": title}
             state = {"kind": "notice", "pending": int(bool(card and card.get("status") == "pending")),
-                     **{k: signature(v) for k, v in parts.items()}}
+                     **{k: context_hash(v) for k, v in parts.items()}}
             # A merge can change which work is paused without changing the visible counts.
             if card and isinstance(card.get("budget_pause"), dict):
-                state["card"] = signature(hint + json.dumps(card["budget_pause"], sort_keys=True))
+                state["card"] = context_hash(hint + json.dumps(card["budget_pause"], sort_keys=True))
             updated_revs[mid] = state
             prior = old if isinstance(old, dict) and not is_new else {}
             if not baseline_only and any(state[k] != prior.get(k) for k in state):
@@ -335,7 +334,7 @@ def _collect_pending_callbacks(
             card_hint = "用户已确认：" + _subtasks.safe_detail(resolution["summary"])
         parts = {"body": raw_reply, "status": status_note, "card": card_hint,
                  "media": image_hint, "report": report, "header": header}
-        state = {"rev": rev, **{k: signature(v) for k, v in parts.items()}}
+        state = {"rev": rev, **{k: context_hash(v) for k, v in parts.items()}}
         updated_revs[mid] = state
         if baseline_only:
             continue  # History belongs to the bootstrap, not the live delivery queue.
@@ -490,7 +489,7 @@ def _static_component_hashes(prefix):
         "behavior_hash": (BEHAVIOR_HEADING + "\n", "\n\n" + ROUTING_HEADING),
         "skills_hash": (SKILLS_HEADING + "\n", "\n\n" + RUNNER_HEADING),
     }
-    return {field: hashlib.sha256(prefix.partition(start)[2].partition(end)[0].encode()).hexdigest()[:16]
+    return {field: context_hash(prefix.partition(start)[2].partition(end)[0])
             for field, (start, end) in sections.items()}
 
 
@@ -582,7 +581,7 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
     env = prompt.envelope
     key = _thread_key(provider, "")
     ledger = env.ledger or LEDGER_HEADING + "\nNone"
-    ledger_hash = hashlib.sha256(ledger.encode()).hexdigest()[:16]
+    ledger_delta, ledger_hash = context_delta(ledger, settings.get(key + "ledger_hash"))
     try:
         seen = json.loads(settings.get(key + "seen_wikis") or "[]") if resumed else []
     except ValueError:
@@ -605,7 +604,7 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
     directives = "\n".join(filter(None, (env.directives, prompt.directives)))
     delta = _tagged("turn_delta", "\n".join(filter(None, (
         header, scoped, directives,
-        ledger if settings.get(key + "ledger_hash") != ledger_hash else "",
+        ledger_delta,
         _WIKI_HEADING + "\n" + wiki_delta if wiki_delta else "",
         *dict.fromkeys(str(item["content"]) for item in callbacks),
     ))))
@@ -1173,6 +1172,9 @@ def stream(
             await bind_session(turn.session_id, True)
         async with aclosing(adapter.stream(turn, cancel_event)) as events:
             async for evt in events:
+                if (trust_turn_id and turn.shell_network_enabled and evt.kind == "step"
+                        and isinstance(evt.value, dict) and evt.value.get("kind") == "command"):
+                    await asyncio.to_thread(storage.mark_turn_tainted, trust_turn_id, "native:command")
                 if (
                     allow_tools and trust_turn_id and evt.kind == "session"
                     and isinstance(evt.value, str) and evt.value != turn.session_id
@@ -1206,6 +1208,10 @@ def stream(
                 idle_timeout=180.0 if (agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
                 main_session=allow_tools and (provider == "dsh" or is_codex or (provider in ("agy", "claude") and not memory_retry)),
+                networked_read_only_shell=bool(
+                    allow_native_tools and is_codex and not memory_retry
+                    and (mcp_turn_ctx or {}).get("turn", {}).get("_non_user_turn") is False
+                ),
                 trust_turn_id=trust_turn_id,
                 midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
