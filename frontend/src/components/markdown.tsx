@@ -5,14 +5,21 @@ import { Check, Copy } from "lucide-react";
 import { localMarkdownPath, markdownLinkPath } from "../lib/markdown-artifacts";
 import { isWebLink, isWikiPageLink, secureWebLink } from "../lib/markdown-links";
 import { ArtifactText, MarkdownArtifactLink } from "./artifact-links";
+import { CollapsibleContent } from "./collapsible-content";
 
-function CodeBlock({ lang, code, threshold }: { lang: string; code: string; threshold?: number }) {
+function CodeBlock({ lang, code, threshold, chatCode }: {
+  lang: string; code: string; threshold?: number; chatCode?: boolean;
+}) {
   useSyncExternalStore(subscribeLanguage, getLocale);
   const [expanded, setExpanded] = useState(false);
   const [selectionHint, setSelectionHint] = useState(false);
+  const [revealCode, setRevealCode] = useState(0);
   const content = useRef<HTMLElement>(null);
   const long = threshold !== undefined && code.split("\n").length > threshold;
   const [copied, setCopied] = useState(false);
+  const pre = <pre className={long && !expanded ? "md-code-preview" : undefined}>
+    <code ref={content}>{code}</code>
+  </pre>;
   return (
     <div className="md-code" data-neko-part="md-code">
       <div className="md-code-head">
@@ -25,8 +32,9 @@ function CodeBlock({ lang, code, threshold }: { lang: string; code: string; thre
               setCopied(true);
               setTimeout(() => setCopied(false), 1500);
             } catch {
-              if (threshold === undefined || !content.current) return;
+              if ((!chatCode && threshold === undefined) || !content.current) return;
               setExpanded(true);
+              if (chatCode) setRevealCode(value => value + 1);
               const range = document.createRange();
               range.selectNodeContents(content.current);
               const selection = window.getSelection();
@@ -43,9 +51,9 @@ function CodeBlock({ lang, code, threshold }: { lang: string; code: string; thre
       {long && <button type="button" className="pill" aria-expanded={expanded}
         onClick={() => setExpanded(!expanded)}>{expanded ? tr("收起代码") : tr("展开全部")}</button>}
       {selectionHint && <small role="status">{tr("剪贴板不可用，请手动复制")}</small>}
-      <pre className={long && !expanded ? "md-code-preview" : undefined}>
-        <code ref={content}>{code}</code>
-      </pre>
+      {chatCode ? <CollapsibleContent code longCode={code.split("\n").length > 18} reveal={revealCode}>
+        {pre}
+      </CollapsibleContent> : pre}
     </div>
   );
 }
@@ -104,7 +112,7 @@ type WikiMarkdownOptions = {
   link: (target: string, label: string) => ReactNode;
 };
 
-function renderTokens(tokens: Token[], options: { compact?: "links" | "label"; wiki?: WikiMarkdownOptions; tutorial?: TutorialMarkdown; threshold?: number } = {},
+function renderTokens(tokens: Token[], options: { compact?: "links" | "label"; wiki?: WikiMarkdownOptions; tutorial?: TutorialMarkdown; threshold?: number; chatCode?: boolean } = {},
   linkArtifacts = !options.tutorial): ReactNode[] {
   const { wiki, tutorial, threshold = tutorial?.collapsibleCodeThreshold } = options;
   let index = 0;
@@ -216,6 +224,7 @@ function renderTokens(tokens: Token[], options: { compact?: "links" | "label"; w
           <CodeBlock
             key={key}
             threshold={wiki ? 25 : threshold}
+            chatCode={options.chatCode}
             lang={token.info.trim().split(/\s+/)[0]}
             code={content.replace(/\n$/, "")}
           />,
@@ -244,12 +253,13 @@ function renderTokens(tokens: Token[], options: { compact?: "links" | "label"; w
   return read(linkArtifacts);
 }
 
-export const Markdown = memo(function Markdown({ text, compact, inline = false, tutorial, collapsibleCodeThreshold }: {
+export const Markdown = memo(function Markdown({ text, compact, inline = false, tutorial, collapsibleCodeThreshold, chatCode }: {
   text: string;
   inline?: boolean;
   compact?: "links" | "label";
   tutorial?: TutorialMarkdown;
   collapsibleCodeThreshold?: number;
+  chatCode?: boolean;
 }) {
   if (compact) return text ? <span className="md-compact">
     {renderTokens(parser.parseInline(text, {}), { compact }, false)}
@@ -259,7 +269,7 @@ export const Markdown = memo(function Markdown({ text, compact, inline = false, 
   </div> : null;
   if (inline) return /\.md\b|#wiki\/page\//i.test(text) ? renderTokens(parser.parseInline(text, {})) : text;
   return text ? (
-    <div className="md" data-neko-part="md-root">{renderTokens(parser.parse(text, {}), { threshold: collapsibleCodeThreshold })}</div>
+    <div className="md" data-neko-part="md-root">{renderTokens(parser.parse(text, {}), { threshold: collapsibleCodeThreshold, chatCode })}</div>
   ) : null;
 });
 

@@ -65,7 +65,8 @@ async function setup(t) {
               draft: `继续聊聊之前提到的这件事：${item.title}` } : { item });
           }
         }
-        if (path === "/api/messages") return send({ ...stats(), messages: [...sources, turn(40, "别忘了周日出发", { steer_status: "done", ...state.archive }), brief()] });
+        if (path === "/api/messages") return send({ ...stats(), messages: [...sources, ...(state.replyTurns || []), turn(40, "别忘了周日出发", { steer_status: "done", ...state.archive }), brief()] });
+        if (path === "/api/messages/40/report") return send(state.report);
         if (path === "/api/messages/41") return send(brief());
         const source = sources.find(item => path === `/api/messages/${item.id}`);
         if (source) return send(source);
@@ -224,19 +225,88 @@ test("chat defers pending restart", async t => {
   assert.deepEqual(errors, []);
 });
 
-test("archived chat replies expand in place with intact Markdown and ending", async t => {
+test("new and historical reports show only a preview until the report drawer opens", async t => {
   const { state, open, errors } = await setup(t);
-  const reply = "分段报告。\n\n" + "详细说明。".repeat(900) +
-    "\n\n|项目|结果|\n|---|---|\n|校验|通过|\n\n```txt\ncode-tail\n```\n\n已到正文末尾。";
-  state.archive = { reply, report_path: "message-40-report.md", report_chars: reply.length };
-  const page = await open(true, "dark");
-  const report = page.locator("#turn40 details.long-reply");
-  await report.waitFor();
-  assert.equal(await report.getAttribute("open"), null);
-  await report.getByText(/展开全文/).click();
-  assert.match(await report.locator("table").innerText(), /通过/);
-  assert.match(await report.locator("pre").innerText(), /code-tail/);
-  await report.getByText("已到正文末尾。").waitFor();
+  for (const repeat of [80, 900]) {
+    const reply = "分段报告。\n\n" + "详细说明。".repeat(repeat) +
+      "\n\n|项目|结果|\n|---|---|\n|校验|通过|\n\n```txt\ncode-tail\n```\n\n已到正文末尾。";
+    const filename = "message-40-report.md";
+    state.archive = { reply, reply_preview: "结论：测试通过。", report_path: filename, report_chars: reply.length };
+    state.report = { filename, content: reply, chars: reply.length, title: "验证报告" };
+    const page = await open(true, "dark");
+    const bubble = page.locator("#turn40 .reply-body");
+    await bubble.getByText("结论：测试通过。").waitFor();
+    assert.equal(await bubble.getByText("已到正文末尾。").count(), 0);
+    assert.equal(await bubble.locator(".content-fold-message").count(), 0);
+    await bubble.getByRole("button", { name: /阅读完整报告.*字/ }).click();
+    const report = page.getByRole("dialog", { name: "验证报告" });
+    await report.getByText("已到正文末尾。").waitFor();
+    assert.match(await report.locator("table").innerText(), /通过/);
+    assert.equal(await report.locator("pre").innerText(), "code-tail");
+    await page.keyboard.press("Escape");
+    await report.waitFor({ state: "hidden" });
+    await page.close();
+  }
   assert.equal(state.writes.length, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("chat folds medium replies and long user messages; code and tables fit at 390px", async t => {
+  const { state, open, errors } = await setup(t);
+  const code = count => Array.from({ length: count }, (_, index) => `line ${index + 1}`).join("\n");
+  const row = value => `|${Array(7).fill(value).join("|")}|`;
+  const fence = count => ["```txt", code(count), "```"].join("\n");
+  const shortReply = ["## 验证结果", fence(22), fence(13), fence(3), // 13 lines >260px with padding
+    [row("移动端宽列表头"), row("---"), row("通过")].join("\n")].join("\n\n");
+  const mediumReply = "这是较长的 Markdown 正文。\n\n".repeat(120) + "## 回复结尾";
+  const userEnd = "用户消息结尾。";
+  const userText = ("这是一段由用户发送的长消息。\n").repeat(60).slice(0, 900 - userEnd.length) + userEnd;
+  state.replyTurns = [turn(38, "请看代码和表格", { reply: shortReply }), turn(39, userText, { reply: mediumReply })];
+
+  async function checkFold(fold, label, height, endText) {
+    const toggle = fold.getByRole("button", { name: label, exact: true });
+    const viewport = fold.locator(".content-fold-viewport").first();
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await toggle.getAttribute("aria-controls"), await viewport.getAttribute("id"));
+    assert.equal((await viewport.boundingBox()).height, height);
+    assert.notEqual(await viewport.evaluate(el => getComputedStyle(el).maskImage), "none");
+    await toggle.click();
+    const collapse = fold.getByRole("button", { name: /^(收起|收起代码)$/ });
+    assert.equal(await collapse.getAttribute("aria-expanded"), "true");
+    assert.ok((await viewport.boundingBox()).height > height);
+    assert.match(await viewport.textContent(), endText);
+    await collapse.click();
+    assert.equal((await viewport.boundingBox()).height, height);
+    assert.ok(await toggle.evaluate(el => el === document.activeElement));
+  }
+
+  for (const phone of [true, false]) for (const theme of ["light", "dark"]) {
+    const page = await open(phone, theme);
+    assert.equal(await page.locator("html").getAttribute("data-resolved-theme"), theme);
+    const short = page.locator("#turn38 .reply-body");
+    assert.equal(await short.locator(".content-fold-message").count(), 0);
+    await short.getByRole("heading", { name: "验证结果" }).waitFor();
+    const blocks = short.locator(".content-fold-code");
+    await checkFold(blocks.nth(0), "展开全部", 240, /line 22$/);
+    await checkFold(blocks.nth(1), "展开全部", 240, /line 13$/);
+    assert.equal(await blocks.nth(2).getByRole("button").count(), 0);
+    await fits(short);
+    const table = short.locator(".md-table-wrap");
+    if (phone) assert.ok(await table.evaluate(el => el.scrollWidth > el.clientWidth));
+    await short.locator(".md-code").first().scrollIntoViewIfNeeded();
+    await shot(page, `reply-code-${phone ? 390 : 1440}-${theme}`);
+
+    const medium = page.locator("#turn39 .reply-body .content-fold-message");
+    const user = page.locator("#turn39 .mine .content-fold-message");
+    await checkFold(user, "展开全文", phone ? 380 : 440, /用户消息结尾。$/);
+    await checkFold(medium, "展开全文", phone ? 380 : 440, /回复结尾$/);
+    if (process.env.BATCH_D_SCREENSHOTS) {
+      await medium.locator(".content-fold-toggle").evaluate(el => el.scrollIntoView({ block: "center" }));
+    }
+    await shot(page, `reply-medium-${phone ? 390 : 1440}-${theme}`);
+    assert.equal(await page.locator("#turn39 .subtask-report-chip").count(), 0);
+    await page.close();
+  }
   assert.deepEqual(errors, []);
 });

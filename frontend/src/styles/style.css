@@ -1824,7 +1824,6 @@ details a {
 }
 
 /* ─── Tool Call Micro-Capsule & Subtask Callbacks ─── */
-.long-reply > summary { cursor: pointer; overflow-wrap: anywhere; }
 .reply-body {
   position: relative;
   flex: 1;
@@ -2079,6 +2078,38 @@ details a {
 }
 .thinking-text {
   color: var(--text-tertiary);
+}
+
+/* In-bubble reading controls */
+.content-fold { min-width: 0; }
+.content-fold-inner { display: flow-root; }
+.content-fold-message { --content-fold-height: 440px; }
+.content-fold-code { --content-fold-height: 240px; }
+.content-fold-code pre { white-space: pre; }
+.content-fold-viewport[data-collapsed="true"] {
+  max-height: var(--content-fold-height);
+  overflow: clip;
+}
+.content-fold-viewport[data-fade="true"] {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
+}
+.content-fold-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  margin-block: 2px;
+  padding: 3px 8px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.content-fold-toggle:hover { background: var(--bg-hover); color: var(--text-primary); }
+.content-fold-toggle svg { width: 14px; height: 14px; }
+.content-fold-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+@media (max-width: 600px) {
+  .content-fold-message { --content-fold-height: 380px; }
+  .content-fold-toggle { min-height: 44px; }
 }
 
 /* Markdown */

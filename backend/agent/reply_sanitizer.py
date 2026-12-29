@@ -7,20 +7,23 @@ import re
 import stat
 from pathlib import Path
 
-from backend.core import config, storage
+from backend.core import config, i18n, storage
 from backend.runtime.step_summary import redact_sensitive
 
 MAX_MAIN_REPORT_BYTES = 512 * 1024
-MAIN_CHAT_REPORT_LIMIT = 400
-MAIN_CHAT_HEADING_REPORT_LIMIT = 350
+MAIN_CHAT_REPORT_LIMIT = 3000
 CHAT_REPORT_PREVIEW_LIMIT = 250
-MAIN_CHAT_SUMMARY_LIMIT = 560
 
 _CODE_FENCE_RE = re.compile(
     r"(?m)^[ \t]*(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n"
     r"[\s\S]*?(?:^[ \t]*(?P=fence)(?P=marker)*[ \t]*$|\Z)"
 )
 _LIST_ITEM_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
+_PREVIEW_HEADING_RE = re.compile(r"^#{1,6}(?:\s|$)|^\*\*\S.*?\*\*[：:]?$|[：:]$")
+_SUMMARY_TITLE_RE = re.compile(
+    r"(?:核心结论摘要|结论摘要|结论|摘要|执行摘要|概要|(?:executive )?summary|conclusion|bottom line)",
+    re.IGNORECASE,
+)
 _SENTENCE_END_RE = re.compile(r"(?:[。！？]|(?<!\d)[.!?](?=\s|$))(?:[”’」』）)\]]*)")
 
 # Unmistakable internal-monologue cues (used to validate mid-stream handoff pivots).
@@ -279,98 +282,27 @@ def sanitize_reply(text: str | None) -> str:
 
 def should_archive_main_reply(text: str | None) -> bool:
     """Return True when a main-chat reply is long enough to archive to memory/reports/."""
-    body = (text or "").strip()
-    if not body:
-        return False
-    if len(body) > MAIN_CHAT_REPORT_LIMIT:
-        return True
-    heading_count = len(re.findall(r"(?m)^#{2,3}\s+", body))
-    if len(body) > MAIN_CHAT_HEADING_REPORT_LIMIT and heading_count >= 3:
-        return True
-    return False
+    return len((text or "").strip()) > MAIN_CHAT_REPORT_LIMIT
 
 
-def _trim_sentence_boundary(text: str, limit: int) -> str:
-    clean = " ".join(text.split()).strip()
-    if len(clean) <= limit:
-        return clean
-    # Sentence and clause cuts cannot land inside inline code or an HTML tag.
-    boundaries = re.sub(r"`+[^`]+?`+|<[^>]*>", lambda m: " " * len(m[0]), clean)
-    window = boundaries[:limit]
-    matches = list(_SENTENCE_END_RE.finditer(window))
-    if matches:
-        return clean[: matches[-1].end()].strip()
-    # Try clause boundary (semicolon/comma) only if sentence boundary isn't available within limit
-    for punct in ("；", ";", "，", ","):
-        idx = window.rfind(punct)
-        if idx >= limit // 2:
-            return clean[:idx].rstrip("，,；;：:") + "。"
-    after = _SENTENCE_END_RE.search(boundaries, pos=limit)
-    if after and after.end() <= int(limit * 1.45):
-        return clean[: after.end()].strip()
-    return ""
+def _is_preview_heading(line: str) -> bool:
+    return bool(_PREVIEW_HEADING_RE.search(_LIST_ITEM_RE.sub("", line.strip())))
 
 
-def _split_summary_units(body: str) -> list[tuple[str, str]]:
-    paragraphs = [part.strip() for part in re.split(r"\n\s*\n", body) if part.strip()]
-    units: list[tuple[str, str]] = []
-    for p_idx, para in enumerate(paragraphs):
-        lines = [line.rstrip() for line in para.splitlines() if line.strip()]
-        if lines and _LIST_ITEM_RE.match(lines[0].lstrip()):
-            items: list[str] = []
-            for line in lines:
-                if _LIST_ITEM_RE.match(line.lstrip()) or not items:
-                    items.append(line.strip())
-                else:
-                    items[-1] = f"{items[-1]}\n{line.strip()}"
-            for i_idx, item in enumerate(items):
-                sep = "\n\n" if p_idx > 0 and i_idx == 0 else ("\n" if i_idx > 0 else "")
-                units.append((sep, item))
-        else:
-            units.append(("\n\n" if p_idx > 0 else "", para))
-    return units
-
-
-def _trim_units(body: str, limit: int) -> str:
-    body = body.strip()
-    if len(body) <= limit:
-        return body
-    units = _split_summary_units(body)
-    if not units:
-        return "完整回复已保存为 Markdown 报告，点击下方卡片查看全文。"
-    selected: list[str] = []
-    total = 0
-    for sep, unit in units:
-        addition = (sep if selected else "") + unit
-        if total + len(addition) <= limit:
-            selected.append(addition)
-            total += len(addition)
-        else:
-            if selected and selected[-1].rstrip().endswith((":", "：")):
-                rem = limit - total - len(sep)
-                if rem >= 30:
-                    tail = _trim_sentence_boundary(unit, rem)
-                    if tail and len(tail) <= rem:
-                        selected.append(sep + tail)
-            break
-    if selected:
-        out = "".join(selected).strip()
-        if out.endswith((":", "：")):
-            # Avoid leaving a dangling colon heading without an item
-            parts = out.rsplit("\n", 1)
-            if len(parts) == 2 and parts[0].strip():
-                out = parts[0].strip()
-        return out
-    first = _trim_sentence_boundary(units[0][1], limit)
-    return first if first and len(first) <= limit else "完整回复已保存为 Markdown 报告，点击下方卡片查看全文。"
-
-
-def _clean_heading_title(raw: str) -> str:
-    title = re.sub(r"^#{1,4}\s+", "", raw.strip())
-    title = re.sub(r"^\*+|\*+$", "", title).strip()
-    title = re.sub(r"^[一二三四五六七八九十]+[、.．]\s*", "", title)
-    title = re.sub(r"^\d+[、.．)](?!\d)\s*", "", title)
-    return title.strip("：: ")
+def _preview_blocks(body: str) -> list[tuple[str, str, bool]]:
+    """Split at headings, paragraphs and list items, preserving Markdown separators."""
+    blocks: list[tuple[str, list[str], bool]] = []
+    blank = True
+    for line in body.splitlines():
+        if not line.strip():
+            blank = True
+            continue
+        heading = _is_preview_heading(line)
+        if blank or heading or blocks[-1][2] or _LIST_ITEM_RE.match(line.lstrip()):
+            blocks.append(("\n\n" if blank else "\n", [], heading))
+        blocks[-1][1].append(line.rstrip())
+        blank = False
+    return [(sep, "\n".join(lines), heading) for sep, lines, heading in blocks]
 
 
 def _summary_prose(markdown: str) -> str:
@@ -389,119 +321,64 @@ def _summary_prose(markdown: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _extract_section_takeaway(section_body: str, budget: int) -> str:
-    """Extract crisp, complete-sentence highlights from a Markdown section."""
-    lines = [line.strip() for line in section_body.splitlines() if line.strip()]
-    if not lines:
+def _sentence_prefix(text: str, limit: int) -> str:
+    # Don't slice through inline Markdown or cut a structural block mid-item.
+    if re.search(r"[`*_~\[\]<>|\\]|(?m:^\s*(?:>|[-+] |\d+[.)] ))", text):
         return ""
-    # Prefer top-level numbered bold items (e.g. **1. 顶配上限队：`...`** or 1. **通用首选：`...`**)
-    # over nested explanation bullets (e.g. - **琉音**是...).
-    numbered_highlights: list[str] = []
-    bullet_highlights: list[str] = []
-    for line in lines:
-        m_num = re.match(
-            r"^(?:\d+[.、)]\s+\*\*([^*]{2,72})\*\*|\*\*\d+[.、)]\s*([^*]{2,72})\*\*)[：:\s]*(.*)$",
-            line,
-        )
-        if m_num:
-            head = (m_num.group(1) or m_num.group(2) or "").strip().rstrip("：:")
-            if head and head not in numbered_highlights:
-                numbered_highlights.append(head)
-            continue
-        m_bul = re.match(r"^[-*+]\s+\*\*([^*]{2,48})\*\*[：:\s]*(.*)$", line)
-        if m_bul:
-            head = m_bul.group(1).strip().rstrip("：:")
-            if head and head not in bullet_highlights:
-                bullet_highlights.append(head)
-    highlights = (numbered_highlights or bullet_highlights)[:4]
-    if highlights:
-        joined = "；".join(highlights) + "。"
-        if len(joined) <= budget:
-            return joined
-        # Fit as many complete highlights as possible
-        kept: list[str] = []
-        for h in highlights:
-            cand = "；".join([*kept, h]) + "。"
-            if len(cand) <= budget:
-                kept.append(h)
-            else:
-                break
-        if kept:
-            return "；".join(kept) + "。"
-
-    # Fallback: first non-code paragraph/list line at sentence boundary
-    for line in lines:
-        if line.startswith("|"):
-            continue
-        cleaned = _LIST_ITEM_RE.sub("", line).strip()
-        if cleaned and not cleaned.endswith((":", "：")):
-            takeaway = _trim_sentence_boundary(cleaned, budget)
-            if takeaway:
-                return takeaway
-    return ""
+    end = 0
+    for match in _SENTENCE_END_RE.finditer(text):
+        if match.end() > limit:
+            break
+        end = match.end()
+    return text[:end].rstrip()
 
 
-def summarize_main_reply(text: str, limit: int = MAIN_CHAT_SUMMARY_LIMIT) -> str:
-    """Build a structured, complete-sentence concise summary for an archived main-chat reply."""
+def summarize_main_reply(
+    text: str | None, limit: int = CHAT_REPORT_PREVIEW_LIMIT, *, language: str = i18n.DEFAULT_LANGUAGE,
+) -> str:
+    """Prefer a lead/summary; otherwise fit whole heading + first-body groups."""
     body = _summary_prose(text or "")
-    if not body:
-        return "完整回复已保存为 Markdown 报告，点击下方卡片查看全文。"
+    blocks = _preview_blocks(body)
+    omitted = body != (text or "").strip()
+    note = i18n.t("chat.report_preview_more", language)
+    budget = limit - len(note) - 2  # reserve a paragraph break and a clear ending
 
-    # 1. Respect explicit summary heading if present
-    explicit = re.search(
-        r"(?ims)^#{1,3}\s*(?:核心结论摘要|结论摘要|摘要|执行摘要|概要)\s*$\n(.*?)(?=^#{1,3}\s|\Z)",
-        body,
-    )
-    if explicit:
-        sec = explicit.group(1).strip()
-        if sec:
-            return _trim_units(sec, limit)
+    for index, (_, block, heading) in enumerate(blocks[:-1]):
+        title = _LIST_ITEM_RE.sub("", block.strip()).strip("# *：:")
+        if heading and _SUMMARY_TITLE_RE.fullmatch(title) and not blocks[index + 1][2]:
+            omitted = omitted or index != 0 or index + 2 < len(blocks)
+            blocks = [blocks[index + 1]]
+            break
+    else:
+        if len(blocks) > 1 and not blocks[0][2]:
+            lead = blocks[0][1]
+            # A prose introduction is more useful than a list of section labels.
+            if not (lead.startswith(("|", ">")) or _LIST_ITEM_RE.match(lead)) and (
+                len(lead) <= budget or _sentence_prefix(lead, budget)
+            ):
+                omitted = True
+                blocks = blocks[:1]
 
-    # 2. Structured Markdown with ## / ### sections (or standalone **1. ...** section titles)
-    heading_matches = list(re.finditer(r"(?m)^#{2,3}\s+(.+)$", body))
-    if len(heading_matches) < 2:
-        bold_sections = list(re.finditer(r"(?m)^\*\*\d+[.、]\s*([^\n*]{2,40})\*\*\s*$", body))
-        if len(bold_sections) >= 2:
-            heading_matches = bold_sections
-    if heading_matches:
-        parts: list[str] = []
-        lead_raw = body[: heading_matches[0].start()].strip()
-        lead_raw = re.sub(r"(?m)^#\s+[^\n]+\n*", "", lead_raw).strip()
-        if lead_raw:
-            first_para = re.split(r"\n\s*\n", lead_raw, maxsplit=1)[0].strip()
-            lead = _trim_sentence_boundary(first_para, 170)
-            if lead:
-                parts.append(lead)
+    groups: list[tuple[str, str]] = []
+    pending: list[str] = []
+    for sep, block, heading in blocks:
+        pending.extend((sep, block))
+        if not heading:
+            groups.append((pending[0], "".join(pending[1:])))
+            pending.clear()
+    full = "".join(sep + group for sep, group in groups).strip()
+    if full and not (omitted or pending) and len(full) <= limit:
+        return full
 
-        bullets: list[str] = []
-        used = sum(len(p) for p in parts)
-        for idx, match in enumerate(heading_matches[:5]):
-            title = _clean_heading_title(match.group(1))
-            if not title:
-                continue
-            start = match.end()
-            end = heading_matches[idx + 1].start() if idx + 1 < len(heading_matches) else len(body)
-            sec_body = body[start:end].strip()
-            remaining = limit - used - (len("\n\n") if parts else 0) - len(bullets) - len(title) - 10
-            if remaining < 24:
-                break
-            takeaway = _extract_section_takeaway(sec_body, min(180, remaining))
-            bullet = f"- **{title}**：{takeaway}" if takeaway else f"- **{title}**"
-            addition_len = len(bullet) + (1 if bullets else (2 if parts else 0))
-            if used + addition_len <= limit:
-                bullets.append(bullet)
-                used += addition_len
-            else:
-                break
-
-        if bullets:
-            parts.append("\n".join(bullets))
-        if parts:
-            return "\n\n".join(parts).strip()
-
-    # 3. Fallback: boundary-safe paragraph/item/sentence summary (never truncates mid-sentence or adds …)
-    plain = re.sub(r"(?m)^#{1,3}\s+[^\n]+\n*", "", body).strip()
-    return _trim_units(plain or body, limit)
+    preview = ""
+    for sep, group in groups:
+        addition = (sep if preview else "") + group
+        if len(preview) + len(addition) > budget:
+            break
+        preview += addition
+    if not preview and blocks and not blocks[0][2] and budget > 0:
+        preview = _sentence_prefix(blocks[0][1], budget)
+    return f"{preview}\n\n{note}" if preview else (note if len(note) <= limit else "…" if limit > 0 else "")
 
 
 def reports_dir() -> Path:

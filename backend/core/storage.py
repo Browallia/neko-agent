@@ -1699,7 +1699,7 @@ def _hydrate_continuations(db, turns, placeholders, ids):
 
 
 def hydrate_turns(db, rows):
-    from backend.core import attention
+    from backend.core import attention, i18n
     from backend.knowledge.mentions import stored_refs
     from backend.runtime import pipeline
 
@@ -1932,6 +1932,7 @@ def hydrate_turns(db, rows):
                 or sec.get("items")
                 or sec.get("curation")
             ]
+    preview_language = None
     for t in turns:
         if attention.is_followup_record(t.get("content"), t.get("system_record")):
             t["attention_cards"] = attention.display_cards(t["content"])
@@ -1943,13 +1944,13 @@ def hydrate_turns(db, rows):
         t.update(attachment=first.get("name"), mime=first.get("mime"), attachments=attachments)
         if t.get("callback_subtask_id") and t.get("report_path") == "":
             t["report_path"] = None
-        elif not t.get("callback_subtask_id") and t.get("report_path") and t.get("reply"):
-            from backend.agent.reply_sanitizer import (
-                CHAT_REPORT_PREVIEW_LIMIT,
-                summarize_main_reply,
-            )
+        elif not t.get("callback_subtask_id") and t.get("report_path") and not t.get("reply_preview"):
+            from backend.agent.reply_sanitizer import summarize_main_reply
 
-            t["reply_preview"] = summarize_main_reply(t["reply"], limit=CHAT_REPORT_PREVIEW_LIMIT)
+            # Historical reports keep their drawer even if they are now below the auto-archive threshold.
+            if preview_language is None:
+                preview_language = i18n.ui_locale(db)
+            t["reply_preview"] = summarize_main_reply(t.get("reply"), language=preview_language)
         if t.get("guardian"):
             t["guardian"] = json.loads(t["guardian"])
         if t.get("topic"):

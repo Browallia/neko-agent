@@ -157,6 +157,7 @@ import { MemorySetting } from "./components/memory-setting";
 import { MemoryRefsCapsule } from "./components/memory-refs";
 import type { MemoryNotice } from "./lib/memory-trust";
 import { Markdown } from "./components/markdown";
+import { ChatMarkdown } from "./components/chat-markdown";
 import { OpenMarkdownArtifact } from "./components/artifact-links";
 import { MarkdownArtifactPreview, type MarkdownArtifact } from "./components/markdown-artifact-preview";
 import { ApprovalCard } from "./components/approval-card";
@@ -3636,7 +3637,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         tc.ok !== false
                       ),
                   );
-                  const reply = isSummary ? t.reply : t.reply_preview || t.reply;
+                  const preview = !isSummary && t.report_path ? t.reply_preview : undefined;
+                  const reply = preview || t.reply;
+                  const inlineTask = isInlineOnlySubtask ? turnSubtasks[0] : undefined;
+                  const inlineReply = preview || (inlineTask?.status === "done" && inlineTask.result
+                    ? (inlineTask.report_path ? t.reply : inlineTask.result) : "");
 
                   return (
                     <article
@@ -3659,7 +3664,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           <div className="mine" data-neko-part="bubble-user">
                             <MentionLabels items={t.mentions} onOpen={openSearchItem} />
                             <QuoteBlock value={t} />
-                            <Markdown text={t.content} inline />
+                            <ChatMarkdown text={t.content} user />
                             <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                             {t.steer_status === "queued" && (
                               <small className="chat-queue-label">{tr("排队中")}</small>
@@ -3681,10 +3686,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {isInlineOnlySubtask ? (
                             <>
                               <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
-                              {turnSubtasks[0].status === "done" &&
-                                turnSubtasks[0].result && (
-                                  <Markdown text={turnSubtasks[0].report_path ? t.reply : turnSubtasks[0].result} />
-                                )}
+                              {inlineReply && <ChatMarkdown text={inlineReply} preview={!!preview} />}
                             </>
                           ) : (
                             <>
@@ -3693,11 +3695,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
                                   {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                 </CatThinking>
-                              ) : !isSummary && !t.reply_preview && reply.length > 4000 && t.report_path ? (
-                                <details className="long-reply"><summary>{excerpt(reply, 160)} · {tr("展开全文")}</summary>
-                                  <Markdown text={reply} /></details>
                               ) : reply ? (
-                                <Markdown text={reply} />
+                                <ChatMarkdown text={reply} preview={!!preview} />
                               ) : t.decision || t.reply_media?.length ? null : (
                                 tr("回复已中断")
                               )}

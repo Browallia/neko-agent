@@ -351,11 +351,45 @@ def test_research_draft_is_removed_without_changing_technical_discussion():
     assert reply_sanitizer.sanitize_reply(technical_answer) == technical_answer
 
 
-def test_summary_uses_prose_after_json_and_keeps_only_heading_for_code_only_section():
+def test_summary_prefers_intro_and_omits_code_and_heading_only_sections():
     summary = reply_sanitizer.summarize_main_reply(_RESEARCH_ANSWER)
-    assert "- **`/manifest.webmanifest` 核心配置**：安装后以独立窗口打开。" in summary
-    assert summary.endswith("- **HTML 示例**")
-    assert not any(fragment in summary for fragment in ('{', '}', '"display"', '<div', '伪标题'))
+    assert summary == "示例项目通过 Web App Manifest 提供网页安装入口。\n\n其余内容见完整报告。"
+    code_only = "### HTML 示例\n~~~html\n<div>\n### 围栏中的伪标题\n</div>\n~~~"
+    assert reply_sanitizer.summarize_main_reply(code_only) == "其余内容见完整报告。"
+
+
+def test_preview_prefers_explicit_summary_over_introduction():
+    report = "Some background.\n\n# Executive summary\n\nThe release is ready.\n\n# Details\n" + "x" * 3000
+    assert reply_sanitizer.summarize_main_reply(report, language="en") == (
+        "The release is ready.\n\nSee the full report for more."
+    )
+
+
+@pytest.mark.parametrize("heading", ["# 水位判定", "## 水位判定", "**水位判定**", "1. **水位判定**", "水位判定：", "Watermark:"])
+@pytest.mark.parametrize("sep", ["\n", "\n\n"])
+def test_preview_rolls_back_heading_with_first_body_item(heading, sep):
+    first = "## 当前状态\n运行正常。"
+    item = "- 超出预算的完整正文，不应该被切成半句。" * 20
+    body = f"{first}\n\n{heading}{sep}{item}"
+    preview = reply_sanitizer.summarize_main_reply(body, limit=96)
+    assert preview == f"{first}\n\n其余内容见完整报告。"
+    assert reply_sanitizer.summarize_main_reply(f"{heading}{sep}{item}", limit=96) == "其余内容见完整报告。"
+    assert reply_sanitizer.summarize_main_reply(f"{heading}{sep}- 运行正常。") == f"{heading}{sep}- 运行正常。"
+    assert reply_sanitizer.summarize_main_reply(f"{first}\n\n{heading}") == preview
+
+
+def test_preview_falls_back_to_complete_sentence_within_budget():
+    lead = "压缩前会检查当前水位。"
+    assert reply_sanitizer.summarize_main_reply(lead + "后续" * 150, limit=40) == (
+        f"{lead}\n\n其余内容见完整报告。"
+    )
+
+
+@pytest.mark.parametrize("size", [1500, 1501, 3000, 3001])
+def test_auto_archive_uses_strict_3000_character_threshold(size):
+    headings = "## 一\n段落\n## 二\n段落\n## 三\n段落\n"
+    body = headings + "字" * (size - len(headings))
+    assert reply_sanitizer.should_archive_main_reply(body) == (size > 3000)
 
 
 @pytest.mark.parametrize("has_final", [True, False])
@@ -556,11 +590,13 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_preserves_markdown(
     assert client.get(url, headers=headers).status_code == 404
 
 
-def test_main_chat_short_reply_is_not_archived(monkeypatch, tmp_path):
+@pytest.mark.parametrize("size", [22, 1500, 1501, 3000])
+def test_main_chat_reply_up_to_3000_is_sent_and_stored_without_report(monkeypatch, tmp_path, size):
     root = _init_env(monkeypatch, tmp_path, token="short-token")
 
+    text = ("## 核对结果\n\n" + "无待办。" * size)[:size]
+
     def fake_short(turn, prompt):
-        text = "已经帮你核对完毕，今天暂无到期待办。"
         yield {"delta": text}
         yield {"finish": {"reply": text, "tool_calls": [], "subtasks": [], "decision": None}}
 
@@ -583,8 +619,40 @@ def test_main_chat_short_reply_is_not_archived(monkeypatch, tmp_path):
         if ln.startswith("data: ") and json.loads(ln[6:]).get("done")
     ][-1]
     assert done_turn["report_path"] is None
-    assert done_turn["reply"] == "已经帮你核对完毕，今天暂无到期待办。"
+    assert "reply_preview" not in done_turn
+    assert done_turn["reply"] == text
+    assert [frame["delta"] for line in res.text.splitlines() if line.startswith("data: ")
+            if "delta" in (frame := json.loads(line[6:]))] == [text]
+    with storage.database() as db:
+        stored = storage.fetch_turn(db, done_turn["id"])
+    assert stored["reply"] == text and not stored["report_path"] and "reply_preview" not in stored
     assert not (root / "memory" / "reports").exists()
+
+
+@pytest.mark.parametrize("with_preview", [False, True])
+def test_historical_short_report_keeps_its_preview_and_download(monkeypatch, tmp_path, with_preview):
+    _init_env(monkeypatch, tmp_path, token="history-token")
+    reply = "结论已经确认。\n\n## 完整分析\n\n" + "后续分析内容。" * 80
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES('work',?,?,?,0)",
+            ("历史问题", reply, "2026-12-17"),
+        ).lastrowid
+        path = reply_sanitizer.save_main_report(mid, reply)
+        db.execute("UPDATE messages SET report_path=?, report_chars=? WHERE id=?", (path, len(reply), mid))
+        if with_preview:
+            row = dict(db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone())
+            row["reply_preview"] = "已有的预览。"
+            turn = storage.hydrate_turns(db, [row])[0]
+        else:
+            turn = storage.fetch_turn(db, mid)
+    assert turn["report_path"] == path
+    assert turn["reply"] == reply
+    assert turn["reply_preview"] == ("已有的预览。" if with_preview else reply_sanitizer.summarize_main_reply(reply))
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
+    response = client.get(f"/api/messages/{mid}/report", headers={"Authorization": "Bearer history-token"})
+    assert response.status_code == 200
+    assert response.json()["content"] == reply
 
 
 # ---------------------------------------------------------------------------
@@ -862,11 +930,3 @@ def test_repaired_closeout_resets_risk_without_losing_chronological_evidence():
     assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == "done"
     assert not closeout.verification_failed(merged)
     assert closeout.verification_failed(closeout.merge_closeouts([failure, repair, failure]))
-
-
-def test_main_report_thresholds_keep_short_markdown_but_archive_details():
-    headings = "## A\n## B\n## C\n"
-    assert not reply_sanitizer.should_archive_main_reply((headings + "正文" * 150)[:250])
-    assert reply_sanitizer.should_archive_main_reply((headings + "正文" * 200)[:375])
-    assert not reply_sanitizer.should_archive_main_reply("文" * 400)
-    assert reply_sanitizer.should_archive_main_reply("文" * 500)
