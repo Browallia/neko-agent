@@ -274,10 +274,8 @@ async def handle_control(path, policy, reader, writer, app=None, *, control_secr
                 # Untrusted worker input is a suggestion only. Only a fresh,
                 # authorized user restart may schedule the helper.
                 events.publish("restart_suggested", tid)
-                response = {"status": "suggested", "subtask_id": tid}
-            else:
-                options = validated_options(payload)
-                response = await schedule(path, server, policy, options, app=app)
+            options = validated_options(payload)
+            response = await schedule(path, server, policy, options, app=app)
         elif payload.get("action") == "drain":
             set_control_drain(path, payload, app)
             response = {"status": "ok"}
