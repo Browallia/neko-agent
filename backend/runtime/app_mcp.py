@@ -574,6 +574,7 @@ def execute_mcp_call(
         reply = _plugin_rpc({
             "operation": "main_task", "name": name, "arguments": args,
             "call_id": f"{epoch}:{call_id}" if event_mode else call_id,
+            **({"request_id": call_id} if event_mode and name == "present_options" else {}),
             "message_id": turn.get("id"), "known_tasks": sorted(turn.get("_known_tasks", ())),
         }, timeout=660)
         if not isinstance((reply or {}).get("result"), dict):
@@ -625,15 +626,19 @@ def execute_mcp_call(
         **({"wiki_page": wiki_page} if wiki_page else {}),
         **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
     }
-    if name == "present_options" and not event_mode:
-        if ok and decision_card:
+    if name == "present_options":
+        if event_mode:
+            # Only the host can commit a card on the scoped event grant.
+            if ok and result_obj.get("delivered") is True:
+                return result_obj
+        elif ok and decision_card:
             result_obj = delivery.deliver(
                 turn.get("id"), decision_card, body_text,
                 write_event=lambda mid: _write_delivery_event(events_file, record, mid),
             )
             if result_obj["ok"]:
                 return result_obj
-        if not ok or not decision_card:
+        if "delivered" not in result_obj:
             telemetry.record_event("card_validation_failed")
         result_obj = delivery.failure(str(result_obj.get("error") or "未生成有效选项卡"))
         record.update(ok=False, summary=result_obj["error"], decision=None, body="")

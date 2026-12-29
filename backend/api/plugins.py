@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import http.client
 import os
+import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -532,11 +533,12 @@ async def webhook(plugin_id: str, endpoint: str, request: Request):
 
 @router.post(INTERNAL_PLUGIN_PATH)
 async def internal_mcp(request: Request):
+    from backend.agent import delivery, reply_sanitizer
     from backend.agent.tools import GLOBAL_TASK_TOOLS, execute_tool
     from backend.core import event_analysis, storage
     from backend.knowledge import skills
     from backend.runtime.adapters.process import wait_or_cancel
-    from backend.runtime.app_mcp import lookup_grant, worker_tool
+    from backend.runtime.app_mcp import _write_delivery_event, lookup_grant, worker_tool
     from backend.safety.broker import get_approval_broker
     from backend.safety.policy import SafetyContext, safety_context
 
@@ -558,6 +560,7 @@ async def internal_mcp(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "无效的 MCP 请求")
     operation = body.get("operation")
+    request_id = body.get("request_id")
     event_grant = grant is not None and provided.startswith("event:")
     if event_grant:
         ctx, _ = grant
@@ -565,6 +568,8 @@ async def internal_mcp(request: Request):
         if (operation != "main_task" or body.get("message_id") != ctx["turn"]["id"]
                 or not isinstance(name, str) or name not in ctx["event_tools"]):
             raise HTTPException(403, "事件工具未授权")
+        if name == "present_options" and not isinstance(request_id, str):
+            raise HTTPException(400, "无效的 MCP 调用 ID")
     elif grant is not None:
         turn, lead = grant
         if grant is not lookup_grant(provided):
@@ -623,9 +628,34 @@ async def internal_mcp(request: Request):
             "_known_tasks": set(known),
             **({"_plugin_event": True} if plugin_event else {}),
         }
-        with safety_context(execution.safety):
-            _, result, summary, subtask = await asyncio.to_thread(execute_tool, name, args, turn)
-        return {"result": result, "summary": summary, "subtask": subtask}
+
+        if event_grant and name == "present_options":
+            args = redact_data(args)
+
+        def run_tool():
+            started = time.monotonic()
+            with safety_context(execution.safety):
+                ok, result, summary, subtask = execute_tool(name, args, turn)
+            if event_grant and name == "present_options" and ok and (card := result.get("decision")):
+                body = reply_sanitizer.sanitize_reply(result.get("body") or result.get("lead") or "")
+                record = {
+                    "id": request_id, "kind": "tool", "name": name, "arguments": args,
+                    "ok": True, "summary": summary, "decision": card, "body": body,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                }
+
+                def write_event(mid):
+                    if (execution.cancel_token.is_cancelled or grant is not lookup_grant(provided)
+                            or execution is not getattr(request.app.state, "chat_execution", None)):
+                        raise ValueError("事件工具授权已失效")
+                    _write_delivery_event(ctx.get("events_file", ""), record, mid)
+
+                result = delivery.deliver(turn["id"], card, body, write_event=write_event)
+                if not result["ok"]:
+                    summary = result["error"]
+            return {"result": result, "summary": summary, "subtask": subtask}
+
+        return await asyncio.to_thread(run_tool)
     if operation == "routing_snapshot":
         return runtime_registry.routing_snapshot()
     if operation == "read_skill":

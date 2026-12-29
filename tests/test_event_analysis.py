@@ -7,8 +7,13 @@ from types import SimpleNamespace
 import pytest
 
 from backend import app as web
-from backend.core import attention, config, event_analysis, storage
+from backend.core import attention, config, event_analysis, storage, telemetry
 from backend.plugins import manager
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
 
 
 @pytest.fixture
@@ -45,7 +50,7 @@ async def drain(app):
                 if event["type"] == "chat_started":
                     assert "_batch_prompt" not in event["turn"] and not event["turn"]["content"]
                 if event["type"] == "chat_done":
-                    break
+                    return event["turn"]
     finally:
         web.events.unsubscribe(entry)
         worker.cancel()
@@ -513,6 +518,7 @@ def test_event_mcp_catalog_and_dispatch_are_closed(source, monkeypatch):
     dispatch = tools["dispatch_subtask"]
     assert dispatch["properties"]["task_mode"]["enum"] == ["review", "research"]
     assert dispatch["additionalProperties"] is False and "workdir" not in dispatch["properties"]
+    assert "supersedes" not in tools["present_options"]["properties"]
 
     calls = []
 
@@ -523,7 +529,8 @@ def test_event_mcp_catalog_and_dispatch_are_closed(source, monkeypatch):
     monkeypatch.setattr(app_mcp, "_plugin_rpc", rpc)
     for name, args in [("invoke_app_tool", {"name": "dispatch_subtask"}), ("search_tools", {}),
                        ("read_skill", {}), ("dispatch_subtask", {"task_mode": "execute"}),
-                       ("dispatch_subtask", {"task_mode": "review", "workdir": "/tmp"})]:
+                       ("dispatch_subtask", {"task_mode": "review", "workdir": "/tmp"}),
+                       ("present_options", {"supersedes": "existing-card"})]:
         assert not app_mcp.execute_mcp_call(name, args, ctx)["ok"]
     assert not calls
     assert app_mcp.execute_mcp_call("dispatch_subtask", {"task_mode": "review", "prompt": "review"}, ctx)["ok"]
@@ -568,6 +575,8 @@ async def test_main_task_rpc_uses_host_event_kind(source, monkeypatch):
                        {"message_id": normal}):
             with pytest.raises(HTTPException, match="403"):
                 await invoke(grant, **fields)
+        assert (await invoke(grant, name="present_options", arguments={"supersedes": "existing-card"},
+                             request_id="card"))["result"]["safety_denied"]
     with pytest.raises(HTTPException, match="403"):
         await invoke(grant)
 
@@ -698,7 +707,8 @@ async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, mo
 
 
 @pytest.mark.anyio
-async def test_cli_event_scheduler_dispatches_without_user_click(source, monkeypatch):
+@pytest.mark.parametrize("action", ["dispatch", "decision", "delivery_failure"])
+async def test_cli_event_scheduler_delivers_tool_results(source, monkeypatch, action):
     from pathlib import Path
 
     from backend.agent import cli_chat
@@ -712,10 +722,29 @@ async def test_cli_event_scheduler_dispatches_without_user_click(source, monkeyp
     monkeypatch.setattr(web, "offline", lambda provider: False)
     monkeypatch.setattr(web, "chat_meta", lambda provider: web.QueuedMeta(provider, "test", False, None))
     monkeypatch.setattr(subtasks, "resolve_route", lambda *args, **kwargs: ("deepseek", "test", None))
+    monkeypatch.setattr(web.agent, "recover_decision", lambda *args, **kwargs: None)
+
+    if action == "delivery_failure":
+        from backend.agent import delivery
+
+        def fail_event(*args):
+            raise delivery.EventWriteError
+
+        monkeypatch.setattr(app_mcp, "_write_delivery_event", fail_event)
 
     key = ""
+    calls = []
+    results = []
+    card_args = {
+        "body": "两项复审已准备就绪，等待确认范围。",
+        "title": "复审范围",
+        "question": "本轮复审哪一项？",
+        "options": ["两项都看", "只看第一项"],
+    }
 
     def rpc(payload, **kwargs):
+        calls.append(payload["name"])
+
         async def body():
             return payload
 
@@ -730,10 +759,24 @@ async def test_cli_event_scheduler_dispatches_without_user_click(source, monkeyp
         assert turn.isolated_auxiliary and not turn.allow_native_tools and not turn.session_id
         key = await asyncio.to_thread(Path(turn.safety_secret_file).read_text)
         ctx = json.loads(await asyncio.to_thread(Path(turn.app_mcp_context).read_text))
-        args = {"task_mode": "review", "prompt": "Review changed files", "target_provider": "deepseek"}
-        result = await asyncio.to_thread(app_mcp.execute_mcp_call, "dispatch_subtask", args, ctx, request_id=1)
-        assert result["ok"], result
-        yield RuntimeEvent("delta", "NO_REPLY")
+        if action == "dispatch":
+            args = {"task_mode": "review", "prompt": "Review changed files", "target_provider": "deepseek"}
+            result = await asyncio.to_thread(app_mcp.execute_mcp_call, "dispatch_subtask", args, ctx, request_id=1)
+            assert result["ok"], result
+            yield RuntimeEvent("delta", "NO_REPLY")
+        else:
+            for name, args in (
+                ("manage_behavior", {"action": "add", "content": "自动复审"}),
+                ("dispatch_subtask", {"task_mode": "execute", "prompt": "修改仓库"}),
+            ):
+                denied = await asyncio.to_thread(app_mcp.execute_mcp_call, name, args, ctx, request_id=1)
+                assert denied["ok"] is False
+            # The host uses the event file bound to its grant.
+            if action == "decision":
+                ctx.pop("events_file")
+            result = await asyncio.to_thread(app_mcp.execute_mcp_call, "present_options", card_args, ctx, request_id=3)
+            results.append(result)
+            yield RuntimeEvent("delta", "请确认本轮复审范围。")
         yield RuntimeEvent("done", None)
 
     monkeypatch.setattr(app_mcp, "_plugin_rpc", rpc)
@@ -741,15 +784,41 @@ async def test_cli_event_scheduler_dispatches_without_user_click(source, monkeyp
     box = inbox(source)
     assert box.analyze("batch", revision=1, title="Review requested", summary="PR facts",
                        facts={"context_refs": ["repo:1"]})
-    await drain(app)
+    turn = await drain(app)
     with storage.database() as db:
-        (task,) = db.execute("SELECT * FROM subtasks").fetchall()
-        assert task["task_mode"] == "review" and task["dispatch_key"].startswith("event:")
-        assert db.execute("SELECT reference FROM event_context_selections WHERE subtask_id=?",
-                          (task["id"],)).fetchone()[0] == "repo:1"
-        assert db.execute("SELECT context_kind FROM messages WHERE id=?",
-                          (task["message_id"],)).fetchone()[0] == "silent_event"
+        (message,) = db.execute("SELECT * FROM messages").fetchall()
         assert db.execute("SELECT count(*) FROM messages WHERE NOT system_record").fetchone()[0] == 0
+        assert message["steer_status"] == "done"
+        if action == "dispatch":
+            (task,) = db.execute("SELECT * FROM subtasks").fetchall()
+            assert task["task_mode"] == "review" and task["dispatch_key"].startswith("event:")
+            assert db.execute("SELECT reference FROM event_context_selections WHERE subtask_id=?",
+                              (task["id"],)).fetchone()[0] == "repo:1"
+            assert message["id"] == task["message_id"] and message["context_kind"] == "silent_event"
+        else:
+            assert calls == ["present_options"]
+            assert not db.execute("SELECT 1 FROM subtasks").fetchone()
+            assert "plugin:mail" in storage.turn_taint_sources(db, message["id"])
+            assert message["context_kind"] == "plugin_event" and message["turn_outcome"] == "needs_decision"
+            (trace,) = json.loads(message["tool_calls"])
+            (result,) = results
+            stats = telemetry.event_summary(db)
+            assert trace["id"] == "3" and trace["name"] == "present_options"
+            if action == "delivery_failure":
+                assert result["ok"] is trace["ok"] is result["delivered"] is False
+                assert message["decision"] is None and turn["decision"] is None
+                assert stats["card_event_write_failed"] == stats["card_missing"] == 1
+                assert "card_delivered" not in stats
+                return
+            assert trace["ok"]
+            assert message["decision"], dict(reply=message["reply"], trace=trace)
+            card = json.loads(message["decision"])
+            assert card == turn["decision"] and card["status"] == "pending"
+            assert card["title"] == card_args["title"] and card["questions"][0]["prompt"] == card_args["question"]
+            assert [option["label"] for option in card["questions"][0]["options"]] == card_args["options"]
+            assert message["reply"] == card_args["body"] == turn["reply"]
+            assert stats["card_delivered"] == 1 and "card_missing" not in stats
+            assert result["ok"] and result["delivered"] and result["has_options"]
     assert key and app_mcp.lookup_grant(key) is None
 
 

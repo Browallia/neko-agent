@@ -1388,7 +1388,9 @@ def stream(
     try:
         if use_app_mcp and event_tools:
             ctx_path, events_path = _write_mcp_context(mcp_turn_ctx, isolated_cwd=isolated_cwd)
-            grant = grants.enter_context(app_mcp.scoped_grant(mcp_turn_ctx, event=True))
+            grant = grants.enter_context(app_mcp.scoped_grant(
+                {**mcp_turn_ctx, "events_file": str(events_path)}, event=True,
+            ))
             safety_hook_url = app_mcp.safety_hook_url()
             safety_secret_path = ctx_path.with_suffix(".secret")
             app_mcp.write_safety_secret_file(safety_secret_path, grant)

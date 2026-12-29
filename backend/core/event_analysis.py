@@ -37,6 +37,11 @@ def tool_schemas(schemas):
         fn = schema["function"]
         if fn["name"] not in EVENT_TOOLS:
             continue
+        if fn["name"] == "present_options":
+            params = fn["parameters"]
+            properties = {k: v for k, v in params["properties"].items() if k != "supersedes"}
+            yield {**schema, "function": {**fn, "parameters": {**params, "properties": properties}}}
+            continue
         if fn["name"] != "dispatch_subtask":
             yield schema
             continue
@@ -52,6 +57,9 @@ def tool_schemas(schemas):
 
 
 def allows(name, args):
+    if name == "present_options":
+        # Event analysis can ask for a choice on its own reply.
+        return "supersedes" not in args
     reference = args.get("event_ref")
     return name in EVENT_TOOLS and (name != "dispatch_subtask" or (
         args.keys() <= DISPATCH_FIELDS and args.get("task_mode") in ("review", "research")
