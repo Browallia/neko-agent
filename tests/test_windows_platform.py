@@ -364,6 +364,154 @@ def test_process_identity_and_job_object_cleanup():
             child.wait(timeout=5)
 
 
+@windows
+def test_windows_file_tools_do_not_advertise_or_run_an_unsandboxed_command(tmp_path):
+    from backend.runtime import local_tools
+
+    tools = local_tools.LocalTools(tmp_path, env={})
+    registry = tools.register_into(local_tools.ToolRegistry())
+    assert "run_command" not in registry.names()
+    assert all(item["function"]["name"] != "run_command" for item in local_tools.TOOLS)
+    with pytest.raises(PermissionError, match="Windows"):
+        asyncio.run(tools.run_command_result("echo should-not-run"))
+    tools.write_file("sub/data.txt", "before")
+    tools.edit_file("sub/data.txt", "before", "after")
+    assert (tmp_path / "sub" / "data.txt").read_text(encoding="utf-8") == "after"
+
+
+@windows
+def test_resident_rss_counts_windows_working_set():
+    from backend.runtime.adapters import resident_common
+
+    rss, _ = asyncio.run(resident_common.resources({os.getpid()}))
+    assert rss > 0
+
+
+_FAST_FORK = """
+import os, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                         stdout=sys.stdout, stderr=sys.stderr)
+print(os.getpid(), child.pid, flush=True)
+if sys.argv[1] == "wait":
+    time.sleep(30)
+"""
+
+
+@windows
+@pytest.mark.parametrize("leader_exits", [False, True], ids=["fast-fork-cancel", "leader-exits-first"])
+def test_managed_job_kills_fast_descendants_and_bounds_pipe_cleanup(tmp_path, leader_exits):
+    from backend.runtime.adapters.process import managed_process
+
+    async def scenario():
+        ready = asyncio.Event()
+        pids = []
+
+        async def run():
+            executable = sys._base_executable if leader_exits else sys.executable
+            async with managed_process(
+                [executable, "-c", _FAST_FORK, "exit" if leader_exits else "wait"],
+                str(tmp_path), capture_stderr=True,
+            ) as proc:
+                line = await asyncio.wait_for(proc.stdout.readline(), 5)
+                leader, child = map(int, line.split())
+                pids.extend({proc.pid, leader, child})
+                assert child in proc._neko_job.process_ids()
+                if leader_exits:
+                    async with asyncio.timeout(5):
+                        while proc.returncode is None:  # noqa: ASYNC110
+                            await asyncio.sleep(0.01)
+                    assert proc.returncode == 0 and process_control.process_alive(child)
+                ready.set()
+                if not leader_exits:
+                    await asyncio.Future()
+
+        task = asyncio.create_task(run())
+        await asyncio.wait_for(ready.wait(), 8)
+        start = time.monotonic()
+        if leader_exits:
+            await asyncio.wait_for(task, 3)
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        assert time.monotonic() - start < 3
+        assert pids and not any(process_control.process_alive(pid) for pid in pids)
+
+    asyncio.run(scenario())
+
+
+@windows
+def test_failed_job_assignment_never_runs_child_and_reaps_unassigned_tree(tmp_path, monkeypatch):
+    from backend.runtime.adapters.process import (
+        managed_process,
+        terminate_process_group,
+    )
+
+    marker = tmp_path / "ran"
+    killed = []
+    terminate = process_control._win32_terminate_tree
+
+    def track(pid):
+        killed.append(pid)
+        terminate(pid)
+
+    monkeypatch.setattr(process_control, "_win32_terminate_tree", track)
+    monkeypatch.setattr(process_control._kernel32, "AssignProcessToJobObject", lambda *_: False)
+
+    async def scenario():
+        start = time.monotonic()
+        async with asyncio.timeout(3):
+            with pytest.raises(OSError, match="assign suspended"):
+                async with managed_process(
+                    [sys.executable, "-c", "import pathlib; pathlib.Path('ran').touch()"], str(tmp_path),
+                ):
+                    pytest.fail("resumed before Job assignment")
+        assert time.monotonic() - start < 3
+        assert killed and not process_control.process_alive(killed[0])
+        assert not marker.exists()
+
+        # An already running, unbound tree must also be reaped bottom-up.
+        proc = await asyncio.create_subprocess_exec(
+            sys._base_executable, "-c", _FAST_FORK, "wait", stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, **process_control.subprocess_isolation_kwargs(),
+        )
+        proc._neko_job = process_control.ProcessJob()
+        try:
+            leader, child = map(int, (await asyncio.wait_for(proc.stdout.readline(), 5)).split())
+            assert not proc._neko_job.assign(leader)
+        finally:
+            await asyncio.wait_for(terminate_process_group(proc), 3)
+        assert leader in killed
+        assert not process_control.process_alive(leader)
+        assert not process_control.process_alive(child)
+
+    asyncio.run(scenario())
+
+
+@windows
+def test_watchdog_assignment_failure_reaps_suspended_child(tmp_path):
+    code = """
+import sys
+from backend.core import process_control
+from backend.plugins import _service_watchdog
+process_control._kernel32.AssignProcessToJobObject = lambda *_: False
+terminate = process_control._win32_terminate_tree
+def track(pid):
+    print(pid, flush=True)
+    terminate(pid)
+process_control._win32_terminate_tree = track
+sys.exit(_service_watchdog.main([sys.executable, '-c', "import pathlib; pathlib.Path('ran').touch()"]))
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", code], cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": str(runtime.PROJECT_ROOT)},
+    ) as watchdog:
+        assert watchdog.wait(timeout=8) == 127
+        child = int(watchdog.stdout.read())
+    assert not process_control.process_alive(child)
+    assert not (tmp_path / "ran").exists()
+
+
 def test_windows_interface_addresses_and_pairing(monkeypatch):
     if sys.platform == "win32":
         addrs = network_addresses.interface_addresses()

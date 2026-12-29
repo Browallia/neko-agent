@@ -8,65 +8,21 @@ import sys
 import threading
 import time
 from contextlib import suppress
+from pathlib import Path
 
 
 def _win32_main(argv):
-    import ctypes
-    from ctypes import wintypes
-
-    _PROCESS_TERMINATE = 0x0001
-    _PROCESS_SET_QUOTA = 0x0100
-    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-    _JobObjectExtendedLimitInformation = 9
-
-    class _IO_COUNTERS(ctypes.Structure):
-        _fields_ = [(n, ctypes.c_uint64) for n in (
-            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
-        )]
-
-    class _BASIC_LIMIT(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
-        ]
-
-    class _EXTENDED_LIMIT(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", _BASIC_LIMIT),
-            ("IoInfo", _IO_COUNTERS),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    kernel32.TerminateJobObject.restype = wintypes.BOOL
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
+    # The watchdog runs with -I in the plugin's data directory. Import only
+    # from the trusted host installation, never from the child working tree.
+    if __name__ == "__main__":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from backend.core import process_control
 
     host_closed = threading.Event()
 
     def _watch_stdin():
         try:
-            while sys.stdin.buffer.read(1):
+            while os.read(0, 1):
                 pass
         except OSError:
             pass
@@ -74,58 +30,31 @@ def _win32_main(argv):
             host_closed.set()
 
     threading.Thread(target=_watch_stdin, daemon=True).start()
-
-    job = kernel32.CreateJobObjectW(None, None)
-    if job:
-        info = _EXTENDED_LIMIT()
-        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        kernel32.SetInformationJobObject(
-            job, _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
-        )
+    if host_closed.is_set():
+        return 0
     try:
-        if host_closed.is_set():
-            return 0
-        try:
-            child = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
-            )
-        except OSError:
-            return 127
-        assigned = False
-        if job:
-            proc = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, child.pid)
-            if proc:
-                try:
-                    assigned = bool(kernel32.AssignProcessToJobObject(job, proc))
-                finally:
-                    kernel32.CloseHandle(proc)
-        try:
-            while child.poll() is None and not host_closed.is_set():
-                time.sleep(0.05)
-        finally:
-            if child.poll() is None:
-                with suppress(OSError):
-                    os.kill(child.pid, signal.CTRL_BREAK_EVENT)
-                try:
-                    child.wait(timeout=0.8)
-                except subprocess.TimeoutExpired:
-                    if job and assigned:
-                        kernel32.TerminateJobObject(job, 1)
-                    if child.poll() is None:
-                        with suppress(OSError):
-                            child.kill()
-            if job and assigned:
-                kernel32.TerminateJobObject(job, 1)
-            if child.poll() is None:
-                with suppress(OSError):
-                    child.kill()
-            code = child.wait()
-        return code if code >= 0 else 128 - code
+        child = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL,
+            **process_control.subprocess_isolation_kwargs(suspended=True),
+        )
+    except OSError:
+        return 127
+    job = process_control.ProcessJob()
+    try:
+        if not host_closed.is_set():
+            job.start_suspended(child.pid)
+            while child.poll() is None and not host_closed.wait(0.05):
+                pass
+    except OSError:
+        return 127
     finally:
-        if job:
-            kernel32.CloseHandle(job)
+        try:
+            process_control.terminate_process_tree(child.pid, job=job, force=True)
+        finally:
+            job.close()
+        with suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=1.5)
+    return child.returncode if child.returncode is not None else 127
 
 
 def signal_group(pid, sig):

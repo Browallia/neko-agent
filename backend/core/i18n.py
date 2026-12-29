@@ -89,6 +89,10 @@ def reply_instruction(
 
 
 MESSAGES = {
+    "subtask.windows_no_sandbox": (
+        "Windows 暂不支持隔离执行本机命令。请使用工作区文件工具。",
+        "Sandboxed commands are unavailable on Windows. Use the workspace file tools instead.",
+    ),
     "subtask.command_permission": (
         "需要在沙箱外执行本机命令，可能访问其他文件和账号。请确认本次操作。",
         "This command would run outside the sandbox and may access other files and accounts. Confirm this operation.",

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.core import config, fs_security, process_control
+from backend.core.i18n import t
 from backend.runtime.development import TOOL_ROOTS, environment
 from backend.runtime.tool_output import (
     ARTIFACT_TTL,
@@ -436,31 +437,19 @@ def _file_has_env_secrets(path: Path) -> bool:
     return has_secret
 
 
-async def _kill_process_group(
-    proc: asyncio.subprocess.Process, job: process_control.ProcessJob | None = None
-) -> None:
+async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
-        if job is not None:
-            job.terminate(1)
-            job.close()
         return
-    if process_control.IS_WINDOWS:
-        process_control.terminate_process_tree(proc.pid, job=job, force=True)
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            proc.kill()
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        proc.kill()
     try:
         await asyncio.wait_for(proc.wait(), timeout=2.0)
     except (TimeoutError, ProcessLookupError):
         pass
-    finally:
-        if job is not None:
-            job.terminate(1)
-            job.close()
 
 
 class LocalTools:
@@ -803,6 +792,8 @@ class LocalTools:
     ) -> tuple[int | None, str]:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
+        if process_control.IS_WINDOWS:
+            raise PermissionError(t("subtask.windows_no_sandbox"))
         if timeout_sec is None:
             timeout_sec = DEFAULT_COMMAND_TIMEOUT
         if isinstance(timeout_sec, bool):
@@ -919,7 +910,8 @@ class LocalTools:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
 
-        job = process_control.ProcessJob() if process_control.IS_WINDOWS else None
+        if process_control.IS_WINDOWS:
+            raise PermissionError(t("subtask.windows_no_sandbox"))
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=directory,
@@ -929,8 +921,6 @@ class LocalTools:
             stderr=asyncio.subprocess.STDOUT,
             **process_control.subprocess_isolation_kwargs(),
         )
-        if job is not None:
-            job.assign(proc.pid)
         data = bytearray()
 
         overflow = False
@@ -972,7 +962,7 @@ class LocalTools:
                 code = drain_task.result()
         finally:
             if proc.returncode is None:
-                process_control.terminate_process_tree(proc.pid, job=job, force=True)
+                process_control.terminate_process_tree(proc.pid, force=True)
             for task in (drain_task, cancel_task):
                 if task is not None and not task.done():
                     task.cancel()
@@ -980,7 +970,7 @@ class LocalTools:
                 *(t for t in (drain_task, cancel_task) if t is not None),
                 return_exceptions=True,
             )
-            await _kill_process_group(proc, job)
+            await _kill_process_group(proc)
 
         if overflow:
             return code, "输出超过 256 KB。请缩小命令输出范围后重试。"
@@ -1093,6 +1083,10 @@ _LOCAL_TOOL_METADATA = (
         ),
     ),
 )
+
+if process_control.IS_WINDOWS:
+    # A Job Object limits lifetime, not filesystem or credential access.
+    _LOCAL_TOOL_METADATA = tuple(item for item in _LOCAL_TOOL_METADATA if item[0] != "run_command")
 
 TOOLS = [
     {

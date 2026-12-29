@@ -14,7 +14,7 @@ from pathlib import Path
 
 from backend.core import auth_token, fs_security, process_control
 from backend.plugins import secrets
-from backend.runtime.adapters.process import cli_env
+from backend.runtime.adapters.process import cli_env, terminate_process_group
 from backend.safety.secret_detector import redact_secrets
 
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
@@ -151,7 +151,6 @@ class ServiceSupervisor:
         task = asyncio.current_task()
         self._probes.add(task)
         launch = process = None
-        job = process_control.ProcessJob() if process_control.IS_WINDOWS else None
         try:
             async with asyncio.timeout(timeout):
                 executable = await asyncio.to_thread(
@@ -165,12 +164,13 @@ class ServiceSupervisor:
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
-                        **process_control.subprocess_isolation_kwargs(),
+                        **process_control.subprocess_isolation_kwargs(suspended=True),
                     )
                 )
                 process = await asyncio.shield(launch)
-                if job is not None:
-                    job.assign(process.pid)
+                if process_control.IS_WINDOWS:
+                    process._neko_job = process_control.ProcessJob()
+                    process._neko_job.start_suspended(process.pid)
                 try:
                     await process.stdout.readexactly(max_output_bytes + 1)
                 except asyncio.IncompleteReadError as exc:
@@ -188,33 +188,27 @@ class ServiceSupervisor:
                 if process is None and launch is not None:
                     with suppress(OSError):
                         process = await launch
-                if process is not None and process.returncode is None:
+                if process is not None and process_control.IS_WINDOWS:
+                    await terminate_process_group(process, grace=0)
+                elif process is not None and process.returncode is None:
                     # Never signal a process group after its leader has been
                     # reaped: its PID may already refer to an unrelated group.
-                    if process_control.IS_WINDOWS:
-                        process_control.terminate_process_tree(
-                            process.pid, job=job, force=True
-                        )
-                    else:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        # macOS can return EPERM while the child is exiting.
+                        # Never ignore failure to stop a still-running probe.
                         try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        except PermissionError:
-                            # macOS can return EPERM while the child is exiting.
-                            # Never ignore failure to stop a still-running probe.
-                            try:
-                                await asyncio.wait_for(process.wait(), 0.2)
-                            except TimeoutError:
-                                raise PermissionError("无法停止探测进程") from None
+                            await asyncio.wait_for(process.wait(), 0.2)
+                        except TimeoutError:
+                            raise PermissionError("无法停止探测进程") from None
                     # Drain the pipe after kill to allow asyncio's transport to reap.
                     while await process.stdout.read(65536):
                         pass
                     await process.wait()
             finally:
-                if job is not None:
-                    job.terminate(1)
-                    job.close()
                 self._probes.discard(task)
 
     async def spawn(

@@ -20,10 +20,40 @@ if IS_WINDOWS:
     _PROCESS_SET_QUOTA = 0x0100
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     _STILL_ACTIVE = 259
+    _CREATE_SUSPENDED = 0x00000004
+    _THREAD_SUSPEND_RESUME = 0x0002
+    _THREAD_QUERY_LIMITED_INFORMATION = 0x0800
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JobObjectBasicProcessIdList = 3
     _JobObjectExtendedLimitInformation = 9
     _TH32CS_SNAPPROCESS = 0x00000002
+    _TH32CS_SNAPTHREAD = 0x00000004
     _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG),
+            ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
 
     class _IO_COUNTERS(ctypes.Structure):
         _fields_ = [
@@ -82,6 +112,14 @@ if IS_WINDOWS:
         wintypes.DWORD,
     ]
     _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    _kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+    _kernel32.K32GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), wintypes.DWORD,
+    ]
+    _kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
     _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
     _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
@@ -108,16 +146,79 @@ if IS_WINDOWS:
     _kernel32.Process32FirstW.restype = wintypes.BOOL
     _kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
     _kernel32.Process32NextW.restype = wintypes.BOOL
+    _kernel32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    _kernel32.Thread32First.restype = wintypes.BOOL
+    _kernel32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    _kernel32.Thread32Next.restype = wintypes.BOOL
+    _kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenThread.restype = wintypes.HANDLE
+    _kernel32.GetProcessIdOfThread.argtypes = [wintypes.HANDLE]
+    _kernel32.GetProcessIdOfThread.restype = wintypes.DWORD
+    _kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    _kernel32.ResumeThread.restype = wintypes.DWORD
 
 
-def subprocess_isolation_kwargs(*, detached: bool = False) -> dict[str, Any]:
+def subprocess_isolation_kwargs(*, detached: bool = False, suspended: bool = False) -> dict[str, Any]:
     """Return platform-appropriate subprocess kwargs for process-group isolation."""
     if IS_WINDOWS:
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        if suspended:
+            flags |= _CREATE_SUSPENDED
         if detached:
             flags |= getattr(subprocess, "DETACHED_PROCESS", 0)
         return {"creationflags": flags}
     return {"start_new_session": True}
+
+
+def resume_process(pid: int) -> None:
+    """Resume only a newly created suspended process; Popen closed its primary thread handle."""
+    if not IS_WINDOWS:
+        raise NotImplementedError
+    snapshot = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+    if snapshot == _INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        threads = []
+        entry = _THREADENTRY32(ctypes.sizeof(_THREADENTRY32))
+        more = _kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == pid:
+                threads.append(entry.th32ThreadID)
+            more = _kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+        if len(threads) != 1:
+            raise OSError("Cannot identify suspended primary thread")
+    finally:
+        _kernel32.CloseHandle(snapshot)
+    thread = _kernel32.OpenThread(
+        _THREAD_SUSPEND_RESUME | _THREAD_QUERY_LIMITED_INFORMATION, False, threads[0],
+    )
+    if not thread:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if _kernel32.GetProcessIdOfThread(thread) != pid or _kernel32.ResumeThread(thread) != 1:
+            raise OSError("Cannot resume suspended primary thread")
+    finally:
+        _kernel32.CloseHandle(thread)
+
+
+def windows_rss_kib(pids: set[int]) -> int:
+    """Return the total working set for live processes, in the same units as /proc."""
+    total = 0
+    for pid in pids:
+        proc = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not proc:
+            error = ctypes.get_last_error()
+            if error == 87:  # Exited since the job snapshot.
+                continue
+            raise ctypes.WinError(error)
+        try:
+            info = _PROCESS_MEMORY_COUNTERS(ctypes.sizeof(_PROCESS_MEMORY_COUNTERS))
+            if not _kernel32.K32GetProcessMemoryInfo(proc, ctypes.byref(info), ctypes.sizeof(info)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            total += info.WorkingSetSize
+        finally:
+            _kernel32.CloseHandle(proc)
+    return total // 1024
 
 
 class ProcessJob:
@@ -161,6 +262,31 @@ class ProcessJob:
             return ok
         finally:
             _kernel32.CloseHandle(proc)
+
+    def start_suspended(self, pid: int) -> None:
+        """Bind before executing any child code. The caller must reap on failure."""
+        if not self.assign(pid):
+            raise OSError("Cannot assign suspended process to Windows job")
+        resume_process(pid)
+
+    def process_ids(self) -> set[int]:
+        """Include descendants such as the interpreter started by a venv launcher."""
+        if not self.active:
+            return set()
+        capacity = 16
+        while capacity <= 65536:
+            # JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORDs, then ULONG_PTR[].
+            buf = ctypes.create_string_buffer(8 + capacity * ctypes.sizeof(ctypes.c_size_t))
+            if _kernel32.QueryInformationJobObject(
+                self._handle, _JobObjectBasicProcessIdList, buf, ctypes.sizeof(buf), None,
+            ):
+                count = wintypes.DWORD.from_buffer(buf, 4).value
+                return set((ctypes.c_size_t * count).from_buffer(buf, 8))
+            error = ctypes.get_last_error()
+            if error != 234:  # ERROR_MORE_DATA
+                raise ctypes.WinError(error)
+            capacity *= 2
+        raise OSError("Windows job process list exceeds limit")
 
     def terminate(self, exit_code: int = 1) -> bool:
         if IS_WINDOWS and self._handle:

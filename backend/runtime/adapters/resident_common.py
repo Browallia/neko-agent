@@ -212,6 +212,8 @@ def _linux_resources(groups):
 async def resources(groups):
     if sys.platform.startswith("linux"):
         return await asyncio.to_thread(_linux_resources, groups)
+    if sys.platform == "win32":
+        return await asyncio.to_thread(process_control.windows_rss_kib, groups), 0
     if sys.platform == "darwin":
         proc = await asyncio.create_subprocess_exec(
             "/bin/ps", "-axo", "pgid=,rss=", stdout=asyncio.subprocess.PIPE,
@@ -276,9 +278,14 @@ class ResidentHost:
     async def _resource_reason(self, conn):
         try:
             groups = {proc.pid for proc in conn.processes if proc is not None}
+            if process_control.IS_WINDOWS:
+                for proc in conn.processes:
+                    job = getattr(proc, "_neko_job", None)
+                    if job is not None:
+                        groups.update(job.process_ids())
             rss, fds = await resources(groups)
         except (OSError, TimeoutError, ValueError):
-            return None
+            return "rebuild_resources_unavailable" if process_control.IS_WINDOWS else None
         conn.rss_mb = round(rss / 1024, 1)
         if conn.rss_mb > self.limit("MAX_RSS_MB", 768):
             return "rebuild_rss_limit"

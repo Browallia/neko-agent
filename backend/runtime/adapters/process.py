@@ -139,40 +139,52 @@ async def terminate_process_group(
     if proc.stdin is not None:
         with suppress(OSError, RuntimeError):
             proc.stdin.close()
-    if proc.returncode is None:
-        if process_control.IS_WINDOWS:
-            process_control.terminate_process_tree(proc.pid, job=job, force=False)
+    if process_control.IS_WINDOWS:
+        try:
+            if job and job.contains(proc.pid) and proc.returncode is None and grace > 0:
+                # Let a cooperative child exit on stdin EOF first.
+                with suppress(TimeoutError, OSError):
+                    await asyncio.wait_for(proc.wait(), timeout=min(grace, 0.8))
+        finally:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=grace)
-            except TimeoutError:
+                # The leader may be gone while its descendants still own pipes.
                 process_control.terminate_process_tree(proc.pid, job=job, force=True)
-        else:
+            finally:
+                if job is not None:
+                    job.close()
+                    proc._neko_job = None
+        try:
+            async with asyncio.timeout(1.5):
+                await _drain_process(proc)
+        except TimeoutError:
+            # asyncio's public Process has no close API for abandoned pipe transports.
+            proc._transport.close()
+        return
+    if proc.returncode is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            with suppress(ProcessLookupError):
+                proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=grace)
+        except TimeoutError:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
+                os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             except PermissionError:
                 with suppress(ProcessLookupError):
-                    proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=grace)
-            except TimeoutError:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    with suppress(ProcessLookupError):
-                        proc.kill()
+                    proc.kill()
     # The leader may exit on TERM while a descendant ignores it.
-    if process_control.IS_WINDOWS:
-        if job is not None:
-            job.terminate(1)
-            job.close()
-            proc._neko_job = None  # type: ignore[attr-defined]
-    else:
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    await _drain_process(proc)
+
+
+async def _drain_process(proc: asyncio.subprocess.Process) -> None:
     for pipe in (proc.stdout, None if hasattr(proc, "stderr_tail") else proc.stderr):
         if pipe is not None:
             with suppress(OSError, RuntimeError):
@@ -197,7 +209,6 @@ async def managed_process(
 ) -> AsyncIterator[asyncio.subprocess.Process]:
     if pass_fds and process_control.IS_WINDOWS:
         raise NotImplementedError("pass_fds is not supported on Windows")
-    job = process_control.ProcessJob() if process_control.IS_WINDOWS else None
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
@@ -206,37 +217,29 @@ async def managed_process(
         stdout=stdout,
         stderr=asyncio.subprocess.PIPE if capture_stderr else stderr,
         limit=limit,
-        **process_control.subprocess_isolation_kwargs(),
+        **process_control.subprocess_isolation_kwargs(suspended=True),
         **({"pass_fds": pass_fds} if pass_fds else {}),
     ))
     try:
         proc = await asyncio.shield(spawn)
     except asyncio.CancelledError:
         # The OS may already have spawned the leader before asyncio returns its handle.
-        proc_cancelled = await spawn
-        if job is not None:
-            if job.assign(proc_cancelled.pid):
-                proc_cancelled._neko_job = job  # type: ignore[attr-defined]
-            else:
-                job.close()
-        await terminate_process_group(proc_cancelled)
+        await terminate_process_group(await spawn)
         raise
-    if job is not None:
-        if job.assign(proc.pid):
-            proc._neko_job = job  # type: ignore[attr-defined]
-        else:
-            job.close()
     stderr_task = None
-    if capture_stderr and proc.stderr is not None:
-        proc.stderr_tail = bytearray()
-
-        async def drain_stderr() -> None:
-            while chunk := await proc.stderr.read(4096):
-                proc.stderr_tail.extend(chunk)
-                del proc.stderr_tail[:-2048]
-
-        stderr_task = asyncio.create_task(drain_stderr(), context=Context())
     try:
+        if process_control.IS_WINDOWS:
+            proc._neko_job = process_control.ProcessJob()
+            proc._neko_job.start_suspended(proc.pid)
+        if capture_stderr and proc.stderr is not None:
+            proc.stderr_tail = bytearray()
+
+            async def drain_stderr() -> None:
+                while chunk := await proc.stderr.read(4096):
+                    proc.stderr_tail.extend(chunk)
+                    del proc.stderr_tail[:-2048]
+
+            stderr_task = asyncio.create_task(drain_stderr(), context=Context())
         yield proc
     finally:
         reap = asyncio.create_task(terminate_process_group(proc))
@@ -246,7 +249,12 @@ async def managed_process(
             await reap
             if stderr_task is not None:
                 stderr_task.cancel()
-                await asyncio.gather(stderr_task, return_exceptions=True)
+                drained = asyncio.gather(stderr_task, return_exceptions=True)
+                if process_control.IS_WINDOWS:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(drained, 0.25)
+                else:
+                    await drained
 
 
 def _stderr_suffix(proc: asyncio.subprocess.Process, workdir: str | None = None) -> str:
