@@ -59,7 +59,12 @@ def source_repo(tmp_path):
     (dist / "assets/index-BWF6aK7Y.js").write_text("frontend")
     (dist / ".env").write_text("local data")
     subprocess.run(["git", "init", "-q", root], check=True)
+    if sys.platform == "win32":
+        build_release.git(root, "config", "core.autocrlf", "false")
     build_release.git(root, "add", "--", *build_release.RELEASE_PATHS)
+    if sys.platform == "win32":
+        # NTFS chmod cannot set the Git executable bit used by a POSIX release.
+        build_release.git(root, "update-index", "--chmod=+x", "--", "start.sh")
     build_release.git(
         root, "-c", "user.name=Release Test", "-c", "user.email=test@example.invalid",
         "commit", "-qm", "release fixture",
@@ -160,6 +165,8 @@ def test_release_contract(release_assets, source_repo):
     with tarfile.open(tarball) as archive:
         names = archive.getnames()
         assert {"backend/version.py", "neko_plugin_sdk/__init__.py", "docs/plugin-sdk.md",
+                "start.ps1", "scripts/install.ps1", "scripts/windows/install-service.ps1",
+                "scripts/windows/neko-agent.winsw.xml",
                 ".env.example", "frontend/dist/index.html", "RELEASE_META.json"} <= set(names)
         assert "frontend/dist/assets/index-BWF6aK7Y.js" in names
         assert not set(names) & {

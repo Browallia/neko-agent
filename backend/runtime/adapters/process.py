@@ -153,12 +153,12 @@ async def terminate_process_group(
                 if job is not None:
                     job.close()
                     proc._neko_job = None
-        try:
+        with suppress(TimeoutError):
             async with asyncio.timeout(1.5):
                 await _drain_process(proc)
-        except TimeoutError:
-            # asyncio's public Process has no close API for abandoned pipe transports.
-            proc._transport.close()
+        # wait() can return immediately for a reaped leader even if a captured
+        # stderr writer is still held outside the Job.
+        proc._transport.close()
         return
     if proc.returncode is None:
         try:

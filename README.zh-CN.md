@@ -112,9 +112,58 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 
 ## 快速开始
 
-> **启动建议**：请始终通过 **`./start.sh`**（源码安装）或 **`current/start.sh`**（Release 安装）启动。
+> **启动建议**：Linux/macOS 使用 **`./start.sh`**（源码）或 **`current/start.sh`**（Release），Windows 使用 **`.\start.ps1`** 或 **`.\current\start.ps1`**。
 > 它会自动拉起受控运行器 `server_runner`，支持本机免密访问、手机扫码配对，并在符合条件的安装中支持网页发起更新。
 > 请勿直接裸跑 `uvicorn backend.app:app`，否则将无法使用网页平滑更新与安全重启。
+
+### Windows（PowerShell 5.1+、NTFS）
+
+需要 Python **3.11+**（含 `venv` 和 `pip`）。先在 PowerShell 会话中启用 UTF-8：
+
+```powershell
+$env:PYTHONUTF8 = '1'
+$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+```
+
+**Release 安装（无需 Node.js）**：下载独立安装脚本，核对校验和后再运行。若未启用 Windows 长路径支持，请使用较短的安装目录。
+
+```powershell
+$base = 'https://github.com/Browallia/neko-agent/releases/latest/download'
+Invoke-WebRequest -UseBasicParsing "$base/install.ps1" -OutFile install.ps1
+Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+$hash = (Get-FileHash .\install.ps1 -Algorithm SHA256).Hash
+if ((Get-Content .\SHA256SUMS.txt) -notcontains "$hash  install.ps1") { throw '安装脚本校验失败' }
+$root = Join-Path $env:LOCALAPPDATA 'neko-agent'
+.\install.ps1 -InstallDir $root
+if ($LASTEXITCODE) { throw '安装失败' }
+$env:PERSONAL_AGENT_HOME = Join-Path $root 'data'
+& "$root\current\start.ps1"
+```
+
+**源码启动**：另需 Git、Node.js 22.12+ 和 npm。在新会话中先按上文设置 UTF-8，再运行：
+
+```powershell
+git clone https://github.com/Browallia/neko-agent.git
+Set-Location neko-agent
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\start.ps1
+```
+
+启动后访问 `http://127.0.0.1:8000`。Windows 可使用受工作区边界保护的文件工具；因暂无受支持的命令沙箱，不提供 `run_command`。
+
+**仅支持手工升级**：仍可检查版本、平滑重启。先停止 Neko 并备份数据目录。Release 安装在安装根目录执行 `.\current\scripts\install.ps1 -InstallDir .`；源码安装依次执行 `git pull --ff-only`、`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`、`npm --prefix frontend ci`、`npm --prefix frontend run build`。各步成功后，用原数据目录或原服务管理器重新启动。
+
+**可选的后台服务**：将 WinSW **3** 加入 `PATH`。在管理员 PowerShell 中显式指定拥有数据目录和 CLI 凭据的 Windows 账户，**不要使用 LocalSystem**。Release 安装先按上文设置 `$root`，再运行：
+
+```powershell
+& "$root\current\scripts\windows\install-service.ps1" -Manager winsw `
+  -RepoRoot "$root\current" -AgentHome "$root\data" `
+  -ServiceUser ([Security.Principal.WindowsIdentity]::GetCurrent().Name) `
+  -OutputPath "$root\neko-agent.xml" -Apply
+```
+
+`-Apply` 通过 WinSW 交互提示输入密码并启动服务；不加该参数时仅生成带空密码占位符的 XML 预览。请勿提交密码。`Restart-Service neko-agent` 和 `Stop-Service neko-agent` 均通过鉴权控制通道平滑停服，由服务管理器接管下一实例。也可用 `-Manager startup-task -TaskXml` 预览开机任务，或用 `-Apply` 按提示注册。
 
 ### 方式 1：Release 一键安装（推荐，无需 Node.js）
 

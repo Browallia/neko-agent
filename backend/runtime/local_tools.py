@@ -727,6 +727,8 @@ class LocalTools:
                     raise PermissionError("禁止访问含密钥的环境文件")
 
     def _command_sandbox(self) -> list[str]:
+        if process_control.IS_WINDOWS:
+            raise PermissionError(t("subtask.windows_no_sandbox"))
         bwrap = shutil.which("bwrap", path=self.env.get("PATH"))
         if not bwrap:
             raise PermissionError("缺少 bwrap，无法隔离工作目录及凭证文件")

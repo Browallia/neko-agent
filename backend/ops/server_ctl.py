@@ -169,6 +169,20 @@ def _read_control_secret(secret_file: str) -> str:
     return secret
 
 
+def _request_service_stop(path):
+    # SCM can request a stop immediately after WinSW starts, before the
+    # runner has published its authenticated control endpoint.
+    deadline = time.monotonic() + 15
+    while True:
+        with runtime.private_config(path / "server.json") as source:
+            server = json.load(source) if source else None
+        if runtime.has_identity(server) and server.get("control_port"):
+            return request(server, {"action": "service_stop"})
+        if time.monotonic() >= deadline:
+            raise RestartError("missing WinSW server registration")
+        time.sleep(POLL)
+
+
 def request(server, payload):
     if server.get("control_port"):
         host = str(server.get("control_host") or "127.0.0.1")
@@ -1060,11 +1074,7 @@ def main():
             reconcile_status(path)
             result = runtime.read_json(status_file)
         elif args.command == "service-stop":
-            with runtime.private_config(path / "server.json") as source:
-                server = json.load(source) if source else None
-            if not runtime.has_identity(server) or not server.get("control_port"):
-                raise RestartError("missing WinSW server registration")
-            result = request(server, {"action": "service_stop"})
+            result = _request_service_stop(path)
         elif args.command == "cancel":
             server = runtime.read_json(path / "server.json")
             result = request(server, {

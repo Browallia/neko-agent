@@ -10,8 +10,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$env:PYTHONUTF8 = '1'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $Root
+Set-Location -LiteralPath $Root
 
 $venvScripts = Join-Path $Root '.venv\Scripts'
 $toolsBin = Join-Path $Root '.tools\bin'

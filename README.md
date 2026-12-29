@@ -118,9 +118,58 @@ See the [Plugin SDK Guide](docs/plugin-sdk.md) and [Runtime Provider Plugin Guid
 
 ## Quick Start
 
-> **Startup note**: Always launch via **`./start.sh`** (source install) or **`current/start.sh`** (Release install).
+> **Startup note**: On Linux/macOS use **`./start.sh`** (source) or **`current/start.sh`** (Release). On Windows use **`.\start.ps1`** or **`.\current\start.ps1`**.
 > This starts the managed `server_runner`, enabling passwordless loopback access, mobile QR pairing, and in-app smooth updates on supported installs.
 > Do not run bare `uvicorn backend.app:app`, or in-app updates and safe drain-restarts will be unavailable.
+
+### Windows (PowerShell 5.1+, NTFS)
+
+Use Python **3.11+** with `venv` and `pip`. Start a PowerShell session with UTF-8 enabled:
+
+```powershell
+$env:PYTHONUTF8 = '1'
+$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+```
+
+**Release (no Node.js)** — download the standalone installer and verify its checksum before running it. Keep the installation path short if long paths are disabled.
+
+```powershell
+$base = 'https://github.com/Browallia/neko-agent/releases/latest/download'
+Invoke-WebRequest -UseBasicParsing "$base/install.ps1" -OutFile install.ps1
+Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+$hash = (Get-FileHash .\install.ps1 -Algorithm SHA256).Hash
+if ((Get-Content .\SHA256SUMS.txt) -notcontains "$hash  install.ps1") { throw 'Invalid installer checksum' }
+$root = Join-Path $env:LOCALAPPDATA 'neko-agent'
+.\install.ps1 -InstallDir $root
+if ($LASTEXITCODE) { throw 'Installation failed' }
+$env:PERSONAL_AGENT_HOME = Join-Path $root 'data'
+& "$root\current\start.ps1"
+```
+
+**From source** — also install Git and Node.js 22.12+ with npm. Use a separate session with the UTF-8 settings above:
+
+```powershell
+git clone https://github.com/Browallia/neko-agent.git
+Set-Location neko-agent
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\start.ps1
+```
+
+Visit `http://127.0.0.1:8000`. Windows supports confined workspace file tools but does not offer `run_command` without a supported sandbox.
+
+**Manual upgrades only** — version checks and graceful restart remain available. Stop Neko first and back up the data directory. From the Release installation root run `.\current\scripts\install.ps1 -InstallDir .`; for source, run `git pull --ff-only`, `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`, `npm --prefix frontend ci` and `npm --prefix frontend run build` in order. Restart with the same data directory or service manager after all steps succeed.
+
+**Optional service** — install WinSW **3** on `PATH`. In an elevated PowerShell window, explicitly select the Windows account that owns the data and CLI credentials, **not LocalSystem**. For a Release, set `$root` as above and run:
+
+```powershell
+& "$root\current\scripts\windows\install-service.ps1" -Manager winsw `
+  -RepoRoot "$root\current" -AgentHome "$root\data" `
+  -ServiceUser ([Security.Principal.WindowsIdentity]::GetCurrent().Name) `
+  -OutputPath "$root\neko-agent.xml" -Apply
+```
+
+`-Apply` prompts through WinSW and starts the service; without it the XML is a preview with an empty password placeholder. Never store a password in source control. `Restart-Service neko-agent` and `Stop-Service neko-agent` use an authenticated graceful shutdown; the service manager owns the next instance. Alternatively, use `-Manager startup-task -TaskXml` to inspect an unattended task, or `-Apply` to register it with the account prompt.
 
 ### Option 1: One-Line Release Install (Recommended, No Node.js Required)
 

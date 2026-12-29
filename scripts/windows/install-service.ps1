@@ -136,17 +136,24 @@ while (`$true) {
             -RestartInterval (New-TimeSpan -Minutes 1) `
             -ExecutionTimeLimit ([TimeSpan]::Zero) `
             -MultipleInstances IgnoreNew
-        $principal = New-ScheduledTaskPrincipal -UserId $ServiceUser -LogonType Password -RunLevel Limited
+        $sid = ([Security.Principal.NTAccount]$ServiceUser).Translate([Security.Principal.SecurityIdentifier]).Value
+        if ($sid -eq 'S-1-5-18') { throw 'LocalSystem is not a supported service account.' }
+        $logon = if ($sid -in @('S-1-5-19', 'S-1-5-20')) { 'ServiceAccount' } else { 'Password' }
+        $principal = New-ScheduledTaskPrincipal -UserId $ServiceUser -LogonType $logon -RunLevel Limited
         $definition = New-ScheduledTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal
         if ($TaskXml) {
             Export-ScheduledTask -InputObject $definition
             return
         }
         New-Item -ItemType Directory -Force -Path $AgentHome | Out-Null
-        Set-Content -LiteralPath $launcher -Value $launcherBody -Encoding UTF8
-        Write-Host "Registering unattended AtStartup task '$TaskName' as $ServiceUser (Windows will prompt for account password)..."
-        $cred = Get-Credential -UserName $ServiceUser -Message "Enter Windows password for unattended Neko startup task ($TaskName)"
-        Register-ScheduledTask -TaskName $TaskName -InputObject $definition -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null
+        # The task runs Windows PowerShell 5.1, which needs a BOM for non-ASCII paths.
+        [IO.File]::WriteAllText($launcher, $launcherBody, [Text.UTF8Encoding]::new($true))
+        if ($logon -eq 'ServiceAccount') {
+            Register-ScheduledTask -TaskName $TaskName -InputObject $definition -Force | Out-Null
+        } else {
+            $cred = Get-Credential -UserName $ServiceUser -Message "Enter Windows password for unattended Neko startup task ($TaskName)"
+            Register-ScheduledTask -TaskName $TaskName -InputObject $definition -User $cred.UserName -Password $cred.GetNetworkCredential().Password -Force | Out-Null
+        }
         $registered = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
         if ($registered.Settings.RestartCount -ne 255 -or $registered.Settings.RestartInterval -ne 'PT1M') {
             throw 'Registered task restart settings did not match the request.'

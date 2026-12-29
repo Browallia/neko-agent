@@ -50,6 +50,8 @@ jobs:
   windows-platform:
     runs-on: windows-latest
     timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,16 +61,46 @@ jobs:
           python-version: '3.11'
           cache: pip
           cache-dependency-path: requirements.txt
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt pytest
-      - name: Run Windows platform & ServiceSupervisor tests
+      - name: Install dependencies in a native venv
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt pytest
+      - name: Test NTFS, suspended Jobs, installer, offline updates and restart handoff
         shell: pwsh
         run: |
-          $env:PYTHONUTF8 = '1'
+          $env:PYTHONPATH = $PWD.Path
           $testHome = Join-Path $env:RUNNER_TEMP "neko-win-tests-$(Get-Random)"
           New-Item -ItemType Directory -Force -Path $testHome | Out-Null
           $env:PERSONAL_AGENT_HOME = $testHome
-          python -m pytest -q -rs tests/test_windows_platform.py
+          .\.venv\Scripts\python.exe -m pytest -p no:asyncio -q -rs `
+            tests\test_windows_platform.py tests\test_app_mcp_routes.py tests\test_guardrails.py `
+            tests\test_updater.py tests\test_safety_harness.py tests\test_version_release.py::test_release_contract
+      - name: Register and read back the startup task, then exercise WinSW with SCM
+        shell: pwsh
+        run: .\scripts\windows\smoke-service.ps1
+
+  macos-smoke:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Test POSIX locks, confined access and detached restart
+        run: |
+          python -m pip install -r requirements.txt pytest
+          export PERSONAL_AGENT_HOME="$RUNNER_TEMP/neko-macos"
+          python -m pytest -p no:asyncio -q -rs \
+            tests/test_windows_platform.py::test_file_lock_non_blocking_contention_and_release \
+            tests/test_windows_platform.py::test_private_dir_and_file_fail_closed_verification \
+            tests/test_windows_platform.py::test_confined_regular_read_create_and_reject_directory_link \
+            tests/test_server_ctl.py::test_hook_runs_detached_and_can_replace_server \
+            tests/test_server_ctl.py::test_external_restart_resumes_after_supervisor_stops_helper
 
   frontend:
     runs-on: ubuntu-latest

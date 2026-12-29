@@ -176,6 +176,14 @@ def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
         fs_security._kernel32.LocalFree(descriptor)
     with pytest.raises(ValueError, match="ACE type 9"):
         fs_security.verify_private_path(path, secret=True)
+    rc = fs_security._advapi32.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, None, None)
+    if rc:
+        raise ctypes.WinError(rc)
+    try:
+        with pytest.raises(ValueError, match="NULL DACL"):
+            fs_security.verify_private_path(path, secret=True)
+    finally:
+        fs_security.protect_private_path(path)
 
 
 @windows
@@ -376,6 +384,8 @@ def test_windows_file_tools_do_not_advertise_or_run_an_unsandboxed_command(tmp_p
     assert all(item["function"]["name"] != "run_command" for item in local_tools.TOOLS)
     with pytest.raises(PermissionError, match="Windows"):
         asyncio.run(tools.run_command_result("echo should-not-run"))
+    with pytest.raises(PermissionError, match="Windows"):
+        tools._command_sandbox()
     tools.write_file("sub/data.txt", "before")
     tools.edit_file("sub/data.txt", "before", "after")
     assert (tmp_path / "sub" / "data.txt").read_text(encoding="utf-8") == "after"
@@ -438,6 +448,51 @@ def test_managed_job_kills_fast_descendants_and_bounds_pipe_cleanup(tmp_path, le
                 await asyncio.wait_for(task, 3)
         assert time.monotonic() - start < 3
         assert pids and not any(process_control.process_alive(pid) for pid in pids)
+
+    asyncio.run(scenario())
+
+
+@windows
+@pytest.mark.parametrize("writers", [(1, 2), (2,)], ids=["both-pipes", "stderr-only"])
+def test_managed_cleanup_does_not_require_pipe_eof(tmp_path, writers):
+    import _winapi
+
+    from backend.runtime.adapters.process import managed_process
+
+    # Hold copies of the child's two writers in the test process, outside its
+    # Job. Even terminating every member of the Job cannot produce EOF here.
+    code = """
+import _winapi, msvcrt, sys
+parent = _winapi.OpenProcess(0x40, False, int(sys.argv[1]))
+try:
+    print(*[_winapi.DuplicateHandle(_winapi.GetCurrentProcess(), msvcrt.get_osfhandle(fd),
+                                    parent, 0, False, _winapi.DUPLICATE_SAME_ACCESS)
+            for fd in map(int, sys.argv[2:])], flush=True)
+finally:
+    _winapi.CloseHandle(parent)
+"""
+
+    async def scenario():
+        copies = []
+
+        def close_writers():
+            while copies:
+                _winapi.CloseHandle(copies.pop())
+
+        guard = asyncio.get_running_loop().call_later(6, close_writers)
+        try:
+            async with managed_process(
+                [sys._base_executable, "-c", code, str(os.getpid()), *map(str, writers)],
+                str(tmp_path), capture_stderr=True,
+            ) as proc:
+                copies.extend(map(int, (await asyncio.wait_for(proc.stdout.readline(), 3)).split()))
+                assert len(copies) == len(writers)
+                start = time.monotonic()
+            assert time.monotonic() - start < 3
+            assert proc.returncode is not None and proc._transport.is_closing()
+        finally:
+            guard.cancel()
+            close_writers()
 
     asyncio.run(scenario())
 
