@@ -83,6 +83,8 @@ def _win32_main(argv):
             job, _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
         )
     try:
+        if host_closed.is_set():
+            return 0
         try:
             child = subprocess.Popen(
                 argv,

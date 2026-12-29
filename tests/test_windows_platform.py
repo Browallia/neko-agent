@@ -462,3 +462,113 @@ def test_server_ctl_handoff_active_tracks_live_helper_identity(tmp_path):
     assert not (rt / "restart.handoff.json").exists()
 
 
+def test_service_supervisor_windows_start_stop_and_abrupt_host_exit(tmp_path):
+    """Real Windows ServiceSupervisor test: piped start, clean stop, and abrupt host exit reap full process tree."""
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+
+    from backend.plugins.daemon import ServiceSupervisor
+
+    if not fs_security.IS_WINDOWS:
+        pytest.skip("Windows ServiceSupervisor watchdog lifecycle test")
+
+    worker_script = tmp_path / "service_child.py"
+    worker_script.write_text(
+        "import json, os, subprocess, sys, time\n"
+        "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "print(json.dumps({'child': os.getpid(), 'grandchild': grandchild.pid}), flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    exe_name = Path(sys.executable).stem
+
+    def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not process_control.process_alive(pid):
+                return True
+            time.sleep(0.05)
+        return not process_control.process_alive(pid)
+
+    # 1. Start with capture_output=True + clean supervisor.close() reaps child and grandchild
+    async def run_start_stop():
+        sup = ServiceSupervisor(
+            allowed=(exe_name,),
+            data_dir=tmp_path / "svc1",
+            get_secrets=lambda: {},
+            changed=lambda: None,
+        )
+        try:
+            proc = await sup.spawn(
+                exe_name,
+                (str(worker_script),),
+                binary_path=sys.executable,
+                capture_output=True,
+            )
+            assert proc.stdout is not None
+            raw = await asyncio.wait_for(proc.stdout.readline(), timeout=10)
+            pids = json.loads(raw.decode("utf-8"))
+            assert process_control.process_alive(pids["child"])
+            assert process_control.process_alive(pids["grandchild"])
+        finally:
+            await sup.close()
+        return pids
+
+    pids1 = asyncio.run(run_start_stop())
+    assert _wait_dead(pids1["child"]), f"child {pids1['child']} survived clean stop"
+    assert _wait_dead(pids1["grandchild"]), f"grandchild {pids1['grandchild']} survived clean stop"
+
+    # 2. Abrupt host exit (hard kill of parent process) triggers watchdog EOF to reap child and grandchild
+    pid_file = tmp_path / "abrupt_pids.json"
+    host_script = tmp_path / "abrupt_host.py"
+    host_script.write_text(
+        "import asyncio, json, sys\n"
+        "from pathlib import Path\n"
+        "from backend.plugins.daemon import ServiceSupervisor\n"
+        "async def main():\n"
+        "    worker, pid_out, svc_dir, exe_name = sys.argv[1:5]\n"
+        "    sup = ServiceSupervisor((exe_name,), Path(svc_dir), lambda: {}, lambda: None)\n"
+        "    proc = await sup.spawn(exe_name, (worker,), binary_path=sys.executable, capture_output=True)\n"
+        "    line = await asyncio.wait_for(proc.stdout.readline(), timeout=10)\n"
+        "    Path(pid_out).write_bytes(line)\n"
+        "    print('READY', flush=True)\n"
+        "    await asyncio.Future()\n"
+        "asyncio.run(main())\n",
+        encoding="utf-8",
+    )
+    host_proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(host_script),
+            str(worker_script),
+            str(pid_file),
+            str(tmp_path / "svc2"),
+            exe_name,
+        ],
+        cwd=str(runtime.PROJECT_ROOT),
+        env={**os.environ, "PYTHONPATH": str(runtime.PROJECT_ROOT)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert host_proc.stdout is not None
+        ready_line = host_proc.stdout.readline().strip()
+        assert ready_line == "READY", host_proc.stderr.read() if host_proc.stderr else ""
+        pids2 = json.loads(pid_file.read_text(encoding="utf-8"))
+        assert process_control.process_alive(pids2["child"])
+        assert process_control.process_alive(pids2["grandchild"])
+        # Abruptly terminate the host process (simulating crash / TerminateProcess)
+        host_proc.kill()
+        host_proc.wait(timeout=5)
+        assert _wait_dead(pids2["child"]), f"child {pids2['child']} survived abrupt host exit"
+        assert _wait_dead(pids2["grandchild"]), f"grandchild {pids2['grandchild']} survived abrupt host exit"
+    finally:
+        if host_proc.poll() is None:
+            host_proc.kill()
+            host_proc.wait(timeout=5)
+
+
+
