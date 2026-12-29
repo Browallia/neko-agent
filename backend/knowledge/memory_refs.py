@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from backend.core.retrieval import tokenize
-from backend.knowledge import memory_review
+from backend.knowledge import memory_review, wiki
 from backend.safety.secret_detector import SECRET
 
 _STOP = frozenset(
@@ -59,6 +59,8 @@ _EMPTY = Context()
 
 def serialize(db, context, query, reply, tool_trace, *, choice=None):
     context = context or _EMPTY
+    for pid in context.injected_wiki:
+        wiki.record_hit(db, pid)
     refs, seen_wiki = [], set()
     for call in tool_trace:
         ref = call.get("wiki_page") or {}

@@ -127,6 +127,7 @@ import {
   type SkillSummary,
 } from "./components/skills";
 import { Gauges, type Quotas } from "./components/insights";
+import { MessageFeedback } from "./components/message-feedback.tsx";
 import { DreamReportView } from "./components/dream-report";
 import { MorningBriefingCard } from "./components/morning-briefing-card";
 import { BriefingHistoryPanel } from "./components/briefing-history-panel";
@@ -241,7 +242,9 @@ type DreamStatus = {
   started_at?: string | null;
   finished_at?: string | null;
   last_run?: string | null;
-  last_status: "idle" | "running" | "done" | "error";
+  last_status: "idle" | "running" | "done" | "error" | "skipped";
+  last_skipped_at?: string | null;
+  skip_reason?: "no_new_signals" | null;
   summary?: string;
   error?: string;
 };
@@ -2653,6 +2656,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <>
         {!chat && t.content && quoteButton(t, "user")}
         {quoteButton(t, "assistant")}
+        {!blocked && chat && !t.system_record && !t.callback_subtask_id && t.context_kind === "chat" &&
+          t.content.trim() && t.reply.trim() && generatingId !== t.id && <MessageFeedback key={t.id}
+            send={(action, correction) => api(`messages/${t.id}/feedback`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action, correction }),
+            })} />}
         {!t.archived && (
           <button type="button" aria-label={tr("记住")} title={tr("记住")}
             disabled={blocked}
@@ -2713,7 +2723,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     ?? routineJobs.find((job) => job.kind === "morning");
   const dreamJobs = routineJobs.filter(job => job.kind === "dreaming");
   const dreamJob = dreamJobs.find(job => job.enabled) ?? dreamJobs[0];
-  const lastDreamRun = dreamJob?.last_run || dreamStatus.last_run;
+  const lastDreamRun = dreamStatus.last_run || dreamJob?.last_run;
 
   async function runSchedule(j: Job) {
     const isDream = j.kind === "dreaming";
@@ -4758,6 +4768,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         </b>
                         {lastDreamRun && (
                           <p>{tr("最近整理 ·")} {stamp(lastDreamRun)}</p>
+                        )}
+                        {dreamStatus.last_status === "skipped" && dreamStatus.skip_reason === "no_new_signals" && (
+                          <p role="status">{tr("没有新信号，已跳过本次夜间整理")}
+                            {dreamStatus.last_skipped_at && <> · {stamp(dreamStatus.last_skipped_at)}</>}
+                          </p>
                         )}
                         {dreamJob ? (
                           jobButtons(dreamJob)

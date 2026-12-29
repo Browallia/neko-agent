@@ -15,12 +15,16 @@ from backend.core import delivery_gate, events, i18n, storage, todos
 from backend.core.storage import database, propose_memory
 from backend.knowledge import (
     dreaming,
+    dreaming_health,
+    dreaming_schedule,
     job_runs,
     loose_ends,
     organizer,
     topic_backfill,
     topics,
     watches,
+    wiki,
+    wiki_archive,
 )
 from backend.runtime import aux_llm, budget_guard, tool_output
 
@@ -155,6 +159,8 @@ def update_schedule(sid: int, body: SchedulePatch):
             ).fetchone()
         except sqlite3.IntegrityError:
             raise HTTPException(409, "该时刻已有同类任务") from None
+        if row["kind"] == "dreaming" and (row["at"], row["enabled"]) != (existing["at"], existing["enabled"]):
+            db.execute("DELETE FROM settings WHERE key GLOB ?", (f"{dreaming_schedule.RETRY_PREFIX}{sid}:*",))
         if row["kind"] in ("morning", "weekly_briefing"):
             db.notify("briefing")
         return row
@@ -168,6 +174,8 @@ def delete_schedule(sid: int):
         ).fetchone()
         if not row:
             raise HTTPException(404, i18n.ui_text(db, "schedule.missing"))
+        if row["kind"] == "dreaming":
+            db.execute("DELETE FROM settings WHERE key GLOB ?", (f"{dreaming_schedule.RETRY_PREFIX}{sid}:*",))
         if row["kind"] in ("morning", "weekly_briefing", "custom_watch"):
             # Also refresh open schedule panels on other clients after deleting a watch.
             db.notify("briefing")
@@ -243,16 +251,26 @@ def morning_events(db, day, digest_text):
     ]
 
 
-def _dream(now, at, manual):
-    with budget_guard.dreaming_run() as budget:
-        return _dream_with_budget(now, at, manual, budget)
+def _dream(now, at, manual, *, plugin_facts=None, scheduled_start=None, watermarks=None):
+    token = aux_llm.surface_failure.set(dreaming_schedule.failure_reason if not manual else None)
+    try:
+        with budget_guard.dreaming_run() as budget:
+            return _dream_with_budget(now, at, manual, budget, plugin_facts, scheduled_start, watermarks)
+    finally:
+        aux_llm.surface_failure.reset(token)
 
 
-def _dream_with_budget(now, at, manual, budget):
+def _dream_with_budget(now, at, manual, budget, plugin_facts, scheduled_start, watermarks):
     run = job_runs.current()
 
     def stage(name, fn, default=None):
-        return run.stage(name, fn, default, budget=budget)
+        return run.stage(name, fn, default, budget=budget,
+                         fail_if=dreaming_schedule.failure_reason if not manual else None)
+
+    def required_stage(name, fn):
+        if not manual and budget and budget.paused:
+            raise budget_guard.BudgetExceeded(budget.hit)
+        return run.stage(name, fn, required=True)
 
     result = stage("topics", lambda: topics.backfill_topics(
         now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW), {})
@@ -260,24 +278,50 @@ def _dream_with_budget(now, at, manual, budget):
     stage("reconcile", lambda: topics.reconcile_open_topics(now=now))
     with database() as db:
         briefing_day = (
-            now.date().isoformat() if manual else dreaming.briefing_day_for(now, at, db)
+            now.date().isoformat() if manual else dreaming.briefing_day_for(scheduled_start or now, at, db)
         )
     stage("spaces", lambda: dreaming.discover_spaces(briefing_day, now=now))
     conflicts, conflict_data = stage("memory", dreaming.review_shared_memory) or ("", [])
     _, _, skills = stage("skills", lambda: dreaming.discover_skills(briefing_day, now=now)) or ("", [], [])
     verified = stage("lint", dreaming.verify_lint, [])
 
+    wiki_audit = None
+    own_wiki_revisions = 0
+
     def curate():
+        nonlocal wiki_audit, own_wiki_revisions
+        wiki_audit = wiki_archive.maintain(now)
+        if wiki_audit["archived"]:
+            own_wiki_revisions += 1
         dreaming.unattended_curation.set(True)  # isolated stage context
         with database() as db:
-            dreaming.curate_wiki(db, today=now, scope="recent")
+            curation = dreaming.curate_wiki(db, today=now, scope="recent")
+        if curation and (curation.get("merged") or curation.get("pruned")):
+            own_wiki_revisions += 1
+            if wiki_audit["archived"]:
+                with database() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    archive = dreaming_schedule.get(db, dreaming_schedule.LAST_WIKI_CURATION_KEY)
+                    if archive and archive["rollback_sha"] == wiki_audit["rollback_sha"]:
+                        dreaming_schedule.put(db, dreaming_schedule.LAST_WIKI_CURATION_KEY, {
+                            **archive, "timestamp": wiki.now(), "merged": curation["merged"],
+                            "pruned": curation["pruned"],
+                        })
 
     def relations():
+        nonlocal own_wiki_revisions
         with database() as db:
-            dreaming.extract_wiki_relations(db)
+            result = dreaming.extract_wiki_relations(db)
+        if result and result.get("revision_changed"):
+            own_wiki_revisions += 1
 
     stage("wiki", curate)
     stage("relations", relations)
+    if watermarks is not None:
+        with database() as db:
+            revision = wiki.revision(db)
+        if revision == watermarks["wiki"] + own_wiki_revisions:
+            watermarks["wiki"] = revision
 
     def review():
         with database() as db:
@@ -285,21 +329,28 @@ def _dream_with_budget(now, at, manual, budget):
         with database() as db:
             return dreaming.collect_review_delta(db, now.date())
 
-    review_data = run.stage("review", review, required=True)
-    tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
-    plugin_facts = stage("facts", lambda: dreaming._collect_plugin_dreaming_facts_sync(
-        now, tz_name, briefing_day), ())
+    review_data = required_stage("review", review)
+    if plugin_facts is None:
+        plugin_facts = _dream_facts(now, briefing_day, stage)
 
     def build():
+        attention = dreaming_health.check()
         with database() as db:
-            return dreaming.build_dream_report(
+            report = dreaming.build_dream_report(
                 db, now, review_data=review_data, reclassified=reclassified,
                 verified_lint=verified, conflicts_text=conflicts, plugin_facts=plugin_facts,
                 local_only=bool((budget and budget.paused) or run.failures >= 3),
             )
+        if wiki_audit is not None:
+            report["wiki_audit"] = wiki_audit
+        if attention:
+            report["attention"] = attention
+        return report
 
-    report = run.stage("report", build, required=True)
+    report = required_stage("report", build)
     stage("loose_ends", lambda: loose_ends.scan(now, report))
+    if not manual and budget and budget.paused:
+        raise budget_guard.BudgetExceeded(budget.hit)
     lang = report.get("language", i18n.DEFAULT_LANGUAGE)
     if budget and (budget.paused or budget.cloud_limit_hit):
         report["brief_note"] = " ".join(filter(None, (report.get("brief_note"), "Nightly limit reached; some analysis was skipped." if lang == "en" else budget_guard.PAUSE_NOTICE)))
@@ -311,6 +362,12 @@ def _dream_with_budget(now, at, manual, budget):
     if reclassified:
         summary += " · " + i18n.t("dream.filed", lang, n=len(reclassified))
     return report, summary, briefing_day, conflict_data, skills
+
+
+def _dream_facts(now, briefing_day, stage):
+    tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
+    return stage("facts", lambda: dreaming._collect_plugin_dreaming_facts_sync(
+        now, tz_name, briefing_day), ())
 
 
 def _due(job, now):
@@ -365,26 +422,41 @@ def _publish_weekly_message(db, now, *, week_key=None, plugin_sections):
     return message_id, payload
 
 
-def run(sid, manual=False, now=None):
+def run(sid, manual=False, now=None, *, chat_busy=None):
     now = now or datetime.now().astimezone()
+    if now.tzinfo is None:
+        now = now.astimezone()
+    slot = None
     with database() as db:
         probe = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
         if not probe:
             raise HTTPException(404, i18n.ui_text(db, "schedule.missing"))
-        if not manual and not _due(probe, now):
+        is_dream = probe["kind"] == "dreaming"
+        is_weekly = probe["kind"] == "weekly_briefing"
+        if not manual and is_dream:
+            db.execute("BEGIN IMMEDIATE")
+            dreaming_schedule.expire(db, now, schedule_id=sid)
+            probe = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
+            if not probe or not (slot := dreaming_schedule.due(db, probe, now)):
+                return
+            if dreaming_schedule.busy(db, chat_busy):
+                dreaming_schedule.defer(db, probe, slot, now, "busy")
+                return
+        elif not manual and not _due(probe, now):
             return
         if probe["kind"] == "custom_watch":
             raise HTTPException(422, "盯梢使用独立运行入口")
-        is_dream = probe["kind"] == "dreaming"
-        is_weekly = probe["kind"] == "weekly_briefing"
 
     with events.activity("dreaming" if is_dream else "briefing", start_work=not manual) as admitted:
         if not admitted:
             if manual:
                 raise HTTPException(503, "服务正在更新")
+            if slot:
+                with database() as db:
+                    dreaming_schedule.defer(db, probe, slot, now, "busy")
             return
         with job_runs.record(probe["kind"], sid):
-            return _run(sid, manual, now, probe, is_dream, is_weekly)
+            return _run(sid, manual, now, probe, is_dream, is_weekly, slot=slot, chat_busy=chat_busy)
 
 
 def _refresh_card(mid, future):
@@ -408,7 +480,7 @@ def _attach_refresh(mid, late):
         late[0].add_done_callback(lambda future: _dispatch(f"digest-{mid}", _refresh_card, mid, future))
 
 
-def _run(sid, manual, now, probe, is_dream, is_weekly):
+def _run(sid, manual, now, probe, is_dream, is_weekly, *, slot=None, chat_busy=None):
     if is_dream and not dreaming.begin_run(
         sid,
         trigger="manual" if manual else "scheduled",
@@ -429,15 +501,53 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
         if not is_dream:
             run_state.log("digest", "running", started)
         if is_dream:
+            schedule_start = slot[0] if slot else None
+            scheduled_day = schedule_start.date().isoformat() if slot else None
+            with database() as db:
+                briefing_day = now.date().isoformat() if manual else dreaming.briefing_day_for(schedule_start, probe["at"], db)
+            # Probe the existing consent-filtered provider path once. Only a digest is persisted.
+            plugin_facts = run_state.stage("facts", lambda: dreaming._collect_plugin_dreaming_facts_sync(
+                now, tz_name, briefing_day,
+            ), ())
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if slot and not _same_dream_slot(db, sid, probe, scheduled_day):
+                    dreaming.abort_run()
+                    return
+                if slot and dreaming_schedule.busy(db, chat_busy):
+                    dreaming_schedule.defer(db, probe, slot, now, "busy")
+                    run_state.skip_reason = "busy"
+                    dreaming.abort_run()
+                    return
+                watermarks = dreaming_schedule.watermarks(db, plugin_facts)
+                if (
+                    slot and slot[2] is None and not run_state.failures and not run_state.skipped
+                    and watermarks == dreaming_schedule.get(db, dreaming_schedule.WATERMARK_KEY)
+                ):
+                    dreaming_schedule.close(db, sid, scheduled_day)
+                    outcome = dreaming_schedule.outcome(db, "skipped", sid, now)
+                    run_state.skip_reason = "no_new_signals"
+                else:
+                    outcome = None
+            if outcome:
+                return {"status": "skipped", "reason": "no_new_signals",
+                        "dreaming": dreaming.complete_run(outcome)}
             report, summary, briefing_day, conflicts, skills = _dream(
-                now, probe["at"], manual
+                now, probe["at"], manual, plugin_facts=plugin_facts,
+                scheduled_start=schedule_start, watermarks=watermarks,
             )
             markdown = dreaming.render_dream_markdown(report)
             # The existing schedule tool can return result to main chat. Keep
             # offline plugin evidence confined to the report artifacts.
             result = markdown
-            if "plugin_signals" in report or "plugin_signal_meta" in report:
-                result = dreaming.render_dream_markdown(report, include_plugin_signals=False)
+            if (
+                any(key in report for key in ("plugin_signals", "plugin_signal_meta", "attention"))
+                or any(item["kind"] == "behavior" for item in report["proposals"])
+            ):
+                result = dreaming.render_dream_markdown({
+                    **{key: value for key, value in report.items() if key != "attention"},
+                    "proposals": [item for item in report["proposals"] if item["kind"] != "behavior"],
+                }, include_plugin_signals=False)
         elif is_weekly:
             week_key = dreaming.previous_completed_week_key(now.date())
             week_key, start_date, end_date = dreaming._iso_week_bounds(week_key)
@@ -473,9 +583,10 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             job = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
             if not job:
                 raise HTTPException(404, i18n.ui_text(db, "schedule.missing"))
-            if not manual and not _due(job, now):
-                if is_dream:
-                    dreaming.abort_run()
+            if slot and not _same_dream_slot(db, sid, probe, scheduled_day):
+                dreaming.abort_run()
+                return
+            if not manual and not is_dream and not _due(job, now):
                 return
             if is_dream:
                 dreaming.write_report(report, markdown)
@@ -486,6 +597,13 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                     dreaming.report_highlights(report, manual),
                     conflicts,
                     skills,
+                )
+                if not run_state.failures and not run_state.skipped:
+                    dreaming_schedule.put(db, dreaming_schedule.WATERMARK_KEY, watermarks)
+                if slot:
+                    db.execute("DELETE FROM settings WHERE key=?", (dreaming_schedule.retry_key(sid, scheduled_day),))
+                outcome = dreaming_schedule.outcome(
+                    db, "done", sid, now, trigger="manual" if manual else "scheduled",
                 )
             elif is_weekly:
                 message_id, weekly_payload = _publish_weekly_message(
@@ -547,9 +665,8 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                 (
                     result,
                     now.isoformat(timespec="seconds"),
-                    now.date().isoformat()
-                    if not manual
-                    else job["last_scheduled_day"],
+                    scheduled_day if slot else now.date().isoformat()
+                    if not manual else job["last_scheduled_day"],
                     sid,
                 ),
             ).fetchone()
@@ -558,12 +675,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
         if message_id is not None:
             data["message_id"] = message_id
         if is_dream:
-            data["dreaming"] = dreaming.finish_run(
-                sid,
-                finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-                last_run=data["last_run"],
-                summary=summary,
-            )
+            data["dreaming"] = dreaming.complete_run(outcome, last_run=data["last_run"], summary=summary)
             events.publish("topics")
             domain_events.append(("dreaming.report_ready", {
                 "day": briefing_day, "summary": summary, "skills_count": len(skills),
@@ -575,12 +687,30 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
         return data
     except Exception as exc:
         if is_dream:
-            dreaming.fail_run(
-                sid,
-                finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-                error=job_runs.error_class(exc),
-            )
+            try:
+                with database() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    failed_at = now + timedelta(seconds=time.monotonic() - started)
+                    if slot and _same_dream_slot(db, sid, probe, scheduled_day):
+                        if dreaming_schedule.failure_reason(exc) == "retry" and failed_at < slot[1]:
+                            dreaming_schedule.defer(db, probe, slot, failed_at, "retry")
+                        else:
+                            dreaming_schedule.close(db, sid, scheduled_day)
+                    outcome = dreaming_schedule.outcome(
+                        db, "error", sid, failed_at, trigger="manual" if manual else "scheduled",
+                        error=job_runs.error_class(exc),
+                    )
+            except sqlite3.Error:
+                dreaming.abort_run()
+                logger.warning("Dreaming could not persist its last outcome")
+            else:
+                dreaming.complete_run(outcome)
         raise
+
+
+def _same_dream_slot(db, sid, probe, day):
+    job = db.execute("SELECT at,enabled,last_scheduled_day FROM schedules WHERE id=?", (sid,)).fetchone()
+    return bool(job and job["enabled"] and job["at"] == probe["at"] and (job["last_scheduled_day"] or "") < day)
 
 
 @api.get("/routine-runs")
@@ -720,12 +850,20 @@ def _dispatch(key, fn, *args, **kwargs):
     threading.Thread(target=work, name=f"schedule-{key}", daemon=True).start()
 
 
-def tick(now):
+def tick(now, *, chat_busy=None):
+    with _worker_lock:
+        active = tuple(key for key in _workers if type(key) is int)
     with database() as db:
+        dreaming_schedule.expire(db, now, active=active)
         jobs = db.execute("SELECT * FROM schedules WHERE kind!='custom_watch' ORDER BY at,id").fetchall()
-    for job in jobs:
-        if _due(job, now):
-            _dispatch(job["id"], run, job["id"], now=now)
+        due = [job["id"] for job in jobs if (
+            dreaming_schedule.due(db, job, now) if job["kind"] == "dreaming" else _due(job, now)
+        )]
+    for sid in due:
+        if chat_busy is None:
+            _dispatch(sid, run, sid, now=now)
+        else:
+            _dispatch(sid, run, sid, now=now, chat_busy=chat_busy)
     _dispatch("topics", _incremental_topics, now)
 
 
@@ -740,7 +878,7 @@ def publish_minute(now, previous):
         events.publish("briefing")
 
 
-async def scheduler():
+async def scheduler(*, chat_busy=None):
     await asyncio.to_thread(job_runs.recover)
     previous = None
     while True:
@@ -750,7 +888,10 @@ async def scheduler():
             if minute != previous:
                 await asyncio.to_thread(publish_minute, minute, previous)
                 previous = minute
-            await asyncio.to_thread(tick, now)
+            if chat_busy is None:
+                await asyncio.to_thread(tick, now)
+            else:
+                await asyncio.to_thread(tick, now, chat_busy=chat_busy)
         except Exception:
             logger.exception("读取定时任务失败")
         await asyncio.sleep(30)

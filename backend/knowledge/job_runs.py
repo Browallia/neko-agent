@@ -56,7 +56,10 @@ def record(kind, sid):
     status = "failed"
     try:
         yield run
-        status = "partial" if run.failures or run.skipped else "success"
+        status = (
+            "skipped" if run.skip_reason else
+            "partial" if run.failures or run.skipped else "success"
+        )
     except BaseException as exc:
         run.error = error_class(exc)
         raise
@@ -73,7 +76,7 @@ def record(kind, sid):
                 summary=?,error_class=?,lease_until=NULL WHERE id=? AND status='running' """,
                 (
                     status,
-                    f"failed_stages={run.failures};skipped={run.skipped}",
+                    run.skip_reason or f"failed_stages={run.failures};skipped={run.skipped}",
                     run.error,
                     rid,
                 ),
@@ -85,6 +88,7 @@ class Run:
         self.id = rid
         self.failures = 0
         self.skipped = 0
+        self.skip_reason = None
         self.error = None
 
     def log(self, name, status, started, reason=None):
@@ -124,7 +128,7 @@ class Run:
             self.log("publish", status, started)
 
     def stage(
-        self, name, fn, default=None, *, budget=None, timeout=None, required=False
+        self, name, fn, default=None, *, budget=None, timeout=None, required=False, fail_if=None
     ):
         started = time.monotonic()
         key = (storage.ROOT, name)
@@ -179,7 +183,7 @@ class Run:
             self.log(
                 name, "timeout" if isinstance(exc, TimeoutError) else "failed", started
             )
-            if required:
+            if required or (fail_if and fail_if(exc)):
                 raise
             return default
         self.log(name, "success", started)

@@ -71,11 +71,12 @@ class ChatResponse(StreamingResponse):
         self.detached = detached
 
     async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            # ASGI can stop during send(), with the body suspended at a yield.
-            self.detached.set()
+        with events.activity("chat_stream"):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                # ASGI can stop during send(), with the body suspended at a yield.
+                self.detached.set()
 
 
 def chat_lock(app):

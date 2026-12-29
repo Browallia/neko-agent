@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -381,15 +382,16 @@ def upsert_relation_edges(
         lbl = relation_label(rel, item.get("relation_label") or item.get("reason") or item.get("label"))
         seen.add((src, dst))
         existing = db.execute(
-            "SELECT kind FROM wiki_links WHERE source_id=? AND target_id=?",
+            "SELECT kind,relation,relation_label FROM wiki_links WHERE source_id=? AND target_id=?",
             (src, dst),
         ).fetchone()
         if existing:
-            db.execute(
-                """UPDATE wiki_links SET kind=CASE WHEN kind='semantic' THEN 'relation' ELSE kind END,
-                   relation=?, relation_label=? WHERE source_id=? AND target_id=?""",
-                (rel, lbl, src, dst),
-            )
+            if (existing["relation"], existing["relation_label"]) != (rel, lbl) or existing["kind"] == "semantic":
+                db.execute(
+                    """UPDATE wiki_links SET kind=CASE WHEN kind='semantic' THEN 'relation' ELSE kind END,
+                       relation=?, relation_label=? WHERE source_id=? AND target_id=?""",
+                    (rel, lbl, src, dst),
+                )
         else:
             db.execute(
                 "INSERT INTO wiki_links(source_id, target_id, kind, relation, relation_label) VALUES (?, ?, 'relation', ?, ?)",
@@ -1028,9 +1030,16 @@ class WikiGitRepo:
         return bool(self._git)
 
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        for key in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
         return subprocess.run(
-            [self._git, *args],
+            [self._git, "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false",
+             "-c", "core.fsmonitor=false", *args],
             cwd=str(self.root),
+            env=env,
             capture_output=True,
             text=True,
             timeout=10,
@@ -1041,7 +1050,10 @@ class WikiGitRepo:
         if not self._git:
             return False
         self.root.mkdir(parents=True, exist_ok=True)
-        if not (self.root / ".git").exists():
+        metadata = self.root / ".git"
+        if metadata.is_symlink() or (metadata.exists() and not metadata.is_dir()):
+            return False
+        if not metadata.exists():
             init = self._run("init", "-q")
             if init.returncode != 0:
                 return False
@@ -1141,12 +1153,18 @@ class WikiGitRepo:
 
     def stage_rollback(self, db, sha):
         """Read the complete target before touching SQLite or the live checkout."""
+        from backend.knowledge import wiki_archive
+
         target = self._rollback_target(sha)
-        with tempfile.TemporaryDirectory() as folder, _GIT_LOCK:
+        scratch = storage.MEM / ".wiki-worktrees"
+        if scratch.is_symlink():
+            raise ValueError("Invalid Wiki worktree directory")
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="rollback-", dir=scratch) as folder, _GIT_LOCK:
             if self._run("worktree", "add", "--detach", folder, target).returncode:
                 raise RuntimeError("无法校验 Wiki 回滚快照")
             try:
-                return target, read_vault(db, Path(folder))
+                return target, read_vault(db, Path(folder)), wiki_archive.read_vault_archives(Path(folder))
             finally:
                 if self._run("worktree", "remove", "--force", folder).returncode:
                     logger.warning("Wiki 临时工作树注册清理失败")
@@ -1193,8 +1211,8 @@ def read_vault(db, root):
         raise ValueError("missing Wiki vault")
     restored: list[dict[str, Any]] = []
     valid_spaces = set(storage.labels(db, False).keys())
-    for md in sorted(root.rglob("*.md")):
-        if md.parent == root or ".git" in md.parts:
+    for md in sorted(root.glob("*/*.md")):
+        if md.parent.name == ".git":
             continue
         if md.is_symlink() or md.parent.is_symlink():
             raise ValueError("invalid Wiki symlink")
@@ -1213,10 +1231,12 @@ def read_vault(db, root):
 def restore_db_from_vault(db: sqlite3.Connection, restored=None) -> int:
     if restored is None:
         restored = read_vault(db, storage.MEM / "wiki")
-    current = {
-        (p["space_slug"], p["slug"]): p["id"]
-        for p in db.execute("SELECT id,space_slug,slug FROM wiki_pages")
-    }
+    current_rows = list(db.execute(
+        """SELECT w.id,w.space_slug,w.slug,h.accessed_at FROM wiki_pages w
+           LEFT JOIN wiki_page_hits h ON w.id=h.page_id"""
+    ))
+    current = {(p["space_slug"], p["slug"]): p["id"] for p in current_rows}
+    hits = {(p["space_slug"], p["slug"]): p["accessed_at"] for p in current_rows if p["accessed_at"]}
     echo_links = list(db.execute("SELECT id, wiki_page_id FROM decision_echoes WHERE wiki_page_id IS NOT NULL"))
     # Reserve explicit IDs first. Legacy pages reuse the current ID for the same space and slug when available.
     used_ids = set()
@@ -1242,6 +1262,9 @@ def restore_db_from_vault(db: sqlite3.Connection, restored=None) -> int:
         p["id"] = db.execute(
             f"INSERT INTO wiki_pages({columns}) VALUES ({marks})", tuple(patch.values())
         ).lastrowid
+    db.executemany("INSERT INTO wiki_page_hits VALUES(?,?)", (
+        (p["id"], hits[key]) for p in restored if (key := (p["space_slug"], p["slug"])) in hits
+    ))
     ids = {p["id"] for p in restored}
     remapped_ids = {
         current[key]: p["id"] for p in restored if (key := (p["space_slug"], p["slug"])) in current

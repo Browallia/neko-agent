@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
+from contextvars import ContextVar
 from ipaddress import ip_address
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -20,6 +21,9 @@ from backend.runtime.adapters import RuntimeAdapter, RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.openai_compat import OllamaAdapter, OpenAICompatAdapter
 
 logger = logging.getLogger(__name__)
+# Scheduled Dreaming can retry an exhausted route without changing the
+# best-effort contract for interactive or other auxiliary callers.
+surface_failure = ContextVar("auxiliary_surface_failure", default=None)
 
 
 def internal_routes() -> list[tuple[str, str]]:
@@ -245,6 +249,7 @@ def complete(
     route: tuple[str, str] | None = None,
     require_local: bool = False,
     internal: bool = False,
+    cloud_messages: list[dict[str, Any]] | None = None,
 ) -> Any:
     """Try configured routes, or pin one route. Only internal jobs opt in to CLI fallback."""
     candidates: list[tuple[str, str, RuntimeAdapter | None]]
@@ -260,7 +265,10 @@ def complete(
         candidates = [(prov, mod, None) for prov, mod in selected]
 
     budget = budget_guard.dreaming_budget.get()
+    failure = None
+    failure_policy = surface_failure.get()
     for provider, mod, injected in candidates[:max_attempts]:
+        count_usage = injected is None
         from backend.runtime.provider_registry import registry
 
         deadline = timeout
@@ -269,6 +277,14 @@ def complete(
             if provider not in registry.auxiliary_routes(allow_cli=True):
                 continue
             deadline = min(timeout, entry.descriptor.capabilities.aux_timeout_sec)
+        request_messages = messages
+        if cloud_messages is not None:
+            resolved = injected if injected is not None else adapters.get_adapter(provider)
+            local = _local_adapter(resolved, mod)
+            if local is None:
+                request_messages = cloud_messages
+            else:
+                injected = local  # Pin the endpoint used for the privacy decision.
         reservation = None
         text, tokens, meta = "", None, {}
         if budget is not None:
@@ -277,7 +293,7 @@ def complete(
                 break
             if (require_local or budget.local_unavailable and not budget.allow_cloud_fallback) and tier != "local_free":
                 continue
-            estimated = budget_guard.estimate(*(str(m.get("content", "")) for m in messages))
+            estimated = budget_guard.estimate(*(str(m.get("content", "")) for m in request_messages))
             with storage.database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 hit = budget_guard.check(db, tier, dreaming=budget.key, action="call")
@@ -298,7 +314,7 @@ def complete(
                 _invoke(
                     provider,
                     mod,
-                    messages,
+                    request_messages,
                     structured,
                     deadline=deadline,
                     adapter=injected,
@@ -311,11 +327,11 @@ def complete(
             completed = True
             if entry:
                 registry.auxiliary_result(entry, True)
-            if injected is None:
+            if count_usage:
                 storage.count_tokens(
                     provider,
                     tokens,
-                    *(str(m.get("content", "")) for m in messages),
+                    *(str(m.get("content", "")) for m in request_messages),
                     text,
                 )
             return _object(text) if structured else text
@@ -324,10 +340,17 @@ def complete(
                 registry.auxiliary_result(entry, False)
             if budget is not None and tier == "local_free":
                 budget.local_unavailable = True
+            if failure_policy and failure_policy(exc):
+                # A reachable fallback recovering from a provider error wins.
+                # If all fail, prefer a transient route we can try again.
+                if failure is None or failure_policy(exc) == "retry":
+                    failure = exc
             logger.warning("辅助调用失败 (%s, %s)", provider, type(exc).__name__)
         finally:
             if reservation is not None:
                 budget_guard.settle_call(reservation, tokens, text, usage=meta)
+    if failure is not None:
+        raise failure
     return {} if structured else ""
 
 

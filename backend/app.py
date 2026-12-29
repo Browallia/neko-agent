@@ -117,6 +117,7 @@ from backend.knowledge import (
     mentions,
     routines,
     topics,
+    user_feedback,
     watches,
     wiki,
 )
@@ -273,7 +274,7 @@ async def lifespan(app):
     def start_workers():
         scheduler.kick()
         return [
-            asyncio.create_task(routines.scheduler()),
+            asyncio.create_task(routines.scheduler(chat_busy=lambda: _dreaming_chat_busy(app))),
             asyncio.create_task(watches.watch_scheduler()),
             asyncio.create_task(routines.todo_scheduler()),
             asyncio.create_task(subtasks.worker()),
@@ -324,6 +325,11 @@ async def lifespan(app):
     finally:
         if registered is None:
             events.reset_shutdown()
+
+
+def _dreaming_chat_busy(app):
+    lock = getattr(app.state, "chat_lock", None)
+    return bool(getattr(app.state, "chat_execution", None) or (lock and lock.locked()))
 
 
 def _valid_token(request: Request, token_value: str | None = None) -> bool:
@@ -610,6 +616,7 @@ app.include_router(routines.api)
 app.include_router(wiki.api)
 app.include_router(echoes.api)
 app.include_router(dreaming.api)
+app.include_router(user_feedback.api)
 app.include_router(subtasks.api)
 app.get("/api/quotas")(quotas.snapshots)
 

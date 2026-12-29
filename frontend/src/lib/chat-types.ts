@@ -1,7 +1,7 @@
 import type { MemoryRef } from "./memory-trust";
 import type { MentionRef } from "./batch-a";
 import type { LooseEnd } from "./batch-d";
-import type { DreamProposalItem, TopicFollowupFields, TopicStatus } from "./dream-types";
+import type { DreamAttention, DreamProposalItem, DreamWikiAudit, TopicFollowupFields, TopicStatus } from "./dream-types";
 import type { DecisionData, DecisionReplyPayload } from "../components/decision-card";
 import type { Subtask } from "../components/subtasks";
 
@@ -65,6 +65,7 @@ export type BriefingWikiCuration = {
   rollback_sha?: string | null;
   merged_count: number;
   pruned_count: number;
+  archived_count?: number;
   merged?: { source_title: string; target_id?: number; target_title: string; reason?: string }[];
   pruned?: { title: string; reason?: string }[];
 };
@@ -211,6 +212,8 @@ export type MorningBriefing = {
     | { kind: "topics"; items: BriefingTopic[] }
     | { kind: "echoes"; items: { id: number; decision_quote?: string; due_date?: string; space_slug?: string }[] }
     | { kind: "wiki"; items: BriefingWikiItem[]; curation?: BriefingWikiCuration }
+    | { kind: "wiki_audit"; audit: DreamWikiAudit }
+    | { kind: "dream_attention"; items: DreamAttention[] }
     | { kind: "proposals"; count: number; items?: (Pick<DreamProposalItem, "id" | "kind" | "text"> & { title?: string })[] }
     | { kind: "plugin_sections"; items: BriefingPluginSection[] }
     | WatchDigestSection

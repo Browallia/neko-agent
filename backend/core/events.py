@@ -46,6 +46,11 @@ def _forget_stream(task):
         _streams.discard(task)
 
 
+def has_active_streams():
+    with _lock:
+        return any(not task.done() for task in _streams)
+
+
 def is_shutting_down():
     return shutdown_event.is_set()
 

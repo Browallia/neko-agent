@@ -382,7 +382,7 @@ def rollback_wiki(body: RollbackBody):
             logger.exception("无法为 Wiki 回滚至 %s 准备恢复快照", body.sha)
             raise HTTPException(500, "无法保存 Wiki 回滚前的快照，请检查本地 Wiki 仓库后重试。") from exc
         try:
-            target, restored = repo.stage_rollback(db, body.sha)
+            target, restored, archives = repo.stage_rollback(db, body.sha)
             db.execute("BEGIN IMMEDIATE")
             if expected != revision(db):
                 raise HTTPException(409, "Wiki 已更新，请重试")
@@ -390,6 +390,8 @@ def rollback_wiki(body: RollbackBody):
             # before checkout. The publisher excludes all surviving paths.
             db.execute("INSERT OR IGNORE INTO wiki_mirror_deletes SELECT space_slug,slug FROM wiki_pages")
             count = wiki_engine.restore_db_from_vault(db, restored)
+            db.execute("DELETE FROM wiki_archives")
+            db.executemany("INSERT INTO wiki_archives VALUES(?,?,?)", archives)
             export(db, "同步 Wiki 回滚镜像")
             db.commit()
         except HTTPException:
@@ -514,7 +516,20 @@ def _historical_page(db, page_id, as_of):
 @api.get("/wiki/{page_id}")
 def read_page(page_id: int, as_of: str | None = None):
     with database() as db:
-        return page(db, page_id) if as_of is None else _historical_page(db, page_id, as_of)
+        if as_of is not None:
+            return _historical_page(db, page_id, as_of)
+        db.execute("BEGIN IMMEDIATE")
+        item = page(db, page_id)
+        record_hit(db, page_id)
+        return item
+
+
+def record_hit(db, page_id):
+    db.execute("""INSERT INTO wiki_page_hits(page_id,accessed_at)
+        SELECT id,? FROM wiki_pages WHERE id=?
+        ON CONFLICT(page_id) DO UPDATE SET accessed_at=excluded.accessed_at
+        WHERE julianday(excluded.accessed_at)>julianday(wiki_page_hits.accessed_at)""",
+        (now(), page_id))
 
 
 @api.get("/wiki/{page_id}/history")
@@ -579,9 +594,13 @@ def read_for_tool(page_id, *, level="full", as_of=None, max_chars=6000, include_
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("max_chars 必须为正整数")
     with database() as db:
+        if as_of is None:
+            db.execute("BEGIN IMMEDIATE")
         item = page(db, page_id) if as_of is None else _historical_page(db, page_id, as_of)
         if item.get("found") is False:
             return item
+        if as_of is None:
+            record_hit(db, page_id)
         for field in ("timeline", "sources", "entities", "links", "raw_refs"):
             item.pop(f"{field}_json", None)
         body = item.get("conclusions") or ""
@@ -715,7 +734,7 @@ def export(db, event=None, *, after_commit=True, before=""):
 
 
 def publish_mirror(db, entries, *, deleted=()):
-    from backend.knowledge import wiki_engine
+    from backend.knowledge import wiki_archive, wiki_engine
 
     root = storage.MEM / "wiki"
     repo = wiki_engine.WikiGitRepo(root)
@@ -724,6 +743,13 @@ def publish_mirror(db, entries, *, deleted=()):
         repo.snapshot(before)
     all_pages = {r["id"]: unpack(r) for r in db.execute("SELECT * FROM wiki_pages ORDER BY id")}
     graph = wiki_engine.mirror_links(db, all_pages)
+    # Publish the archive copy before removing the matching live file.
+    for archived in db.execute("SELECT * FROM wiki_archives ORDER BY space_slug,slug"):
+        target = root / wiki_archive.archive_path(archived["space_slug"], archived["slug"])
+        if any(p.is_symlink() for p in (root, root / "archive", target.parent, target)):
+            raise ValueError("Wiki archive path contains a symlink")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write(target, archived["markdown"])
     live = {path(p) for p in all_pages.values()}
     for row in deleted:
         if path(row) not in live:

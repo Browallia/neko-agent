@@ -77,6 +77,7 @@ export type ProposalResolution = { id: string; action: "accept" | "dismiss" | "i
 export type ResolveProposal = (id: string, action: ProposalResolution["action"]) => Promise<boolean>;
 export const proposalLabels: Partial<Record<string, string>> = {
   get skill() { return tr("Skill 建议"); }, get space() { return tr("空间建议"); }, get memory() { return tr("记忆合并"); }, get route() { return tr("归类规则"); }, get preference() { return tr("偏好建议"); },
+  get behavior() { return tr("偏好建议"); },
 };
 export type DigestSensitivity = "normal" | "personal" | "sensitive";
 export const digestSensitivityLabels: Record<DigestSensitivity, string> = {
@@ -95,10 +96,23 @@ export type DreamCrossDomainNote = {
   evidence: ({ source: "plugin_fact"; plugin_id: string; fact_id: string; quote: string } |
     { source: "topic"; topic_id: number })[];
 };
+export type DreamWikiAudit = {
+  documents: number; bytes: number; oversized: number; page_limit_bytes: number;
+  cold_candidates: number; cold_days: number; archived: number; rollback_sha?: string | null;
+  largest_oversized?: { page_id: number; bytes: number }[];
+};
+export type DreamAttention =
+  | { code: "sqlite_unavailable" | "sqlite_integrity"; bytes?: number }
+  | { code: "service_log_errors"; errors: number; critical: number }
+  | { code: "orphan_worktrees" | "orphan_task_worktrees"; count: number }
+  | { code: "large_tmp"; area: "tmp" | "wiki_worktrees"; bytes: number }
+  | { code: "tmp_scan_limit"; area: "tmp" | "wiki_worktrees" };
 export type DreamReport = {
   version: 2; day: string; headline: string; stats: DreamStats; topics: DreamTopicItem[];
   todos: DreamTodoItem[]; insights: DreamInsightItem[]; proposals: DreamProposalItem[];
   brief_note: string; conflicts_text: string;
+  wiki_audit?: DreamWikiAudit;
+  attention?: DreamAttention[];
   plugin_signals?: DreamPluginSignal[];
   cross_domain_notes?: DreamCrossDomainNote[];
   plugin_signal_meta?: { cloud_skipped?: DreamPluginSource[] | null } | null;
@@ -172,6 +186,8 @@ export function filterDreamReport(report: DreamReport, space: string, now = Date
     },
     brief_note: "",
     conflicts_text: "",
+    wiki_audit: undefined,
+    attention: undefined,
     plugin_signals: undefined,
     cross_domain_notes: undefined,
     plugin_signal_meta: undefined,
@@ -180,7 +196,7 @@ export function filterDreamReport(report: DreamReport, space: string, now = Date
 
 export function dreamDetailsAvailable(report: DreamReport): boolean {
   return Boolean(report.todos.length || report.topics.length || report.insights.length ||
-    report.proposals.length || report.conflicts_text || report.brief_note || report.plugin_signals?.length ||
+    report.proposals.length || report.conflicts_text || report.brief_note || report.wiki_audit || report.attention?.length || report.plugin_signals?.length ||
     report.cross_domain_notes?.length || report.plugin_signal_meta?.cloud_skipped?.length);
 }
 

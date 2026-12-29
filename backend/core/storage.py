@@ -862,6 +862,23 @@ def init():
           created_at TEXT NOT NULL,resolved_at TEXT);
         CREATE TABLE IF NOT EXISTS friction_signals(
           id INTEGER PRIMARY KEY,kind TEXT,original TEXT,target TEXT,snippet TEXT,created_at TEXT);
+        CREATE TABLE IF NOT EXISTS user_feedback(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source TEXT NOT NULL CHECK(source IN ('main_chat','dreaming_proposal')),
+          target TEXT NOT NULL,
+          action TEXT NOT NULL,
+          correction TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          CHECK((source='main_chat' AND action IN ('like','dislike','correction'))
+             OR (source='dreaming_proposal' AND action IN ('accepted','ignored'))),
+          CHECK((action='correction') = (correction!='')));
+        CREATE INDEX IF NOT EXISTS user_feedback_target ON user_feedback(source,target,id DESC);
+        CREATE TABLE IF NOT EXISTS wiki_page_hits(
+          page_id INTEGER PRIMARY KEY REFERENCES wiki_pages(id) ON DELETE CASCADE,
+          accessed_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wiki_archives(
+          space_slug TEXT NOT NULL, slug TEXT NOT NULL, markdown TEXT NOT NULL,
+          PRIMARY KEY(space_slug,slug));
         CREATE TABLE IF NOT EXISTS space_topics(
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           space_slug TEXT NOT NULL REFERENCES spaces(slug),
@@ -1523,7 +1540,9 @@ def get_settings(db=None):
         rows = {
             r["key"]: r["value"]
             for r in conn.execute(
-                "SELECT key,value FROM settings WHERE key NOT IN (?, ?) AND key NOT GLOB 'internal:topic-backfill:*'",
+                """SELECT key,value FROM settings WHERE key NOT IN (?, ?) AND key NOT GLOB 'internal:topic-backfill:*'
+                AND key NOT GLOB 'dreaming_retry_state:*' AND key NOT GLOB 'internal:dreaming:*'
+                AND key NOT IN ('dreaming_watermarks','dreaming_last_outcome')""",
                 (MORNING_MANUAL_DAY_KEY, RETIRED_CHAT_SETTING),
             )
         }

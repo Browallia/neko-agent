@@ -10,6 +10,7 @@ import { TopicFollowups, TopicWait } from "./topic-followups";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
 import { BriefingActions, hasWatchUpdates, WatchDigest } from "./watch-notices";
 import { briefingDigest, briefingSummary } from "../lib/briefing-text";
+import { DreamAttentionList, WikiAuditSummary } from "./dream-maintenance.tsx";
 import { ProposalActions } from "./proposal-actions";
 import "./morning-briefing-card.css";
 
@@ -91,7 +92,7 @@ export function MorningBriefingCard({
   const actionCount = digest.actionable.length + pending + echoes.length + looseCount + proposalCount;
   const wiki = sections.find(section => section.kind === "wiki");
   const hasWiki = wiki?.items.some(item => !removedWikiIds.has(item.id))
-    || wiki?.curation?.merged_count || wiki?.curation?.pruned_count;
+    || wiki?.curation?.merged_count || wiki?.curation?.pruned_count || wiki?.curation?.archived_count;
 
   async function complete(id: number) {
     if (inFlight.current.has(id)) return;
@@ -219,6 +220,10 @@ export function MorningBriefingCard({
             </ul>
           </section>
         );
+      case "dream_attention":
+        return section.items.length ? <DreamAttentionList key={section.kind} items={section.items} className="morning-section" /> : null;
+      case "wiki_audit":
+        return <WikiAuditSummary key={section.kind} audit={section.audit} className="morning-section" />;
       case "wiki": {
         const wikiItems = section.items.filter((item) => !removedWikiIds.has(item.id));
         const extraCount = wikiItems.length - collapsedWikiLimit;
@@ -226,13 +231,14 @@ export function MorningBriefingCard({
         const visibleItems = wikiExpanded ? wikiItems : wikiItems.slice(0, collapsedWikiLimit);
         const curation = section.curation;
         const hasCuration = Boolean(
-          curation && (curation.merged_count > 0 || curation.pruned_count > 0),
+          curation && (curation.merged_count > 0 || curation.pruned_count > 0 || curation.archived_count),
         );
         if (!visibleItems.length && !hasCuration) return null;
 
         const curationParts: string[] = [];
         if (curation?.merged_count) curationParts.push(tr("合并 {0} 篇", curation.merged_count));
         if (curation?.pruned_count) curationParts.push(tr("清理 {0} 篇", curation.pruned_count));
+        if (curation?.archived_count) curationParts.push(tr("归档 {0} 篇", curation.archived_count));
         const sha = curation?.rollback_sha || null;
         const isRolledBack = Boolean(sha && rolledBackSha === sha);
 
@@ -472,7 +478,7 @@ export function MorningBriefingCard({
 
   const overview = [];
   const updates = [];
-  const order = ["watch_digest", "todos", "loose_ends", "echoes", "proposals", "wiki", "topics", "plugin_sections"];
+  const order = ["dream_attention", "watch_digest", "todos", "loose_ends", "echoes", "proposals", "wiki", "wiki_audit", "topics", "plugin_sections"];
   if (!isWeekly) {
     const open = (target: BriefingTarget) => {
       if (target.kind === "echo") openEcho(target.id);
@@ -484,7 +490,7 @@ export function MorningBriefingCard({
   for (const section of [...sections].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
     const content = renderSection(section);
     if (!content) continue;
-    if (["todos", "loose_ends", "echoes", "proposals"].includes(section.kind) || (isWeekly && section.kind === "topics")) {
+    if (["dream_attention", "todos", "loose_ends", "echoes", "proposals"].includes(section.kind) || (isWeekly && section.kind === "topics")) {
       overview.push(content);
     } else {
       updates.push(content);

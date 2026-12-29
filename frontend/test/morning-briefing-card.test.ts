@@ -727,3 +727,39 @@ test("legacy watch digests retain safe links, merged counts and an overnight dis
   act(() => section.querySelector("button")?.click());
   assert.deepEqual(prompts, ["聊聊早报里的「新书到馆」这条变化。"]);
 });
+
+test("Dreaming and the morning card show Wiki audit and only nonempty attention", (t) => {
+  const { container, render } = mount(t);
+  const audit = { documents: 14, bytes: 1024, oversized: 2, page_limit_bytes: 64 * 1024, cold_candidates: 3, cold_days: 90, archived: 1 };
+  const attention = [{ code: "service_log_errors" as const, errors: 4, critical: 1 }];
+  render(createElement(MorningBriefingCard, {
+    ...actions,
+    briefing: { ...empty, sections: [
+      { kind: "wiki_audit", audit },
+      { kind: "dream_attention", items: attention },
+      { kind: "wiki", items: [], curation: { merged_count: 0, pruned_count: 0, archived_count: 1, rollback_sha: "abc1234" } },
+    ] },
+    rollbackWiki: async () => true,
+  }));
+  assert.match(container.textContent!, /Wiki 体积审计/);
+  assert.match(container.textContent!, /归档 1 篇/);
+  assert.match(container.textContent!, /ERROR 4 · CRITICAL 1/);
+  assert.match(container.textContent!, /撤销本次整理/);
+
+  const report = {
+    version: 2 as const, day: empty.date, headline: "最近有效报告", wiki_audit: audit, attention,
+    topics: [], todos: [], insights: [], proposals: [], brief_note: "", conflicts_text: "",
+    stats: { active_topics: 0, open_todos: 0, reclassified_turns: 0, proposals: 0 },
+  };
+  const props = {
+    select: noop, space: "", clearSpace: noop, expanded: true, toggleExpanded: noop,
+    locate: noop, enter: noop, toggle: async () => true, todoStates: new Map(),
+    resolveProposal: async () => true, resolving: null, updateTopic: async () => true, dismissTopicAction: async () => true,
+  };
+  render(createElement(DreamReportView, { ...props, entries: [{ day: empty.date, memory: "", report }] }));
+  assert.match(container.textContent!, /最近有效报告/);
+  assert.match(container.textContent!, /冷页 3 篇/);
+  assert.match(container.textContent!, /ERROR 4 · CRITICAL 1/);
+  render(createElement(DreamReportView, { ...props, entries: [{ day: empty.date, memory: "", report: { ...report, attention: [] } }] }));
+  assert.doesNotMatch(container.textContent!, /需关注|CRITICAL/);
+});

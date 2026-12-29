@@ -419,7 +419,7 @@ def test_isolated_payload_cleaning_evidence_validation_and_legacy_report(
     monkeypatch.setattr(
         routines,
         "_dream",
-        lambda *_: (report, report["headline"], report["day"], [], []),
+        lambda *_, **__: (report, report["headline"], report["day"], [], []),
     )
     with storage.database() as db:
         sid = db.execute("SELECT id FROM schedules WHERE kind='dreaming'").fetchone()[0]

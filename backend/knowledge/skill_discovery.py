@@ -19,7 +19,7 @@ from pydantic import (
 )
 
 from backend.core import i18n, storage
-from backend.knowledge import skills, topics, wiki
+from backend.knowledge import skills, topics, user_feedback, wiki
 from backend.knowledge.router import SECRET
 from backend.runtime import aux_llm
 
@@ -570,27 +570,25 @@ def discover_skills(briefing_day=None, *, now=None, load_state, save_state):
         for item in known
         if not SECRET.search(wiki.dump(item))
     ][:40]
-    result = aux_llm.complete(
-        [
-            {"role": "system", "content": SYSTEM_PROMPT + i18n.output_instruction(lang)},
-            {
-                "role": "user",
-                "content": wiki.dump(
-                    {
-                        "existing_skills": index,
-                        "shared_rules_summary": [
-                            _excerpt(rule, 120) for rule in rules[:20]
-                        ],
-                        "available_executors": EXECUTORS,
-                        "episodes": samples,
-                    }
-                ),
-            },
-        ],
-        structured=True,
-        timeout=60,
-        effort="medium",
-    )
+    feedback = user_feedback.evidence()
+    prompt = [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT + user_feedback.EVIDENCE_INSTRUCTION + i18n.output_instruction(lang),
+        },
+        {
+            "role": "user",
+            "content": wiki.dump({
+                "existing_skills": index,
+                "shared_rules_summary": [_excerpt(rule, 120) for rule in rules[:20]],
+                "available_executors": EXECUTORS,
+                "episodes": samples,
+                "explicit_user_feedback": feedback,
+            }),
+        },
+    ]
+    privacy = {"cloud_messages": user_feedback.cloud_safe(prompt)} if any("correction" in row for row in feedback) else {}
+    result = aux_llm.complete(prompt, structured=True, timeout=60, effort="medium", **privacy)
     if not isinstance(result, dict) or not isinstance(
         drafts := result.get("skills"), list
     ):
