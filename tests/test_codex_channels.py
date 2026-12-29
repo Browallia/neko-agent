@@ -1,5 +1,7 @@
 import asyncio
 import json
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Event
@@ -134,6 +136,39 @@ def test_quota_refresh_is_single_flight_and_drops_invalidated_observations(monke
 def test_profile_dispatch_does_not_schedule_quota_probes(monkeypatch):
     monkeypatch.setattr(quotas, "snapshots", lambda: pytest.fail("unrelated CLI quota probe"))
     assert not quotas.is_runner_quota_exhausted("example-profile")
+
+
+def test_interrupted_quota_refresh_releases_single_flight(monkeypatch):
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(quotas, "_cache", {})
+    monkeypatch.setattr(quotas, "_refreshing", True)
+    monkeypatch.setattr(quotas, "fetch", interrupt)
+    monkeypatch.setattr(quotas, "custom_codex_quotas", lambda: {})
+    with pytest.raises(KeyboardInterrupt):
+        quotas._refresh(quotas._generation)
+    assert not quotas._refreshing
+    assert quotas._cache == {}
+
+
+def test_running_quota_probe_does_not_block_process_exit():
+    subprocess.run([sys.executable, "-c", """
+from threading import Event
+from backend.runtime import quotas
+
+entered, release = Event(), Event()
+
+def blocked_probe():
+    entered.set()
+    release.wait()
+    return {}
+
+quotas.fetch = lambda key: {}
+quotas.custom_codex_quotas = blocked_probe
+quotas.snapshots()
+assert entered.wait(5)
+"""], check=True, timeout=10)
 
 
 @pytest.mark.parametrize("url", [

@@ -13,7 +13,8 @@ def _cold_stats_header(provider: str, model: str, turn_mid: int | None, *, paths
         with storage.database() as db:
             # Use the open DB, including non-default homes. mode=ro avoids creating a
             # second, empty database if the path is wrong or later disappears.
-            uri = Path(db.execute("PRAGMA database_list").fetchone()[2]).as_uri() if paths else ""
+            raw = db.execute("PRAGMA database_list").fetchone()[2] if paths else ""
+            uri = Path(raw).as_uri() if raw else ""
             state = _compaction.turn_waterline(db, provider, model, before_id=turn_mid)
             active_subs = db.execute(
                 "SELECT count(*) FROM subtasks WHERE owner='main' AND local_analysis=0 AND status IN ('queued','running','waiting_approval')"

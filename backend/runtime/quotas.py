@@ -6,7 +6,7 @@ import logging
 import re
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from datetime import UTC, datetime
 from threading import Lock, Thread
 
@@ -216,27 +216,60 @@ def invalidate():
     events.publish("quotas")
 
 
+def _probe_quotas():
+    # ThreadPoolExecutor joins its workers at interpreter exit, even from a daemon.
+    probes = [(fetch, (key,)) for key in _QUOTA_SOURCES] + [(custom_codex_quotas, ())]
+    results = []
+    workers = []
+
+    def probe(result, fn, args):
+        try:
+            result.set_result(fn(*args))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    try:
+        for fn, args in probes:
+            result = Future()
+            worker = Thread(target=probe, args=(result, fn, args), name="quota-probe", daemon=True)
+            worker.start()
+            workers.append(worker)
+            results.append(result)
+    finally:
+        for worker in workers:
+            worker.join()
+    *sources, extras = results
+    data = dict(zip(_QUOTA_SOURCES, (result.result() for result in sources), strict=True))
+    data.update(extras.result())
+    return data
+
+
 def _refresh(version):
     global _refreshing
-    while True:
-        try:
-            with ThreadPoolExecutor(4) as pool:
-                extras = pool.submit(custom_codex_quotas)
-                data = dict(zip(_QUOTA_SOURCES, pool.map(fetch, _QUOTA_SOURCES), strict=True))
-                data.update(extras.result())
-        except Exception:
-            logging.getLogger(__name__).warning("Quota refresh unavailable")
-            data = None
-        with _lock:
-            if version != _generation:
-                # Credentials changed during the probes. Never publish that generation.
-                version = _generation
-                continue
-            if data is not None:
-                _cache["data"] = data
-            _cache["until"] = time.monotonic() + 60
-            _refreshing = False
-            break
+    released = False
+    try:
+        while True:
+            try:
+                data = _probe_quotas()
+            except Exception:
+                logging.getLogger(__name__).warning("Quota refresh unavailable")
+                data = None
+            with _lock:
+                if version != _generation:
+                    # Credentials changed during the probes. Never publish that generation.
+                    version = _generation
+                    continue
+                if data is not None:
+                    _cache["data"] = data
+                _cache["until"] = time.monotonic() + 60
+                _refreshing = False
+                released = True
+                break
+    finally:
+        # Do not clear a successor's flag if this refresh already released its claim.
+        if not released:
+            with _lock:
+                _refreshing = False
     if data is not None:
         events.publish("quotas")
 
@@ -246,7 +279,7 @@ def snapshots():
     global _refreshing
     with _lock:
         if not _refreshing and time.monotonic() >= _cache.get("until", 0):
-            Thread(target=_refresh, args=(_generation,), name="quota-refresh").start()
+            Thread(target=_refresh, args=(_generation,), name="quota-refresh", daemon=True).start()
             _refreshing = True
         return _cache.get("data", {})
 
