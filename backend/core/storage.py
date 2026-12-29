@@ -587,11 +587,9 @@ def _copy_database(src, dst, *, offline=False):
         elif any(dst.with_name(dst.name + suffix).exists() for suffix in ("-wal", "-shm")):
             raise ValueError("backup destination has active SQLite sidecars")
         staged.replace(dst)
-        parent = os.open(dst.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
+        from backend.core import fs_security
+
+        fs_security.fsync_dir(dst.parent)
     finally:
         staged.unlink(missing_ok=True)
 

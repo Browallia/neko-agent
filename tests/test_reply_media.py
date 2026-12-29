@@ -1,5 +1,4 @@
 import base64
-import fcntl
 import json
 import os
 import stat
@@ -16,7 +15,7 @@ from fastapi.testclient import TestClient
 from backend import app as web
 from backend.agent import agent, cli_chat, compaction, tool_schemas, tools
 from backend.api.chat import ChatExecution, ChatScheduler
-from backend.core import config, devices, events, media, storage
+from backend.core import config, devices, events, file_lock, media, storage
 from backend.runtime import app_mcp, continuations, runners, subtask_review, subtasks
 from backend.safety.policy import SafetyContext, safety_context
 
@@ -221,7 +220,6 @@ def test_attach_tool_mcp_event_and_steer_migration(house, monkeypatch):
         env.pop(key, None)
     worker = subprocess.run(
         [sys.executable, "-c", """
-import fcntl
 import json
 from backend.runtime import app_mcp
 ctx = app_mcp._load_context()
@@ -561,7 +559,7 @@ def test_cleanup_protects_live_stages_and_deferred_images(house, monkeypatch):
         os.utime(file, (old, old))
     monkeypatch.setattr(config, "read_toml_config", lambda: {"reply_media": {"max_bytes": 0}})
     with inflight.open("rb") as active:
-        fcntl.flock(active, fcntl.LOCK_EX)
+        file_lock.lock_fd(active.fileno(), blocking=True)
         media.cleanup()
         assert inflight.exists()
     assert fresh.exists() and not abandoned.exists()

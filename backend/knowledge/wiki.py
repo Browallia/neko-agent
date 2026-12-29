@@ -1,6 +1,5 @@
 """SQLite owns Wiki state. A serialized post-commit publisher maintains its Markdown mirror."""
 
-import fcntl
 import hashlib
 import json
 import logging
@@ -15,7 +14,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from backend.core import storage
+from backend.core import file_lock, storage
 from backend.core.storage import database, labels, propose_memory, redirect, write
 from backend.knowledge import space_discovery
 from backend.knowledge.router import SECRET
@@ -683,8 +682,7 @@ def terms(text):
 @contextmanager
 def mirror_lock():
     # Cross-process lock. Never wait for this lock while holding a DB writer.
-    with (storage.MEM / ".wiki-mirror.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (storage.MEM / ".wiki-mirror.lock").open("a") as lock, file_lock.locked_fd(lock.fileno()):
         yield
 
 

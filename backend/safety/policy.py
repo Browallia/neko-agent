@@ -15,7 +15,6 @@ import json
 import os
 import re
 import shlex
-import tempfile
 import threading
 import tomllib
 from collections import Counter
@@ -358,12 +357,12 @@ def _normalize_path(raw: str, cwd: str | None = None) -> Path | None:
     for variable in ("AGENT_HOME", "PERSONAL_AGENT_HOME"):
         # Check the configured data directory when shell tools refer to it by variable.
         for prefix in (f"${{{variable}}}", f"${variable}"):
-            if cleaned == prefix or cleaned.startswith(prefix + "/"):
+            if cleaned == prefix or cleaned.startswith((prefix + "/", prefix + "\\")):
                 cleaned = str(config.ROOT) + cleaned[len(prefix):]
                 break
     if cleaned == "~":
         cleaned = home_str
-    elif cleaned.startswith("~/"):
+    elif cleaned.startswith(("~/", "~\\")):
         cleaned = home_str + cleaned[1:]
     elif cleaned.startswith("~"):
         cleaned = os.path.expanduser(cleaned)
@@ -703,10 +702,16 @@ def _strip_shell_quotes(token: str) -> str:
 
 
 def _tokenize_clause(clause: str) -> list[str]:
+    use_posix = not (os.name == "nt" and re.search(r"[A-Za-z]:\\", clause))
     try:
-        tokens = shlex.split(clause, posix=True)
+        tokens = shlex.split(clause, posix=use_posix)
     except ValueError:
         tokens = clause.split()
+    if not use_posix:
+        tokens = [
+            t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t
+            for t in tokens
+        ]
     return tokens
 
 
@@ -1000,19 +1005,9 @@ class PolicyEngine:
                 lines.append(f'label = {json.dumps(str(r.get("label", "")))}')
             lines.append("")
         content = "\n".join(lines) + "\n"
-        fd, tmp_name = tempfile.mkstemp(prefix=".policy.", dir=str(path.parent))
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf8") as fh:
-                fh.write(content)
-            os.replace(tmp_name, path)
-            os.chmod(path, 0o600)
-        finally:
-            if os.path.exists(tmp_name):
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+        from backend.core import fs_security
+
+        fs_security.atomic_write_text(path, content, private=True)
 
     # --- Core Evaluation Entry Point ---
 
@@ -1442,7 +1437,7 @@ class PolicyEngine:
                 or candidate_raw == "runtime"
                 or any(
                     marker in candidate_raw
-                    for marker in ("/", "~", ".ssh", "secrets.json", "policy.toml", "credentials", "audit", ".env")
+                    for marker in ("/", "\\", "~", ".ssh", "secrets.json", "policy.toml", "credentials", "audit", ".env")
                 )
             ):
                 norm = _normalize_path(candidate_raw, cwd)

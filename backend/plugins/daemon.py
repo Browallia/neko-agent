@@ -12,7 +12,7 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-from backend.core import auth_token
+from backend.core import auth_token, fs_security, process_control
 from backend.plugins import secrets
 from backend.runtime.adapters.process import cli_env
 from backend.safety.secret_detector import redact_secrets
@@ -27,7 +27,11 @@ logger = logging.getLogger(__name__)
 
 def resolve_binary_override(binary, binary_path):
     path = Path(binary_path)
-    if not path.is_absolute() or path.name != binary:
+    valid_names = {binary}
+    if process_control.IS_WINDOWS and not binary.lower().endswith(".exe"):
+        valid_names.add(f"{binary}.exe")
+    matched = path.name.lower() in {n.lower() for n in valid_names} if process_control.IS_WINDOWS else path.name in valid_names
+    if not path.is_absolute() or not matched:
         raise ValueError("服务程序路径必须为绝对路径，且文件名与声明一致")
     error = "服务程序路径必须指向存在的普通可执行文件"
     try:
@@ -46,6 +50,14 @@ class ServiceProcess:
     @property
     def returncode(self):
         return self._process.returncode
+
+    @property
+    def stdout(self):
+        return self._process.stdout
+
+    @property
+    def stderr(self):
+        return self._process.stderr
 
     async def wait(self):
         return await self._process.wait()
@@ -139,6 +151,7 @@ class ServiceSupervisor:
         task = asyncio.current_task()
         self._probes.add(task)
         launch = process = None
+        job = process_control.ProcessJob() if process_control.IS_WINDOWS else None
         try:
             async with asyncio.timeout(timeout):
                 executable = await asyncio.to_thread(
@@ -149,13 +162,15 @@ class ServiceSupervisor:
                         executable,
                         *args,
                         env=self._environment(),
-                        start_new_session=True,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
+                        **process_control.subprocess_isolation_kwargs(),
                     )
                 )
                 process = await asyncio.shield(launch)
+                if job is not None:
+                    job.assign(process.pid)
                 try:
                     await process.stdout.readexactly(max_output_bytes + 1)
                 except asyncio.IncompleteReadError as exc:
@@ -176,26 +191,40 @@ class ServiceSupervisor:
                 if process is not None and process.returncode is None:
                     # Never signal a process group after its leader has been
                     # reaped: its PID may already refer to an unrelated group.
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        # macOS can return EPERM while the child is exiting.
-                        # Never ignore failure to stop a still-running probe.
+                    if process_control.IS_WINDOWS:
+                        process_control.terminate_process_tree(
+                            process.pid, job=job, force=True
+                        )
+                    else:
                         try:
-                            await asyncio.wait_for(process.wait(), 0.2)
-                        except TimeoutError:
-                            raise PermissionError("无法停止探测进程") from None
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        except PermissionError:
+                            # macOS can return EPERM while the child is exiting.
+                            # Never ignore failure to stop a still-running probe.
+                            try:
+                                await asyncio.wait_for(process.wait(), 0.2)
+                            except TimeoutError:
+                                raise PermissionError("无法停止探测进程") from None
                     # Drain the pipe after kill to allow asyncio's transport to reap.
                     while await process.stdout.read(65536):
                         pass
                     await process.wait()
             finally:
+                if job is not None:
+                    job.terminate(1)
+                    job.close()
                 self._probes.discard(task)
 
     async def spawn(
-        self, binary, args=(), *, secret_env=None, binary_path: str | None = None
+        self,
+        binary,
+        args=(),
+        *,
+        secret_env=None,
+        binary_path: str | None = None,
+        capture_output: bool = False,
     ):
         async with self.lock:
             if self.closed or binary not in self.allowed:
@@ -222,7 +251,10 @@ class ServiceSupervisor:
                     raise ValueError("无效的进程凭证映射")
                 env[key] = values[field]
             self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if fs_security.IS_WINDOWS:
+                fs_security.protect_private_path(self.data_dir, is_dir=True)
             executable = os.path.abspath(executable)  # noqa: ASYNC240
+            out_pipe = subprocess.PIPE if capture_output else subprocess.DEVNULL
             launch = asyncio.create_task(
                 asyncio.create_subprocess_exec(
                     sys.executable,
@@ -232,10 +264,10 @@ class ServiceSupervisor:
                     *args,
                     cwd=self.data_dir,
                     env=env,
-                    start_new_session=True,
                     stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stdout=out_pipe,
+                    stderr=out_pipe,
+                    **process_control.subprocess_isolation_kwargs(),
                 )
             )
             try:

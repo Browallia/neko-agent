@@ -930,13 +930,13 @@ def test_schedule_keeps_admission_open_and_releases_on_launch_failure(
     options = {"force": force, "delay": 3, "wait_idle": 10}
     monkeypatch.setattr(events, "monotonic", lambda: 100.0)
 
-    async def launch(*args, **kwargs):
-        await asyncio.sleep(0)
+    def launch(*args, **kwargs):
         assert not events.is_draining()
         if launch_fails:
             raise OSError("fake spawn failure")
+        return None
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(subprocess, "Popen", launch)
     try:
         if launch_fails:
             with pytest.raises(server_ctl.RestartError, match="could not launch restart helper"):
@@ -984,3 +984,39 @@ def test_teardown_reaps_ignoring_group_even_if_helper_identity_is_unreadable(tmp
     assert service.old.returncode == -signal.SIGKILL
     with pytest.raises(ProcessLookupError):
         os.killpg(service.old.pid, 0)
+
+
+def test_schedule_detached_helper_survives_event_loop_shutdown_and_gc(tmp_path, monkeypatch):
+    """Detached restart helper must survive parent asyncio loop teardown (Windows ProactorEventLoop)."""
+    import gc
+
+    server = {
+        "pid": os.getpid(), "started_at": "original", "managed_by": "standalone",
+        "python_executable": sys.executable, "cwd": str(tmp_path),
+    }
+    options = {"force": True, "delay": 0, "wait_idle": 0}
+    real_popen = subprocess.Popen
+    spawned: list[subprocess.Popen] = []
+
+    def launch_sleeper(argv, *args, **kwargs):
+        assert argv[1:4] == ["-m", "backend.ops.server_ctl", "_helper"]
+        proc = real_popen([sys.executable, "-c", "import time; time.sleep(15)"], *args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", launch_sleeper)
+    try:
+        reply = asyncio.run(server_ctl.schedule(tmp_path, server, ("standalone", []), options))
+        assert reply["status"] == "scheduled"
+        assert len(spawned) == 1
+        # Event loop from asyncio.run() is now closed; force GC to ensure no transport __del__ kills the helper.
+        gc.collect()
+        time.sleep(0.2)
+        assert spawned[0].poll() is None
+    finally:
+        for proc in spawned:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        if state := server_ctl.restart_status(tmp_path):
+            events.set_draining(state["id"], False)

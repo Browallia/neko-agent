@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from backend.core import config
+from backend.core import config, fs_security, process_control
 from backend.runtime.development import TOOL_ROOTS, environment
 from backend.runtime.tool_output import (
     ARTIFACT_TTL,
@@ -436,19 +436,31 @@ def _file_has_env_secrets(path: Path) -> bool:
     return has_secret
 
 
-async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+async def _kill_process_group(
+    proc: asyncio.subprocess.Process, job: process_control.ProcessJob | None = None
+) -> None:
     if proc.returncode is not None:
+        if job is not None:
+            job.terminate(1)
+            job.close()
         return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    except PermissionError:
-        proc.kill()
+    if process_control.IS_WINDOWS:
+        process_control.terminate_process_tree(proc.pid, job=job, force=True)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            proc.kill()
     try:
         await asyncio.wait_for(proc.wait(), timeout=2.0)
     except (TimeoutError, ProcessLookupError):
         pass
+    finally:
+        if job is not None:
+            job.terminate(1)
+            job.close()
 
 
 class LocalTools:
@@ -625,33 +637,11 @@ class LocalTools:
 
     @contextmanager
     def _open_workspace_file(self, target: Path, *, writing: bool = False):
-        # Traverse the resolved path using directory FDs so a later symlink
-        # replacement cannot redirect the actual read or write.
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open(self.base, dir_flags)
-        try:
-            parts = target.relative_to(self.base).parts
-            for part in parts[:-1]:
-                if writing:
-                    try:
-                        os.mkdir(part, dir_fd=fd)
-                    except FileExistsError:
-                        pass
-                parent = os.open(part, dir_flags, dir_fd=fd)
-                os.close(fd)
-                fd = parent
-            flags = os.O_WRONLY | os.O_CREAT if writing else os.O_RDONLY
-            file_fd = os.open(
-                parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666, dir_fd=fd
-            )
-            with os.fdopen(file_fd, "wb" if writing else "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise ValueError("需要普通文件")
-                if writing:
-                    stream.truncate()
-                yield stream
-        finally:
-            os.close(fd)
+        relative = target.relative_to(self.base)
+        with fs_security.open_confined_regular(
+            self.base, relative, writing=writing, create_parents=writing, mode=0o666
+        ) as stream:
+            yield stream
 
     def read_file(
         self, path: str, start_line: int = 1, end_line: int | None = None
@@ -674,7 +664,7 @@ class LocalTools:
         subtask_id = get_safety_context().subtask_id
         artifact = artifact_for_read(path, f"subtask:{subtask_id}") if subtask_id else None
         if artifact:
-            fd = os.open(artifact, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = fs_security.open_regular_nofollow(artifact, os.O_RDONLY)
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -928,15 +918,19 @@ class LocalTools:
     async def _spawn(self, argv, directory, env, limit, cancel_event):
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
+
+        job = process_control.ProcessJob() if process_control.IS_WINDOWS else None
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=directory,
             env=env,
-            start_new_session=True,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            **process_control.subprocess_isolation_kwargs(),
         )
+        if job is not None:
+            job.assign(proc.pid)
         data = bytearray()
 
         overflow = False
@@ -978,12 +972,7 @@ class LocalTools:
                 code = drain_task.result()
         finally:
             if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    proc.kill()
+                process_control.terminate_process_tree(proc.pid, job=job, force=True)
             for task in (drain_task, cancel_task):
                 if task is not None and not task.done():
                     task.cancel()
@@ -991,8 +980,7 @@ class LocalTools:
                 *(t for t in (drain_task, cancel_task) if t is not None),
                 return_exceptions=True,
             )
-            if proc.returncode is None:
-                await _kill_process_group(proc)
+            await _kill_process_group(proc, job)
 
         if overflow:
             return code, "输出超过 256 KB。请缩小命令输出范围后重试。"

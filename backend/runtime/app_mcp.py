@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hmac
 import json
 import os
 import secrets
 import socket
-import stat
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -30,7 +27,7 @@ import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from backend.core import config, retrieval, telemetry
+from backend.core import config, file_lock, fs_security, retrieval, telemetry
 from backend.knowledge.router import SECRET
 from backend.runtime import app_task_tools
 from backend.runtime.tool_output import POLICIES, encode, format_tool_output
@@ -139,36 +136,35 @@ def codex_app_mcp_args(
 
 
 def write_safety_secret_file(path: Path, secret: str) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)
+            fs_security.protect_private_fd(f.fileno(), path, is_dir=False)
             f.write(secret)
     except BaseException:
-        path.unlink(missing_ok=True)
+        fs_security.unlink_force(path)
         raise
 
 
 def _read_secure_file(path: str | Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) != 0o600):
-            raise PermissionError("Invalid private MCP file")
-        return handle.read()
+    target = Path(path)
+    fd = fs_security.open_regular_nofollow(target, os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        fs_security.verify_private_path(target, info=info, fd=fd, secret=True, is_dir=False)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from None
+    finally:
+        os.close(fd)
 
 
 def write_private_atomic(path: Path, data: bytes) -> None:
-    fd, name = tempfile.mkstemp(dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    fs_security.atomic_write_bytes(path, data, private=True)
 
 
 def _safety_secret() -> str:
@@ -754,8 +750,7 @@ class ReloadingContext:
         if not lock_path:
             yield
             return
-        with open(lock_path, "rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
+        with open(lock_path, "rb") as lock, file_lock.locked_fd(lock.fileno(), shared=True):
             yield
 
     def call(self, state, name, arguments, *, request_id):

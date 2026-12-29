@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import os
@@ -20,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock
 
-from backend.core import telemetry
+from backend.core import file_lock, telemetry
 from backend.runtime import app_mcp
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.process import cli_env, managed_process
@@ -103,8 +102,10 @@ class ResidentMcpHandle:
         if self.mcp_proc is None:
             return True
         try:
-            with self.request_lock.open("rb") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.request_lock.open("rb") as lock, file_lock.locked_fd(
+                lock.fileno(), blocking=False
+            ):
+                pass
             return True
         except OSError:
             return False

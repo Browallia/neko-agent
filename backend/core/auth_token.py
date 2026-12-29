@@ -14,6 +14,7 @@ from typing import Literal
 
 from starlette.requests import Request
 
+from backend.core import fs_security
 from backend.ops import server_runtime as runtime
 
 TOKEN_FILENAME = "token"
@@ -70,31 +71,20 @@ def is_loopback_host(host: str) -> bool:
     return bool(addr.is_loopback or (mapped is not None and mapped.is_loopback))
 
 
-def _validate_token_stat(path: Path, info: os.stat_result) -> None:
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"{path} must be a regular file (not a symlink or special file)")
-    if info.st_uid != os.getuid():
-        raise ValueError(f"{path} must be owned by the current user (uid {os.getuid()})")
-    if info.st_mode & 0o077:
-        raise ValueError(
-            f"{path} has overly permissive permissions ({oct(stat.S_IMODE(info.st_mode))}); "
-            f"run `chmod 600 {path}`"
-        )
+def _validate_token_stat(path: Path, info: os.stat_result, *, fd: int | None = None) -> None:
+    fs_security.verify_private_path(path, info=info, fd=fd, secret=True, is_dir=False)
 
 
 def _read_private_token_file(path: Path) -> str:
-    flags = os.O_RDONLY | os.O_NONBLOCK
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
     try:
-        fd = os.open(path, flags)
+        fd = fs_security.open_regular_nofollow(path, os.O_RDONLY)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"{path} must not be a symbolic link") from exc
         raise
     with os.fdopen(fd, encoding="utf-8") as handle:
         info = os.fstat(handle.fileno())
-        _validate_token_stat(path, info)
+        _validate_token_stat(path, info, fd=handle.fileno())
         value = handle.read().strip()
     if not value:
         raise ValueError(f"{path} is empty; remove it to regenerate a master token")
@@ -102,26 +92,17 @@ def _read_private_token_file(path: Path) -> str:
 
 
 def _fsync_dir(directory: Path) -> None:
-    flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
-    try:
-        dir_fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
+    fs_security.fsync_dir(directory)
 
 
 def _create_private_token_file(path: Path) -> str:
     parent = path.parent
-    if parent.is_symlink():
+    if fs_security.is_symlink_or_reparse(parent):
         raise ValueError(f"{parent} must not be a symbolic link")
+    parent_existed = parent.exists()
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not parent_existed:
+        fs_security.protect_private_path(parent, is_dir=True)
     parent_info = parent.lstat()
     if not stat.S_ISDIR(parent_info.st_mode):
         raise ValueError(f"{parent} must be a regular directory (not a symlink)")
@@ -130,18 +111,20 @@ def _create_private_token_file(path: Path) -> str:
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
     fd = os.open(tmp_path, flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
-            os.fchmod(handle.fileno(), 0o600)
+            fs_security.protect_private_fd(handle.fileno(), tmp_path, is_dir=False)
             handle.write((token + "\n").encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
-            _validate_token_stat(tmp_path, os.fstat(handle.fileno()))
+            _validate_token_stat(tmp_path, os.fstat(handle.fileno()), fd=handle.fileno())
         os.link(tmp_path, path)
     finally:
         try:
-            tmp_path.unlink(missing_ok=True)
+            fs_security.unlink_force(tmp_path)
         except OSError:
             pass
     _fsync_dir(parent)

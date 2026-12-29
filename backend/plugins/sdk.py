@@ -670,25 +670,15 @@ def atomic_write_text(
     reject_secrets: bool = True,
 ) -> None:
     """Atomically replace a regular configuration file (0600 by default)."""
-    import os
-    import tempfile
 
     path = Path(path)
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError("unsafe configuration file")
     if reject_secrets and redact(text) != text:
         raise ValueError("public configuration contains a registered credential")
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf8", dir=path.parent, delete=False
-    ) as file:
-        temp = Path(file.name)
-        try:
-            os.fchmod(file.fileno(), mode)
-            file.write(text)
-            file.flush()
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
+    from backend.core import fs_security
+
+    fs_security.atomic_write_text(path, text, private=(mode & 0o077) == 0, mode=mode)
 
 
 def redact(text: str, extra: Sequence[str] = ()) -> str:

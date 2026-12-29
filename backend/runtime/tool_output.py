@@ -1,6 +1,5 @@
 """Bound model-facing tool results after credential and personal-data redaction."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -11,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from backend.core import config
+from backend.core import config, file_lock, fs_security
 from backend.safety.secret_detector import redact_secret_fields, redact_secrets
 
 OutputPolicy = Literal["exact", "compact", "passthrough"]
@@ -218,10 +217,18 @@ def _purge(root, incoming=0):
 
 
 def _artifact_lock(root):
-    fd = os.open(root / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    lock_path = root / ".lock"
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if fs_security.is_symlink_or_reparse(lock_path):
+        raise OSError("artifact lock must not be a symbolic link")
+    fd = os.open(lock_path, flags, 0o600)
     file = os.fdopen(fd, "rb")
     try:
-        fcntl.flock(file, fcntl.LOCK_EX)
+        file_lock.lock_fd(file.fileno(), blocking=True)
     except BaseException:
         file.close()
         raise

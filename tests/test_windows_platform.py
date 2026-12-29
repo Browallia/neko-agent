@@ -1,0 +1,388 @@
+"""Cross-platform and native Windows Phase 1 contract tests."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import os
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from backend.core import (
+    auth_token,
+    file_lock,
+    fs_security,
+    network_addresses,
+    process_control,
+)
+from backend.ops import server_ctl, server_runner
+from backend.ops import server_runtime as runtime
+
+
+def test_file_lock_non_blocking_contention_and_release(tmp_path):
+    lock_path = tmp_path / "phase1.lock"
+    fd1 = file_lock.open_exclusive_lock_file(lock_path, blocking=False)
+    try:
+        with pytest.raises(BlockingIOError):
+            file_lock.open_exclusive_lock_file(lock_path, blocking=False)
+    finally:
+        os.close(fd1)
+
+    fd2 = file_lock.open_exclusive_lock_file(lock_path, blocking=False)
+    os.close(fd2)
+
+
+def test_private_dir_and_file_fail_closed_verification(tmp_path):
+    private_dir = fs_security.ensure_private_dir(tmp_path / "runtime")
+    fs_security.verify_private_path(private_dir, secret=True, is_dir=True)
+
+    secret_file = private_dir / "secret.txt"
+    fs_security.atomic_write_text(secret_file, "top-secret\n", private=True)
+    fs_security.verify_private_path(secret_file, secret=True, is_dir=False)
+
+    if fs_security.IS_WINDOWS:
+        # Newly created file in pytest tmp_path inherits broader ACLs (SYSTEM/Admins/etc.)
+        # and must be rejected fail-closed before protect_private_path is applied.
+        unprotected = tmp_path / "inherited.txt"
+        unprotected.write_text("value\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="overly permissive"):
+            fs_security.verify_private_path(unprotected, secret=True, is_dir=False)
+        fs_security.protect_private_path(unprotected, is_dir=False)
+        fs_security.verify_private_path(unprotected, secret=True, is_dir=False)
+
+
+def test_loopback_control_channel_with_acl_secret(tmp_path):
+    rt = runtime.runtime_dir(tmp_path)
+    secret = "0123456789abcdef0123456789abcdef"
+    secret_file = rt / "control.secret"
+    fs_security.atomic_write_text(secret_file, secret + "\n", private=True)
+
+    started_at = runtime.timestamp()
+    stopped: list[bool] = []
+    fake_app = SimpleNamespace(
+        state=SimpleNamespace(
+            devices=SimpleNamespace(issue=lambda: {"code": "ABCD1234", "ttl_seconds": 600}),
+            device_auth=lambda: (True, None),
+            server_launch={"host": "0.0.0.0", "port": 8000},
+        )
+    )
+
+    async def scenario():
+        server = await asyncio.start_server(
+            lambda r, w: server_ctl.handle_control(
+                rt,
+                ("standalone", []),
+                r,
+                w,
+                app=fake_app,
+                control_secret=secret,
+                on_stop=lambda: stopped.append(True),
+            ),
+            host="127.0.0.1",
+            port=0,
+        )
+        try:
+            port = server.sockets[0].getsockname()[1]
+            record = {
+                "host": "0.0.0.0",
+                "port": 8000,
+                "pid": os.getpid(),
+                "started_at": started_at,
+                "control_host": "127.0.0.1",
+                "control_port": port,
+                "control_secret_file": str(secret_file),
+            }
+            runtime.write_json(rt / "server.json", record)
+
+            # Valid secret succeeds
+            reply = await asyncio.to_thread(
+                server_ctl.request, record, {"action": "pair", "code_only": True}
+            )
+            assert reply["status"] == "ok"
+            assert reply["code"] == "ABCD1234"
+
+            # Wrong secret is rejected fail-closed
+            wrong_secret = rt / "wrong.secret"
+            fs_security.atomic_write_text(wrong_secret, "wrong\n", private=True)
+            bad_record = {**record, "control_secret_file": str(wrong_secret)}
+            with pytest.raises(server_ctl.RestartError, match="unauthorized"):
+                await asyncio.to_thread(
+                    server_ctl.request, bad_record, {"action": "pair", "code_only": True}
+                )
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_process_identity_and_job_object_cleanup():
+    ident = process_control.process_identity(os.getpid())
+    assert ident is not None
+    assert process_control.process_alive(os.getpid()) is True
+
+    job = process_control.ProcessJob()
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **process_control.subprocess_isolation_kwargs(),
+    )
+    try:
+        if process_control.IS_WINDOWS:
+            assert job.assign(child.pid)
+        assert process_control.process_alive(child.pid)
+        process_control.terminate_process_tree(child.pid, job=job, force=True)
+        child.wait(timeout=5)
+        assert not process_control.process_alive(child.pid)
+    finally:
+        job.close()
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def test_windows_interface_addresses_and_pairing(monkeypatch):
+    if sys.platform == "win32":
+        addrs = network_addresses.interface_addresses()
+        assert isinstance(addrs, list)
+        for name, addr in addrs:
+            assert isinstance(name, str)
+            assert isinstance(addr, (ipaddress.IPv4Address, ipaddress.IPv6Address))
+
+    # Virtual/proxy adapter prefixes (including Windows vEthernet/WSL/Clash) are filtered out.
+    monkeypatch.setattr(
+        network_addresses,
+        "interface_addresses",
+        lambda: [
+            ("vEthernet (WSL)", ipaddress.ip_address("172.24.0.1")),
+            ("FlClash", ipaddress.ip_address("198.18.0.1")),
+            ("WLAN", ipaddress.ip_address("192.168.1.25")),
+        ],
+    )
+    endpoints = network_addresses.pairing_addresses(
+        {"host": "0.0.0.0", "port": 8000}, token=True
+    )
+    assert endpoints["lan_reachable"] is True
+    assert endpoints["endpoints"] == [
+        {"url": "http://192.168.1.25:8000/", "label": "192.168.1.25:8000", "scope": "lan"}
+    ]
+
+
+def test_master_token_lifecycle_cross_platform(tmp_path, monkeypatch):
+    for key in ("PERSONAL_AGENT_TOKEN", "AGENT_TOKEN", "AGENT_LAN"):
+        monkeypatch.delenv(key, raising=False)
+    cfg = auth_token.resolve_master_token(tmp_path)
+    assert cfg.source == "auto"
+    assert cfg.path == tmp_path / "token"
+    assert len(cfg.value) >= 43
+    fs_security.verify_private_path(cfg.path, secret=True, is_dir=False)
+    assert auth_token.resolve_master_token(tmp_path) == cfg
+
+
+def test_server_runner_startup_uses_loopback_control_on_windows(tmp_path, monkeypatch):
+    if not fs_security.IS_WINDOWS:
+        pytest.skip("Windows loopback control server test")
+    from backend import app as web
+
+    async def fake_super_startup(self, sockets=None):
+        self.started = True
+
+    async def fake_resume(_path):
+        return None
+
+    monkeypatch.setattr(server_runner.uvicorn.Server, "startup", fake_super_startup)
+    monkeypatch.setattr(server_ctl, "resume_external", fake_resume)
+    monkeypatch.setitem(web.app.state._state, "server_launch", {"host": "127.0.0.1", "port": 0})
+    srv = server_runner.Server(
+        server_runner.uvicorn.Config(web.app, host="127.0.0.1", port=0),
+        None,
+        tmp_path,
+        ("standalone", []),
+        app_obj=web.app,
+        control_secret="test-secret",
+    )
+
+    async def run():
+        await srv.startup()
+        assert srv.control is not None
+        assert web.app.state.server_launch["control_port"] > 0
+        srv.control.close()
+        await srv.control.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_real_server_runner_startup_health_pair_and_graceful_stop(tmp_path):
+    """End-to-end smoke test: boot real server_runner, query /api/health, issue pair code via control channel, stop cleanly."""
+    import json
+    import socket
+    import time
+
+    import httpx
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    home = tmp_path / "home"
+    env = {
+        **os.environ,
+        "PERSONAL_AGENT_HOME": str(home),
+        "AGENT_HOME": str(home),
+        "NEKO_NO_BANNER": "1",
+        "PYTHONUTF8": "1",
+        "AGY_BIN": "",
+        "CODEX_BIN": "",
+        "CLAUDE_BIN": "",
+        "DEEPSEEK_API_KEY": "",
+    }
+    env.pop("AGENT_TOKEN", None)
+    env.pop("PERSONAL_AGENT_TOKEN", None)
+    env.pop("AGENT_LAN", None)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "backend.ops.server_runner",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--timeout-graceful-shutdown",
+            "5",
+        ],
+        cwd=str(runtime.PROJECT_ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        **process_control.subprocess_isolation_kwargs(),
+    )
+    try:
+        server_json = home / "runtime" / "server.json"
+        deadline = time.monotonic() + 20
+        health = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out = proc.stdout.read().decode("utf-8", errors="replace") if proc.stdout else ""
+                pytest.fail(f"server_runner exited early ({proc.returncode}): {out}")
+            if server_json.is_file():
+                try:
+                    with httpx.Client(timeout=1.5, trust_env=False) as client:
+                        resp = client.get(f"http://127.0.0.1:{port}/api/health")
+                        if resp.status_code == 200 and resp.json().get("status") == "ok":
+                            health = resp.json()
+                            break
+                except httpx.HTTPError:
+                    pass
+            time.sleep(0.15)
+        assert health is not None, "server_runner did not become healthy in time"
+        assert process_control.is_same_or_descendant(health["pid"], proc.pid)
+
+        # Issue pairing code over the real control channel via server_ctl CLI
+        pair_res = subprocess.run(
+            [sys.executable, "-m", "backend.ops.server_ctl", "pair", "--code-only", "--json"],
+            cwd=str(runtime.PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert pair_res.returncode == 0, pair_res.stderr
+        pair_data = json.loads(pair_res.stdout)
+        assert len(pair_data["code"]) == 8
+
+        # Trigger graceful stop through the control channel
+        record = runtime.read_json(server_json)
+        runtime.write_json(
+            home / "runtime" / "restart_status.json",
+            {
+                "id": "smoke-stop",
+                "status": "stopping",
+                "old_pid": record["pid"],
+                "old_started_at": record["started_at"],
+            },
+        )
+        stop_reply = server_ctl.request(record, {"action": "stop", "id": "smoke-stop"})
+        assert stop_reply == {"status": "stopping"}
+        proc.wait(timeout=15)
+        assert proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            process_control.terminate_process_tree(proc.pid, force=True)
+            proc.wait(timeout=5)
+
+
+def test_create_private_temp_file_has_owner_only_acl_before_write(tmp_path):
+    """P0 regression: private temp file must already have restricted ACL/mode at creation time."""
+    fd, temp_path = fs_security.create_private_temp_file(tmp_path, prefix=".sec-")
+    try:
+        # Verify ACL/mode BEFORE writing a single byte of secret data.
+        fs_security.verify_private_path(temp_path, fd=fd, secret=True, is_dir=False)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(b"secret-payload")
+            handle.flush()
+    finally:
+        fs_security.unlink_force(temp_path)
+
+
+def test_terminate_process_tree_falls_back_when_job_not_assigned(monkeypatch):
+    """P1 regression: an unassigned or empty ProcessJob must never skip TerminateProcess fallback."""
+    if not fs_security.IS_WINDOWS:
+        pytest.skip("Windows ProcessJob fallback test")
+    job = process_control.ProcessJob()
+    try:
+        assert not job.contains(999999)
+        killed: list[int] = []
+        monkeypatch.setattr(process_control, "_win32_terminate_pid", killed.append)
+        process_control.terminate_process_tree(999999, job=job, force=True)
+        assert killed == [999999]
+    finally:
+        job.close()
+
+
+def test_install_ps1_rejects_windows_path_traversal_and_reserved_names(tmp_path):
+    """P0 regression: Windows installer unpack() must reject drive letters, backslashes, and reserved names."""
+    import io
+    import tarfile
+
+    ps1 = (runtime.PROJECT_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    start = ps1.index("$script = @'\n") + len("$script = @'\n")
+    end = ps1.index("\n'@\n\n$script | & $pythonCmd.Source")
+    ns: dict = {}
+    exec(compile(ps1[start:end], "install.ps1", "exec"), ns)
+
+    for bad_name in ("C:/outside/evil.txt", r"..\outside\evil.txt", "sub/CON.txt", "sub/file.. "):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo(name=bad_name)
+            info.size = 4
+            tar.addfile(info, io.BytesIO(b"evil"))
+        archive = tmp_path / "bad.tar.gz"
+        archive.write_bytes(buf.getvalue())
+        dest = tmp_path / "out"
+        dest.mkdir(exist_ok=True)
+        with pytest.raises(ValueError, match="unsafe|escapes"):
+            ns["unpack"](archive, dest)
+
+
+def test_build_release_includes_windows_launch_scripts():
+    """P1 regression: Release packaging must include start.ps1 and Windows install/service scripts."""
+    from scripts import build_release
+
+    for rel in (
+        "start.ps1",
+        "scripts/install.ps1",
+        "scripts/windows/install-service.ps1",
+        "scripts/windows/neko-agent.winsw.xml",
+    ):
+        assert rel in build_release.RELEASE_PATHS
+        assert (runtime.PROJECT_ROOT / rel).is_file()
+
