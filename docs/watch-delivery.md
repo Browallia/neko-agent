@@ -68,3 +68,9 @@ GROUP BY w.id, i.state;
 ```
 
 宿主的 [`tests/test_plugin_sdk_contract.py`](../tests/test_plugin_sdk_contract.py) 和 [`tests/test_continuations.py`](../tests/test_continuations.py) 用模拟来源测试隔离、取消、重复投递与接续恢复。官方插件仓的 [`tests/test_projects_squad.py`](https://github.com/Browallia/neko-plugins/blob/main/tests/test_projects_squad.py) 验证项目协作和宿主任务回执。测试不操作真实合并请求。
+
+### 可选：为后台评审预取只读证据
+
+支持的插件可在 `analyze` 的 `facts.context_refs` 中发布最多 12 个规范对象引用（每个最多 512 字符），并实现可选的 `async fetch_event_context(reference: str) -> dict | None` 宿主回调。它不声明为模型工具。只允许用已配置账号读取绑定对象；不能从通知正文发现新的地址、执行命令或修改外部状态。返回结构化、脱敏、有大小限制的证据及覆盖说明（例如首屏、部分 diff 和评论）。
+
+只有事件的 `review` / `research` 后台任务会预取：单个引用可自动选中，多对象批次需要精确指定 `event_ref`，宿主核对该引用属于原始批次。没有回调、无匹配引用或读取不可用时，评审仍使用已有事实。宿主为每次运行准备临时只读附件，并以不可信数据块内联至 API / CLI 输入；不向任务暴露任何插件、终端或工作仓权限。CLI 事件主轮只提供受限的任务派发、任务查看及选项卡工具，沿用独立临时目录和无持久会话模式。显式「仅评审摘录」仍不使用工具或预取。

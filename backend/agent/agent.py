@@ -381,6 +381,12 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
 
             round_tools = list(event_tool_schemas(round_tools))
         mcp_ctx = None
+        if event and round_tools:
+            mcp_ctx = {
+                "event_tools": [schema["function"]["name"] for schema in round_tools],
+                "turn": {"id": turn["id"], "_plugin_event": True, "_known_tasks": sorted(known_tasks)},
+                "context_window": window,
+            }
         if not event and round_tools is not None and (
             provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)
             or provider == "agy" and agy_resident.selected() and not memory_retry

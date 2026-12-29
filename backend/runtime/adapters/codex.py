@@ -391,7 +391,11 @@ class CodexAppServerAdapter:
             resident_common.digest(configs),
         )
 
-    def _project_overrides(self, workdir, *, auxiliary=False):
+    def isolated_app_mcp_available(self, workdir):
+        # Never merge user-supplied fields (e.g. URL/headers) into the scoped server.
+        return not any(name == APP_MCP_NAME for name, _ in self._mcp_configs(workdir))
+
+    def _project_overrides(self, workdir, *, auxiliary=False, event_mcp=False):
         # Codex merges TOML tables: `mcp_servers={}` does not clear lower layers.
         argv = ["-c", "features.apps=false", "-c", "features.plugins=false",
                 "-c", "features.code_mode=false"]
@@ -399,6 +403,8 @@ class CodexAppServerAdapter:
             argv.extend(["-c", "features.skill_mcp_dependency_install=false",
                          "-c", "features.in_app_browser=false"])
         for name, _ in self._mcp_configs(workdir):
+            if event_mcp and name == APP_MCP_NAME:
+                raise RuntimeFailure("本机 MCP 配置与事件工具冲突，无法隔离运行")
             if (not auxiliary and name in (APP_MCP_NAME, MCP_NAME)) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
                 raise RuntimeFailure("本机 MCP 配置与项目工具冲突，无法隔离运行")
             argv.extend(["-c", f"mcp_servers.{name}.enabled=false"])
@@ -664,8 +670,9 @@ class CodexAppServerAdapter:
                            and turn.sandbox == "workspace-write")
         base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
+        event_mcp = bool(turn.isolated_auxiliary and turn.app_mcp_context)
         if turn.isolated_auxiliary:
-            argv.extend(await asyncio.to_thread(self._project_overrides, workdir, auxiliary=True))
+            argv.extend(await asyncio.to_thread(self._project_overrides, workdir, auxiliary=True, event_mcp=event_mcp))
         c1 = bool(
             turn.app_mcp_list_subtasks and turn.app_mcp_context and not use_bridge
             and not (turn.owner_tools or turn.auxiliary or turn.subtask_id is not None)
@@ -724,7 +731,7 @@ class CodexAppServerAdapter:
                 return
             cold_argv = argv + app_args(turn.app_mcp_context, turn.safety_secret_file)
             bridge = (codex_deepseek.bridge(
-                model, cold_argv, base_env, allow_tools=allow_native_tools or turn.owner_tools,
+                model, cold_argv, base_env, allow_tools=allow_native_tools or turn.owner_tools or event_mcp,
                 metered_request=turn.metered_request,
             ) if use_bridge else nullcontext(base_env))
             selection = (resident_common.main_slot("codex")

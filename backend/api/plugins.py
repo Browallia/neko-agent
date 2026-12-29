@@ -533,6 +533,7 @@ async def webhook(plugin_id: str, endpoint: str, request: Request):
 @router.post(INTERNAL_PLUGIN_PATH)
 async def internal_mcp(request: Request):
     from backend.agent.tools import GLOBAL_TASK_TOOLS, execute_tool
+    from backend.core import event_analysis, storage
     from backend.knowledge import skills
     from backend.runtime.adapters.process import wait_or_cancel
     from backend.runtime.app_mcp import lookup_grant, worker_tool
@@ -557,7 +558,14 @@ async def internal_mcp(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "无效的 MCP 请求")
     operation = body.get("operation")
-    if grant is not None:
+    event_grant = grant is not None and provided.startswith("event:")
+    if event_grant:
+        ctx, _ = grant
+        name = body.get("name")
+        if (operation != "main_task" or body.get("message_id") != ctx["turn"]["id"]
+                or not isinstance(name, str) or name not in ctx["event_tools"]):
+            raise HTTPException(403, "事件工具未授权")
+    elif grant is not None:
         turn, lead = grant
         if grant is not lookup_grant(provided):
             raise HTTPException(403, "工具授权已失效")
@@ -593,15 +601,27 @@ async def internal_mcp(request: Request):
         if (
             not execution or not execution.safety or execution.cancel_token.is_cancelled
             or type(mid) is not int or mid not in (execution.root_message_id, execution.reply_message_id)
-            or not isinstance(name, str) or name not in GLOBAL_TASK_TOOLS
+            or not isinstance(name, str)
             or not isinstance(args, dict) or not isinstance(known, list)
             or not all(type(tid) is int for tid in known)
         ):
+            raise HTTPException(403, "当前主会话没有此任务操作权限")
+
+        def is_plugin_event():
+            with storage.database() as db:
+                return any(event_analysis.is_event_turn(db, turn_id)
+                           for turn_id in {execution.root_message_id, execution.reply_message_id})
+
+        plugin_event = await asyncio.to_thread(is_plugin_event)
+        if (execution.cancel_token.is_cancelled or execution is not getattr(request.app.state, "chat_execution", None)
+                or (event_grant and (not plugin_event or grant is not lookup_grant(provided)))
+                or name not in (event_analysis.EVENT_TOOLS if plugin_event else GLOBAL_TASK_TOOLS)):
             raise HTTPException(403, "当前主会话没有此任务操作权限")
         turn = {
             "id": execution.reply_message_id, "_trust_turn_id": execution.root_message_id,
             "_tool_call_id": body.get("call_id"),
             "_known_tasks": set(known),
+            **({"_plugin_event": True} if plugin_event else {}),
         }
         with safety_context(execution.safety):
             _, result, summary, subtask = await asyncio.to_thread(execute_tool, name, args, turn)

@@ -483,8 +483,10 @@ def enqueue_for_message(
     _dispatch_key: str | None = None,
     _dispatch_fingerprint: str | None = None,
     _instruction: str | None = None,
+    _event_ref: str | None = None,
 ):
     """Share runner and workspace setup; the trusted caller supplies the origin."""
+    from backend.core import event_analysis
     project = _owner != "main"
     if project:
         owned_tasks.validate_origin(_owner, _dispatch_key)
@@ -552,15 +554,18 @@ def enqueue_for_message(
         else:
             message_id = storage.reply_anchor(db, message_id)
         event_pipeline = None
-        if not project and db.execute(
+        reference = None
+        event_source = event_analysis.origin(db, message_id) if not project else None
+        if not project and (event_source or db.execute(
             "SELECT 1 FROM messages WHERE id=? AND context_kind='plugin_event'", (message_id,),
-        ).fetchone():
+        ).fetchone()):
             # Keep the origin on the task even after a silent reply, interruption or restart.
             _dispatch_key = f"event:{message_id}:{_dispatch_key or uuid4().hex}"
             if existing := main_dispatch(_dispatch_key, db):
                 return existing
             if norm_mode not in ("review", "research") or dep_ids or workdir or base_ref:
                 raise HTTPException(403, i18n.ui_text(db, "chat.event_read_only"))
+            reference = event_analysis.choose_reference(event_source, _event_ref)
             event_pipeline = f"chain:{message_id}"
             count = db.execute("SELECT count(*) FROM subtasks WHERE message_id=?", (message_id,)).fetchone()[0]
             tier = budget_guard.classify_billing_tier(provider, model)
@@ -616,6 +621,8 @@ def enqueue_for_message(
                 (_owner, _dispatch_key, _dispatch_fingerprint,
                  json.dumps({"instruction": _instruction}, ensure_ascii=False) if _instruction else ""),
             )
+        if reference:
+            db.execute("INSERT INTO event_context_selections VALUES(?,?)", (row["id"], reference))
         dag.bind_task(db, row, workspace, dep_ids)
         subtask_workspaces.register(db, row["id"], workspace)
         chain = db.execute(
@@ -2658,12 +2665,16 @@ def finish(
                 row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
                 if not row or row["attempt"] != attempt or row["status"] not in ("running", "waiting_approval"):
                     return
-                steps = db.execute(
-                    """SELECT kind,title,detail,files_json FROM subtask_steps
-                       WHERE subtask_id=? AND attempt=? AND kind='file_edit' AND coalesce(status,'done')='done'""",
-                    (tid, attempt),
-                ).fetchall()
-            images = list(_stage_closeout_images(staged, row, image_fields, steps))
+                event_task = runners._event_task(dict(row))
+                if not event_task:
+                    steps = db.execute(
+                        """SELECT kind,title,detail,files_json FROM subtask_steps
+                           WHERE subtask_id=? AND attempt=? AND kind='file_edit' AND coalesce(status,'done')='done'""",
+                        (tid, attempt),
+                    ).fetchall()
+            # A model-authored closeout is not authority to open a host file.
+            if not event_task:
+                images = list(_stage_closeout_images(staged, row, image_fields, steps))
 
         db = staged.enter_context(_finish_transaction(tid, attempt))
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()

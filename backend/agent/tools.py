@@ -396,13 +396,9 @@ def execute_tool(
     )
 
     if turn.get("_plugin_event"):
-        from backend.core.event_analysis import EVENT_TOOLS
+        from backend.core.event_analysis import allows
 
-        invalid_dispatch = name == "dispatch_subtask" and (
-            args.get("task_mode") not in ("review", "research")
-            or any(args.get(k) for k in ("workdir", "base_ref", "depends_on"))
-        )
-        if name not in EVENT_TOOLS or invalid_dispatch:
+        if not allows(name, args):
             with storage.database() as db:
                 error = i18n.ui_text(db, "chat.event_read_only")
             return False, {"ok": False, "error": error, "safety_denied": True}, error, None
@@ -780,6 +776,7 @@ def execute_tool(
                     depends_on=depends_on,
                     on_dep_fail=on_dep_fail,
                     dependency_mode=args.get("dependency_mode"),
+                    _event_ref=args.get("event_ref") if turn.get("_plugin_event") else None,
                 )
             payload = {
                 "ok": True,

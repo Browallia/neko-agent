@@ -99,6 +99,13 @@ def ensure_schema(db):
     db.execute("""CREATE INDEX IF NOT EXISTS attention_analysis_pending ON attention_items(updated_at)
                   WHERE level='analysis' AND status='open'""")
 
+    db.execute("""CREATE TABLE IF NOT EXISTS event_context_sources (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        plugin_id TEXT NOT NULL, refs_json TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS event_context_selections (
+        subtask_id INTEGER PRIMARY KEY REFERENCES subtasks(id) ON DELETE CASCADE,
+        reference TEXT NOT NULL)""")
+
 
 def now():
     return datetime.now(UTC).isoformat()
