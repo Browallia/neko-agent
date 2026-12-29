@@ -64,7 +64,30 @@ def _web_capabilities(path: Path, stamp: tuple[int, ...]) -> dict[str, bool]:
         return {}
 
 
-def supports_web_search(codex_home: Path, settings: dict, model: str) -> bool | None:
+def valid_input_modalities(value: object) -> list[str] | None:
+    if isinstance(value, list) and value and all(
+        isinstance(item, str) and item in {"text", "image", "audio"} for item in value
+    ):
+        return list(dict.fromkeys(value))
+    return None
+
+
+@lru_cache(maxsize=8)
+def _vision_capabilities(path: Path, stamp: tuple[int, ...]) -> dict[str, bool]:
+    try:
+        data = json.loads(path.read_text(encoding="utf8"))
+        return {
+            entry["slug"]: "image" in modalities
+            for entry in data.get("models", [])
+            if isinstance(entry, dict)
+            and isinstance(entry.get("slug"), str)
+            and (modalities := valid_input_modalities(entry.get("input_modalities"))) is not None
+        }
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return {}
+
+
+def _model_capability(codex_home: Path, settings: dict, model: str, load) -> bool | None:
     override = settings.get("model_catalog_json")
     override = override.strip() if isinstance(override, str) else ""
     if override:
@@ -75,13 +98,24 @@ def supports_web_search(codex_home: Path, settings: dict, model: str) -> bool | 
             pass
         else:
             if S_ISREG(stat.st_mode):
-                return _web_capabilities(path, _file_stamp(stat)).get(model)
+                return load(path, _file_stamp(stat)).get(model)
 
     path = codex_home / "models_cache.json"
     try:
-        return _web_capabilities(path, _file_stamp(path.stat())).get(model)
+        stat = path.stat()
+        if S_ISREG(stat.st_mode):
+            return load(path, _file_stamp(stat)).get(model)
     except (OSError, ValueError, RuntimeError):
         return None
+    return None
+
+
+def supports_web_search(codex_home: Path, settings: dict, model: str) -> bool | None:
+    return _model_capability(codex_home, settings, model, _web_capabilities)
+
+
+def supports_vision(codex_home: Path, settings: dict, model: str) -> bool | None:
+    return _model_capability(codex_home, settings, model, _vision_capabilities)
 
 
 def _parse(data: dict, channels: dict | None = None, name: str = "") -> dict[str, tuple[str, ...]]:

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import closing
 from dataclasses import dataclass, field
+from pathlib import Path
 from threading import Event, Lock, RLock
 
 from fastapi.responses import StreamingResponse
@@ -15,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from backend.core import attention, config, events, i18n, media, storage
 from backend.core.storage import database, fetch_turn
 from backend.knowledge import mentions, organizer
+from backend.plugins.secrets import redact as redact_plugin_secrets
 from backend.runtime import session_input
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
 from backend.runtime.adapters.process import StreamCancelToken, set_current_cancel_token
@@ -40,6 +42,23 @@ def attachment_mime(data: bytes) -> str:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
     return "application/octet-stream"
+
+
+def image_fallback_hint(name: str, file_path: str) -> str:
+    """Only offer a local read of a host-saved upload, never a user-supplied path."""
+    try:
+        path = Path(file_path)
+        if not path.is_absolute():
+            return ""
+        path = path.resolve(strict=True)
+        if not str(path).isprintable() or not path.is_relative_to((storage.ROOT / "uploads").resolve()) or not path.is_file():
+            return ""
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    name = "".join(char for char in name if char.isprintable())
+    return redact_plugin_secrets(storage.redact_secrets(
+        f"［附件：{name}，路径：{path}（当前模型不支持直接看图，图片未直传）］"
+    ))
 
 
 class ChatResponse(StreamingResponse):
@@ -255,10 +274,10 @@ class ChatScheduler:
                 meta.key != expected.key or meta.decision or expected.decision
                 or ((selected or (execution is not None and not self.coalesce)) and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
-                or (count and execution is not None and meta.provider not in ("codex", "dsh")
-                    and not (runtime_registry.is_profile(meta.provider)
-                             and (desc := runtime_registry.get_descriptor(meta.provider))
-                             and desc.capabilities.supports_vision))
+                or (count and execution is not None and (
+                    not (meta.provider in ("codex", "dsh") or runtime_registry.is_profile(meta.provider))
+                    or not runtime_registry.supports_vision(meta.provider, meta.model)
+                ))
             ):
                 break
             if selected and count and meta.provider == "ollama":
@@ -286,16 +305,19 @@ class ChatScheduler:
         for index, (mid, turn) in enumerate(zip(ids, turns, strict=True)):
             text = self.model_text(turn)
             images = []
+            image_hints = []
             for item in db.execute(
                 "SELECT name,mime,file_path,data FROM attachments WHERE message_id=? ORDER BY id", (mid,)
             ):
                 if item["mime"].startswith("image/") and item["data"]:
                     images.append((item["mime"], bytes(item["data"])))
+                    if item["file_path"] and (hint := image_fallback_hint(item["name"] or "", item["file_path"])):
+                        image_hints.append(hint)
                 elif item["file_path"]:
                     text += f"\n［附件：{item['name']}，路径：{item['file_path']}］"
             if index == len(ids) - 1:
                 text += refs
-            inputs.append(SteerMessage(mid, text.strip(), images, turn["content"]))
+            inputs.append(SteerMessage(mid, text.strip(), images, turn["content"], tuple(image_hints)))
         return inputs
 
     def _peek(self, execution):

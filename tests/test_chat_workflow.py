@@ -534,6 +534,53 @@ def test_image_only_reaches_model_and_persists(agent_home, monkeypatch):
     assert observed == [("", "ollama", "test-vision", [("image/png", PNG)])]
 
 
+def test_image_fallback_hint_only_exposes_redacted_saved_uploads(agent_home):
+    from pathlib import Path
+
+    from backend.api.chat import image_fallback_hint
+
+    sample_key = "sk-proj-o8g4DRweY1ftq2vZ90sdk"
+    path = storage.save_upload_file(1, sample_key + ".png", PNG)
+    hint = image_fallback_hint(sample_key + ".png", path)
+    assert hint.count("[已脱敏]") == 2 and sample_key not in hint
+    outside = storage.ROOT / "unrelated.png"
+    outside.write_bytes(PNG)
+    link = Path(path).with_name("outside-link.png")
+    link.symlink_to(outside)
+    for invalid in (str(outside), str(link), path + ".missing", "relative.png"):
+        assert image_fallback_hint("unrelated.png", invalid) == ""
+
+
+def test_interrupted_image_gets_saved_path_when_retry_downgrades(agent_home, monkeypatch):
+    request = "再试一次"
+    with storage.database() as db:
+        old = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived,context_kind) VALUES('','','now',0,'interrupted')"
+        ).lastrowid
+        db.execute("INSERT INTO attachments(message_id,name,mime,data) VALUES(?,'interrupted.png','image/png',?)",
+                   (old, PNG))
+        mid = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived) VALUES(?,'','now',0)", (request,),
+        ).lastrowid
+        turn = storage.fetch_turn(db, mid)
+    turn["_model"] = "deepseek-chat"
+    observed = []
+
+    def run(turn, prompt, provider, model, *, images):
+        observed.append((prompt, images))
+        yield {"finish": {"reply": "已回复。", "tool_calls": []}}
+
+    monkeypatch.setattr(web.agent, "run_turn", run)
+    events = list(web.generate_events(turn, cloud=False, provider="codex"))
+    assert "无法读取图片" in events[0]["delta"]
+    ((prompt, images),) = observed
+    assert images == ()
+    with storage.database() as db:
+        path = db.execute("SELECT file_path FROM attachments WHERE message_id=?", (old,)).fetchone()[0]
+        assert db.execute("SELECT content FROM messages WHERE id=?", (mid,)).fetchone()[0] == request
+    assert path and f"［附件：interrupted.png，路径：{path}（" in prompt
+
+
 def test_followup_persists_before_active_stream_finishes(agent_home, monkeypatch):
     started = threading.Event()
     release = threading.Event()

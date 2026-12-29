@@ -69,6 +69,45 @@ def test_catalog_and_symlink_guards(tmp_path, setup):
         factory.create_adapter(spec())
 
 
+def test_profile_preserves_only_valid_input_modalities(setup, tmp_path):
+    catalog = tmp_path / "source.json"
+    entries = {
+        "vision": ["text", "image", "text", "audio"],
+        "text-only": ["text"],
+        "empty": [],
+        "wrong-type": "image",
+        "invalid": ["image", {}],
+        "unknown-modality": ["video"],
+    }
+    catalog.write_text(json.dumps({"models": [
+        {"slug": slug, "input_modalities": value} for slug, value in entries.items()
+    ] + [{"slug": "undeclared"}, {"slug": "not-selected", "input_modalities": ["text"]}]}))
+    # Legacy callers set the positional bool from the old catalog key, not from
+    # input_modalities. The Codex source declaration remains authoritative.
+    models = (
+        ModelDescriptor("vision", "", (), None, None, False),
+        ModelDescriptor("text-only", "", (), None, None, True),
+        *(ModelDescriptor(slug) for slug in (*entries.keys(), "undeclared")
+          if slug not in ("vision", "text-only")),
+    )
+    factory, _, _ = setup
+    runner = factory.create_adapter(spec(
+        model_catalog_path=catalog, models=models, default_model="text-only",
+    ))
+    generated = json.loads((runner.profile.codex_home / "models_catalog.json").read_text())
+    assert {item["slug"]: item.get("input_modalities") for item in generated["models"]} == {
+        "vision": ["text", "image", "audio"], "text-only": ["text"],
+        **dict.fromkeys(("empty", "wrong-type", "invalid", "unknown-modality", "undeclared")),
+    }
+    assert runner.profile.model_vision == {"vision": True, "text-only": False}
+    with pytest.raises(TypeError):
+        runner.profile.model_vision["text-only"] = True
+    for slug in ("vision", "empty", "wrong-type", "invalid", "unknown-modality", "undeclared", "missing"):
+        assert runner.supports_vision(slug) is True
+    for slug in ("text-only", "default", ""):
+        assert runner.supports_vision(slug) is False
+
+
 @pytest.mark.parametrize("missing", ["home", "config.toml", "models_catalog.json"])
 def test_isolated_app_server(tmp_path, monkeypatch, setup, missing):
     monkeypatch.setattr(config, "codex_provider", lambda: pytest.fail("profile read host provider"))
@@ -433,15 +472,19 @@ def test_profile_directory_follows_plugin_lifecycle(tmp_path, monkeypatch, setup
         runtime_providers={"supports_codex_profile": True},
     )
     (source / "plugin.json").write_text(json.dumps(manifest))
+    (source / "models.json").write_text('{"models":[{"slug":"sample","input_modalities":["text"]}]}')
     (source / "plugin.py").write_text("""from backend.plugins.sdk import (
     CodexProfileSpec, ModelDescriptor, PluginBase, ProviderCapabilities,
     ProviderDescriptor, ProviderHealth,
 )
 
+from pathlib import Path
+
 class Provider:
     def __init__(self, profiles):
         self.runner = profiles.create_adapter(
-            CodexProfileSpec("example-profile", "Example", "https://example.com/v1")
+            CodexProfileSpec("example-profile", "Example", "https://example.com/v1",
+                             model_catalog_path=Path(__file__).with_name("models.json"))
         )
 
     def descriptor(self):
@@ -476,6 +519,8 @@ class Plugin(PluginBase):
                 factory.plugin_id, True, state["fingerprint"], confirm=True
             )
             entry = registry.get("example-profile")
+            assert registry.supports_vision("example-profile", "sample") is False
+            assert registry.supports_vision("example-profile", "unlisted") is True
             home = entry.provider.runner.profile.codex_home
             profile_config = home / "config.toml"
             assert profile_config.is_file()

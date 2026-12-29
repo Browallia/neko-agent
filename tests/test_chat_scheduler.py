@@ -65,6 +65,23 @@ def _put(scheduler, text, *, route=("codex", "m", False), images=0, reply_to=Non
     return mid
 
 
+@pytest.mark.parametrize("model", ["deepseek-chat", "text-only"])
+def test_coalescing_does_not_steer_images_into_text_only_codex(agent_home, model):  # noqa: F811
+    home = web.config.resolve_codex_home()
+    home.mkdir()
+    (home / "models_cache.json").write_text(
+        '{"models":[{"slug":"text-only","input_modalities":["text"]}]}'
+    )
+    app = SimpleNamespace(state=SimpleNamespace())
+    scheduler = ChatScheduler(app, None, None, None, coalesce=True)
+    pending = _put(scheduler, "看图", route=("codex", model, False), images=1)
+    meta = scheduler.queued_meta[pending]
+    execution = scheduler.execution(0, 0, meta)
+    with storage.database() as db:
+        assert scheduler._prefix(db, execution) == []
+        assert scheduler._prefix(db) == [(pending, meta)]
+
+
 @pytest.mark.parametrize("first,second,count", [
     (("codex", "m", False), ("codex", "other", False), 0),
     (("codex", "m", False), ("codex", "m", True), 0),

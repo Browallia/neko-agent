@@ -315,6 +315,33 @@ class CodexAppServerAdapter:
     def _codex_home(self):
         return self.profile.codex_home if self.profile else config.resolve_codex_home()
 
+    def supports_vision(self, model: str = "") -> bool:
+        model = model.strip()
+        home = self._codex_home()
+        if self.profile:
+            if model in ("", "default"):
+                configured = codex_catalog._read_codex_toml(home).get("model")
+                if isinstance(configured, str) and configured.strip():
+                    model = configured.strip()
+            supported = self.profile.model_vision.get(model)
+            if supported is not None:
+                return supported
+            # A missing declaration (including the legacy descriptor's False)
+            # follows Codex's default input modalities: text and image.
+            return True
+
+        if model.lower().startswith("deepseek"):
+            return False  # The built-in DeepSeek bridge is text-only.
+        model = codex_catalog.resolve_default(model or "default")
+        provider = codex_catalog.provider_for(model)
+        try:
+            slug = codex_catalog.upstream_model(model, provider)
+        except ValueError:
+            # A stale selection is reported by the runtime, not by the image gate.
+            return True
+        settings = provider or codex_catalog._read_codex_toml(home)
+        return codex_catalog.supports_vision(home, settings, slug) is not False
+
     def web_capability_key(self):
         home = self._codex_home()
         settings = codex_catalog._read_codex_toml(home)

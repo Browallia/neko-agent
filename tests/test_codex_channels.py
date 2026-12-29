@@ -11,6 +11,7 @@ from backend.core import config
 from backend.runtime import app_mcp, codex_catalog, codex_deepseek, quotas
 from backend.runtime.adapters import RuntimeTurn, codex
 from backend.runtime.adapters.process import JsonRpcError
+from backend.runtime.provider_registry import registry
 
 
 @pytest.mark.parametrize(("name", "label"), [
@@ -461,7 +462,7 @@ def test_distinct_provider_selection(tmp_path, monkeypatch):
 
     catalog = tmp_path / "models.json"
     catalog.write_text(json.dumps({"models": [
-        {"slug": "shared", "context_window": 983040, "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}]},
+        {"slug": "shared", "context_window": 983040, "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}], "input_modalities": ["text"]},
         {"slug": "extra", "visibility": "list"},
         {"slug": "hidden", "visibility": "hide"},
     ]}))
@@ -484,5 +485,38 @@ def test_distinct_provider_selection(tmp_path, monkeypatch):
     adapter = CodexAppServerAdapter()
     assert 'model_provider="codex-example"' in adapter._command(model=key)
     assert 'model_provider="codex-example"' not in adapter._command(model="shared")
+    assert registry.supports_vision("codex", key) is False
+    assert registry.supports_vision("codex", "shared") is True
     with pytest.raises(ValueError):
         codex_catalog.upstream_model(key, None)
+
+
+def test_builtin_vision_uses_catalog_precedence_and_invalidates_cache(monkeypatch):
+    home = config.resolve_codex_home()
+    home.mkdir()
+    monkeypatch.setattr(config, "codex_provider", lambda: None)
+    cache = home / "models_cache.json"
+    cache.write_text('{"models":[{"slug":"sample","input_modalities":["text","image"]}]}')
+    conf = home / "config.toml"
+    conf.write_text('model = "sample"\n')
+    assert registry.supports_vision("codex", "default") is True
+
+    override = home / "override.json"
+    override.write_text('{"models":[{"slug":"sample","input_modalities":["text"]}]}')
+    conf.write_text(f'model = "sample"\nmodel_catalog_json = {json.dumps(str(override))}\n')
+    assert registry.supports_vision("codex", "default") is False
+    assert codex_catalog.supports_vision(home, {"model_catalog_json": str(override)}, "unknown") is None
+
+    replacement = home / "replacement.json"
+    replacement.write_text('{"models":[{"slug":"sample","input_modalities":["image"]}]}')
+    replacement.replace(override)
+    assert registry.supports_vision("codex", "sample") is True
+    # Keep the in-place rewrite detectable by size even when mtime/ctime do not advance.
+    override.write_text('{"models":[{"slug":"sample","input_modalities":["text","audio"]}]}')
+    assert registry.supports_vision("codex", "sample") is False
+    override.write_text('{"models":[{"slug":"sample","input_modalities":[null]}]}')
+    assert registry.supports_vision("codex", "sample") is True
+
+    assert registry.supports_vision("codex", "deepseek-chat") is False
+    assert all(registry.supports_vision(pid) for pid in ("agy", "claude", "dsh", "ollama"))
+    assert not any(registry.supports_vision(pid) for pid in ("deepseek", "local", "unknown"))

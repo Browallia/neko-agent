@@ -314,8 +314,10 @@ def save_attachments(db, message_id: int, attachments):
         db.execute("UPDATE attachments SET file_path=? WHERE id=?", (path, aid))
 
 
-def previous_interrupted_images(db, before_id: int) -> list[tuple[str, bytes]]:
-    """Return images from the immediately preceding turn if its reply was interrupted."""
+def previous_interrupted_images(
+    db, before_id: int, *, attachment_paths: list[tuple[str, str]] | None = None,
+) -> list[tuple[str, bytes]]:
+    """Return images from the preceding interrupted turn and optionally their saved paths."""
     row = db.execute(
         """SELECT id, reply, context_kind FROM messages
            WHERE id < ? AND callback_subtask_id IS NULL AND coalesce(system_record, 0)=0
@@ -337,14 +339,17 @@ def previous_interrupted_images(db, before_id: int) -> list[tuple[str, bytes]]:
         if not image["data"]:
             continue
         data = bytes(image["data"])
-        if not image["file_path"] or not Path(image["file_path"]).is_file():
+        path = image["file_path"]
+        if not path or not Path(path).is_file():
             try:
                 path = save_upload_file(row["id"], image["name"] or "image.bin", data, attachment_id=image["id"])
             except OSError:
-                pass
+                path = None
             else:
                 db.uploaded_paths.append(path)
                 db.execute("UPDATE attachments SET file_path=? WHERE id=?", (path, image["id"]))
+        if attachment_paths is not None and path:
+            attachment_paths.append((image["name"] or "", path))
         images.append((image["mime"], data))
     return images
 
