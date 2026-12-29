@@ -181,15 +181,9 @@ def _open_directory(trusted_root: Path, parts=()) -> int | Path:
 
 def _open_regular(root: Path, relative: Path) -> tuple[BinaryIO, os.stat_result]:
     if fs_security.IS_WINDOWS:
-        root_real = root.resolve()
-        target = fs_security._check_confined_components(root_real, relative, create_parents=False)
-        fd = fs_security.open_regular_nofollow(target, os.O_RDONLY)
+        fd = fs_security._windows_confined_fd(root, relative)
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise MediaError("只能导入普通图片文件")
-            if not fs_security._final_path_for_fd(fd).is_relative_to(root_real):
-                raise MediaError("图片路径不在允许的目录内")
             return os.fdopen(fd, "rb"), info
         except BaseException:
             os.close(fd)
@@ -359,6 +353,20 @@ class StagedImage:
 
 
 @contextmanager
+def _stage_lock(target: Path):
+    # The data handle must close for Windows publication; keep a different
+    # handle locked until the surrounding transaction has finished.
+    lock = target.with_name(target.name + ".lock")
+    fd = file_lock.open_exclusive_lock_file(lock, blocking=False)
+    try:
+        yield
+    finally:
+        os.close(fd)
+        with suppress(PermissionError):
+            fs_security.unlink_force(lock)
+
+
+@contextmanager
 def stage_image(source_path, *, allowed_roots, workdir, caption="", fresh_since=None, require_owner=False):
     """Validate, hash and fsync outside the SQLite writer transaction."""
     path = parse_source_path(source_path, workdir)
@@ -409,13 +417,14 @@ def stage_image(source_path, *, allowed_roots, workdir, caption="", fresh_since=
             day_dir, prefix=f".import-{media_id.removeprefix('img_')}-"
         )
         try:
-            with os.fdopen(fd, "wb") as out:
+            with os.fdopen(fd, "wb") as out, _stage_lock(temp_path):
                 out.write(data)
                 out.flush()
                 os.fsync(out.fileno())
-            del data
-            yield StagedImage(media_id, relative, temp_path.name, day_dir, name, caption,
-                              mime, size, width, height, digest, stamp.isoformat())
+                out.close()
+                del data
+                yield StagedImage(media_id, relative, temp_path.name, day_dir, name, caption,
+                                  mime, size, width, height, digest, stamp.isoformat())
         finally:
             fs_security.unlink_force(temp_path)
         return
@@ -554,20 +563,13 @@ def _remove_abandoned_stage(directory, name, cutoff):
     if isinstance(directory, Path):
         target = directory / name
         try:
-            fd = fs_security.open_regular_nofollow(target, os.O_RDONLY)
-        except OSError:
+            with _stage_lock(target), os.fdopen(fs_security.open_regular_nofollow(target), "rb") as file:
+                info = os.fstat(file.fileno())
+                if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                    fs_security.unlink_force(target)
+        except (OSError, ValueError):
+            # A contended or unverifiable lock is not proof of abandonment.
             return
-        should_unlink = False
-        with os.fdopen(fd, "rb") as file:
-            try:
-                file_lock.lock_fd(file.fileno(), blocking=False)
-            except BlockingIOError:
-                return
-            info = os.fstat(file.fileno())
-            should_unlink = stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff
-        if should_unlink:
-            with suppress(OSError):
-                fs_security.unlink_force(target)
         return
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory), "rb") as file:
         try:

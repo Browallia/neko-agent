@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock
 
-from backend.core import file_lock, process_control, telemetry
+from backend.core import file_lock, fs_security, process_control, telemetry
 from backend.runtime import app_mcp
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.process import cli_env, managed_process
@@ -188,9 +188,10 @@ class ResidentMcpHandle:
             self._publish()
 
     def deactivate(self):
+        # A failed disk revocation must not look like a successfully idle slot.
+        fs_security.unlink_force(self.context_path)
+        fs_security.unlink_force(self.secret_path)
         self.context = None
-        self.context_path.unlink(missing_ok=True)
-        self.secret_path.unlink(missing_ok=True)
 
 
 def _linux_resources(groups):

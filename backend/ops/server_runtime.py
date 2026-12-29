@@ -82,7 +82,9 @@ def append_log(path):
 
 
 def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    fd = fs_security.open_regular_nofollow(Path(path))
+    with os.fdopen(fd, encoding="utf-8") as source:
+        return json.load(source)
 
 
 def write_json(path, value):
@@ -109,7 +111,7 @@ def registration(root, launch, started_at):
                 and current.get("started_at") == started_at
                 and ("pid" not in current or current["pid"] == record["pid"])
             ):
-                path.unlink(missing_ok=True)
+                fs_security.unlink_force(path)
         except FileNotFoundError:
             pass
 

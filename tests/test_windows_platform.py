@@ -7,6 +7,9 @@ import ipaddress
 import os
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +23,8 @@ from backend.core import (
 )
 from backend.ops import server_ctl, server_runner
 from backend.ops import server_runtime as runtime
+
+windows = pytest.mark.skipif(sys.platform != "win32", reason="native Windows contract")
 
 
 def test_file_lock_non_blocking_contention_and_release(tmp_path):
@@ -52,6 +57,219 @@ def test_private_dir_and_file_fail_closed_verification(tmp_path):
             fs_security.verify_private_path(unprotected, secret=True, is_dir=False)
         fs_security.protect_private_path(unprotected, is_dir=False)
         fs_security.verify_private_path(unprotected, secret=True, is_dir=False)
+
+
+def test_confined_regular_read_create_and_reject_directory_link(tmp_path):
+    root, outside = tmp_path / "workspace", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    relative = Path("nested", "路径", "data.txt")
+    with fs_security.open_confined_regular(root, relative, writing=True, create_parents=True) as stream:
+        stream.write(b"ok")
+    with fs_security.open_confined_regular(root, relative) as stream:
+        assert stream.read() == b"ok"
+    link = root / "link"
+    if fs_security.IS_WINDOWS:
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    for target in (Path("link", "new", "file"), Path("link", "file")):
+        with pytest.raises(OSError), fs_security.open_confined_regular(
+            root, target, writing=True, create_parents=True,
+        ):
+            pytest.fail("followed directory link")
+    with pytest.raises(OSError), fs_security.open_confined_regular(
+        link, Path("new", "file"), writing=True, create_parents=True,
+    ):
+        pytest.fail("followed root link")
+    assert not list(outside.iterdir())
+
+
+@windows
+def test_confined_junction_swap_never_creates_outside(tmp_path):
+    import _winapi
+    from threading import Event
+
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    entry, parked = root / "segment", root / "junction"
+    entry.mkdir(parents=True)
+    outside.mkdir()
+    _winapi.CreateJunction(str(outside), str(parked))
+    stop, swapped = Event(), Event()
+
+    def swap():
+        count = 0
+        while not stop.is_set():
+            backup = root / f"original-{count}"
+            try:
+                entry.rename(backup)
+            except PermissionError:
+                continue  # A pinned directory cannot be renamed.
+            count += 1
+            try:
+                parked.rename(entry)
+            except FileExistsError:
+                continue  # The writer already recreated a real directory.
+            swapped.set()
+            time.sleep(0.0005)
+            while True:
+                try:
+                    entry.rename(parked)
+                    break
+                except PermissionError:
+                    time.sleep(0)
+            try:
+                backup.rename(entry)
+            except FileExistsError:
+                pass
+            time.sleep(0.0005)
+        return count
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        task = executor.submit(swap)
+        try:
+            assert swapped.wait(5)
+            written = rejected = 0
+            for i in range(300):
+                try:
+                    with fs_security.open_confined_regular(
+                        root, Path("segment", "nested", f"{i}.txt"), writing=True, create_parents=True,
+                    ) as stream:
+                        stream.write(b"inside")
+                    written += 1
+                except OSError:
+                    rejected += 1
+                time.sleep(0)
+        finally:
+            stop.set()
+        assert task.result(timeout=5) > 1
+    assert written and rejected
+    assert not list(outside.iterdir())
+
+
+@windows
+def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
+    import ctypes
+    from ctypes import wintypes
+
+    path = fs_security.ensure_private_dir(tmp_path / "private") / "grant"
+    path.write_bytes(b"private")
+    with pytest.raises(ValueError, match="unprotected DACL"):
+        fs_security.verify_private_path(path, secret=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    _, user, _ = fs_security._current_token_sids()
+    sddl = f"D:P(A;;FA;;;{user})(XA;;FR;;;WD;(Member_of {{SID(WD)}}))"
+    descriptor = ctypes.c_void_p()
+    if not fs_security._advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(descriptor), None,
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not advapi.SetFileSecurityW(str(path), 0x80000004, descriptor):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        fs_security._kernel32.LocalFree(descriptor)
+    with pytest.raises(ValueError, match="ACE type 9"):
+        fs_security.verify_private_path(path, secret=True)
+
+
+@windows
+def test_snapshot_polling_does_not_block_publication_or_revocation(tmp_path):
+    path, ready, stop = (tmp_path / name for name in ("grant.json", "ready", "stop"))
+    runtime.write_json(path, {"version": 0})
+    reader = """
+import json, os, sys, time
+from pathlib import Path
+from backend.core import fs_security
+from backend.ops import server_runtime
+from backend.runtime.app_mcp import _read_secure_file
+path, ready, stop = map(Path, sys.argv[1:])
+deadline = time.monotonic() + 20
+reads = 0
+with os.fdopen(fs_security.open_regular_nofollow(path), "rb") as held:
+    ready.touch()
+    while not stop.exists() and time.monotonic() < deadline:
+        try:
+            assert isinstance(server_runtime.read_json(path)["version"], int)
+            assert isinstance(json.loads(_read_secure_file(path))["version"], int)
+            reads += 1
+        except FileNotFoundError:
+            pass
+    assert json.load(held) == {"version": 0}
+assert reads > 0 and stop.exists(), reads
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", reader, str(path), str(ready), str(stop)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+        for i in range(1, 80):
+            runtime.write_json(path, {"version": i})
+            if i % 3 == 0:
+                fs_security.unlink_force(path)
+        fs_security.unlink_force(path)
+        assert not path.exists()
+    finally:
+        stop.touch()
+        output, _ = proc.communicate(timeout=10)
+    assert proc.returncode == 0, output
+
+
+@windows
+def test_resident_failed_revocation_does_not_clear_memory(tmp_path):
+    from contextlib import AsyncExitStack
+
+    from backend.runtime.adapters.resident_common import ResidentMcpHandle
+
+    slot = ResidentMcpHandle(tmp_path, AsyncExitStack(), context={"active": True}, transport_token="test")
+    runtime.write_json(slot.context_path, slot.context)
+    fs_security.atomic_write_text(slot.secret_path, "test-secret", private=True)
+    with slot.context_path.open("rb"), pytest.raises(PermissionError):
+        slot.revoke()
+    assert slot.context and slot.transport_token and slot.context_path.exists()
+    slot.revoke()
+    assert slot.context is None and not slot.transport_token
+    assert not slot.context_path.exists() and not slot.secret_path.exists()
+
+
+@windows
+def test_staged_media_survives_cleanup_until_commit(memory_trust_home):
+    from backend.core import media, storage
+
+    root = memory_trust_home
+    workspace = root / "outputs"
+    workspace.mkdir(exist_ok=True)
+    source = workspace / "picture.gif"
+    source.write_bytes(bytes.fromhex("47494638396103000400800000"))
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived) VALUES('test','',?,0)",
+            (runtime.timestamp(),),
+        ).lastrowid
+    with media.stage_image(
+        source.name, allowed_roots={workspace: workspace}, workdir=workspace,
+    ) as image:
+        staged = image.directory / image.temporary
+        orphan = image.directory / (".import-" + "a" * 32)
+        orphan.touch()
+        old = time.time() - 600
+        for path in (staged, orphan):
+            os.utime(path, (old, old))
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(media.cleanup).result(timeout=5)
+        assert staged.exists() and not orphan.exists()
+        with storage.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            media.commit_image(db, image, message_id=mid)
+    assert (root / "media" / image.relative).read_bytes() == source.read_bytes()
+    assert not list(image.directory.glob(".import-*"))
 
 
 def test_loopback_control_channel_with_acl_secret(tmp_path):
@@ -221,7 +439,6 @@ def test_real_server_runner_startup_health_pair_and_graceful_stop(tmp_path):
     """End-to-end smoke test: boot real server_runner, query /api/health, issue pair code via control channel, stop cleanly."""
     import json
     import socket
-    import time
 
     import httpx
 
@@ -465,9 +682,6 @@ def test_server_ctl_handoff_active_tracks_live_helper_identity(tmp_path):
 def test_service_supervisor_windows_start_stop_and_abrupt_host_exit(tmp_path):
     """Real Windows ServiceSupervisor test: piped start, clean stop, and abrupt host exit reap full process tree."""
     import json
-    import subprocess
-    import time
-    from pathlib import Path
 
     from backend.plugins.daemon import ServiceSupervisor
 

@@ -8,7 +8,8 @@ import secrets
 import stat
 import sys
 import tempfile
-from contextlib import contextmanager
+import time
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO
@@ -31,6 +32,10 @@ if IS_WINDOWS:
     _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
     _ACL_REVISION = 2
     _ACCESS_ALLOWED_ACE_TYPE = 0
+    _ACCESS_DENIED_ACE_TYPE = 1
+    _INHERITED_ACE = 0x10
+    _SE_DACL_PRESENT = 0x0004
+    _SE_DACL_PROTECTED = 0x1000
     _OBJECT_INHERIT_ACE = 0x01
     _CONTAINER_INHERIT_ACE = 0x02
     _FILE_ALL_ACCESS = 0x001F01FF
@@ -52,10 +57,76 @@ if IS_WINDOWS:
     _GENERIC_READ = 0x80000000
     _GENERIC_WRITE = 0x40000000
     _CREATE_NEW = 1
+    _OPEN_EXISTING = 3
+    _OPEN_ALWAYS = 4
+    _FILE_SHARE_READ_WRITE = 0x01 | 0x02
+    _FILE_SHARE_DELETE = 0x04
+    _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    _FILE_ATTRIBUTE_DIRECTORY = 0x10
     _FILE_ATTRIBUTE_NORMAL = 0x80
+    _FILE_READ_ATTRIBUTES = 0x80
+    _SYNCHRONIZE = 0x00100000
+    _DIRECTORY_ACCESS = _SYNCHRONIZE | _FILE_READ_ATTRIBUTES | 0x20  # FILE_TRAVERSE
+    _OBJ_CASE_INSENSITIVE = 0x40
+    _FILE_OPEN = 1
+    _FILE_OPEN_IF = 3
+    _FILE_DIRECTORY_FILE = 0x01
+    _FILE_NON_DIRECTORY_FILE = 0x40
+    _FILE_SYNCHRONOUS_IO_NONALERT = 0x20
+    _FILE_OPEN_REPARSE_POINT = 0x00200000
+    _DELETE = 0x00010000
+    _FileDispositionInfoEx = 21
+    _FileRenameInfoEx = 22
+    _FILE_RENAME_REPLACE_IF_EXISTS = 0x01
+    _FILE_DISPOSITION_DELETE = 0x01
+    _FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE = 0x10
+    _POSIX_SEMANTICS = 0x02
     _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
     _ERROR_FILE_EXISTS = 80
     _ERROR_ALREADY_EXISTS = 183
+
+    class _UNICODE_STRING(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", wintypes.LPWSTR),
+        ]
+
+    class _OBJECT_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.ULONG),
+            ("RootDirectory", wintypes.HANDLE),
+            ("ObjectName", ctypes.POINTER(_UNICODE_STRING)),
+            ("Attributes", wintypes.ULONG),
+            ("SecurityDescriptor", ctypes.c_void_p),
+            ("SecurityQualityOfService", ctypes.c_void_p),
+        ]
+
+    class _IO_STATUS_BLOCK(ctypes.Structure):
+        _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    class _FILE_RENAME_INFO(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+            ("FileName", wintypes.WCHAR * 1),
+        ]
 
     class _SECURITY_ATTRIBUTES(ctypes.Structure):
         _fields_ = [
@@ -90,6 +161,15 @@ if IS_WINDOWS:
 
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll")
+    _ntdll.NtCreateFile.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, ctypes.POINTER(_OBJECT_ATTRIBUTES),
+        ctypes.POINTER(_IO_STATUS_BLOCK), ctypes.c_void_p, wintypes.ULONG, wintypes.ULONG,
+        wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
+    ]
+    _ntdll.NtCreateFile.restype = wintypes.LONG
+    _ntdll.RtlNtStatusToDosError.argtypes = [wintypes.LONG]
+    _ntdll.RtlNtStatusToDosError.restype = wintypes.ULONG
 
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -98,6 +178,14 @@ if IS_WINDOWS:
     _kernel32.LocalFree.restype = ctypes.c_void_p
     _kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
     _kernel32.GetFileAttributesW.restype = wintypes.DWORD
+    _kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)
+    ]
+    _kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    _kernel32.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    _kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
     _kernel32.GetFinalPathNameByHandleW.argtypes = [
         wintypes.HANDLE,
         wintypes.LPWSTR,
@@ -197,6 +285,10 @@ if IS_WINDOWS:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     _advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    _advapi32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    _advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
     _advapi32.GetAclInformation.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -269,7 +361,7 @@ if IS_WINDOWS:
         return acl_buf
 
     def _inspect_windows_acl(
-        path: Path | None, fd: int | None
+        path: Path | None, fd: int | None, *, secret: bool = False
     ) -> tuple[str, list[tuple[str, int]] | None]:
         """Return (owner_sid, allow_aces) where allow_aces is None if DACL is NULL."""
         owner_ptr = ctypes.c_void_p()
@@ -305,8 +397,16 @@ if IS_WINDOWS:
             raise ctypes.WinError(rc)
         try:
             owner_sid = _sid_to_string(owner_ptr.value) if owner_ptr.value else ""
-            if not dacl_ptr.value:
+            control = wintypes.WORD()
+            revision = wintypes.DWORD()
+            if not _advapi32.GetSecurityDescriptorControl(
+                sd_ptr, ctypes.byref(control), ctypes.byref(revision)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not control.value & _SE_DACL_PRESENT or not dacl_ptr.value:
                 return owner_sid, None
+            if secret and not control.value & _SE_DACL_PROTECTED:
+                raise ValueError(f"{path} has overly permissive permissions (unprotected DACL)")
             acl_info = _ACL_SIZE_INFORMATION()
             if not _advapi32.GetAclInformation(
                 dacl_ptr.value,
@@ -321,6 +421,11 @@ if IS_WINDOWS:
                 if not _advapi32.GetAce(dacl_ptr.value, idx, ctypes.byref(ace_ptr)):
                     raise ctypes.WinError(ctypes.get_last_error())
                 header = ctypes.cast(ace_ptr.value, ctypes.POINTER(_ACE_HEADER)).contents
+                if secret:
+                    if header.AceType not in (_ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE):
+                        raise ValueError(f"{path} has unsupported DACL ACE type {header.AceType}")
+                    if header.AceFlags & _INHERITED_ACE:
+                        raise ValueError(f"{path} has overly permissive permissions (inherited ACE)")
                 if header.AceType == _ACCESS_ALLOWED_ACE_TYPE:
                     ace = ctypes.cast(
                         ace_ptr.value, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
@@ -332,21 +437,162 @@ if IS_WINDOWS:
             if sd_ptr.value:
                 _kernel32.LocalFree(sd_ptr.value)
 
-    def _final_path_for_fd(fd: int) -> Path:
-        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    def _final_path_for_handle(handle: int) -> Path:
         needed = _kernel32.GetFinalPathNameByHandleW(handle, None, 0, 0)
         if needed == 0:
             raise ctypes.WinError(ctypes.get_last_error())
         buf = ctypes.create_unicode_buffer(needed + 1)
         written = _kernel32.GetFinalPathNameByHandleW(handle, buf, needed + 1, 0)
-        if written == 0:
+        if written == 0 or written >= len(buf):
             raise ctypes.WinError(ctypes.get_last_error())
         raw = buf.value
         if raw.startswith("\\\\?\\UNC\\"):
             raw = "\\\\" + raw[8:]
         elif raw.startswith("\\\\?\\"):
             raw = raw[4:]
-        return Path(raw).resolve()
+        return Path(raw)
+
+    def _check_handle(handle: int, path: Path, *, directory: bool) -> None:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(errno.ELOOP, "Reparse point not allowed", str(path))
+        if bool(info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY) != directory:
+            raise OSError(errno.ENOTDIR if directory else errno.EISDIR, "Wrong file type", str(path))
+
+    def _file_descriptor(handle: int, path: Path, flags: int, *, root: Path | None = None) -> int:
+        """Take ownership of a file handle, never truncating before validation."""
+        try:
+            _check_handle(handle, path, directory=False)
+            if root is not None and not _final_path_for_handle(handle).is_relative_to(root):
+                raise OSError(errno.ELOOP, "File escaped confined root", str(path))
+            crt_flags = os.O_BINARY | (flags & (os.O_RDWR | os.O_WRONLY | os.O_APPEND))
+            fd = msvcrt.open_osfhandle(handle, crt_flags)
+        except BaseException:
+            _kernel32.CloseHandle(handle)
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "Not a regular file", str(path))
+            if flags & os.O_TRUNC:
+                os.ftruncate(fd, 0)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _windows_open_file(path: Path, flags: int) -> int:
+        access = _GENERIC_READ if not flags & os.O_WRONLY else 0
+        if flags & (os.O_RDWR | os.O_WRONLY):
+            access |= _GENERIC_WRITE | _FILE_READ_ATTRIBUTES
+        disposition = _OPEN_EXISTING
+        if flags & os.O_CREAT:
+            disposition = _CREATE_NEW if flags & os.O_EXCL else _OPEN_ALWAYS
+        handle = _kernel32.CreateFileW(
+            str(path), access, _FILE_SHARE_READ_WRITE | _FILE_SHARE_DELETE,
+            None, disposition, _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if handle == _INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return _file_descriptor(handle, path, flags)
+
+    def _windows_update_entry(source: Path, destination: Path | None = None) -> None:
+        # MoveFileEx can still deny replacement of an open destination even
+        # with FILE_SHARE_DELETE. NTFS POSIX semantics detach its name now,
+        # while existing readers continue to own the old snapshot.
+        handle = _kernel32.CreateFileW(
+            str(source), _DELETE, _FILE_SHARE_READ_WRITE | _FILE_SHARE_DELETE,
+            None, _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if handle == _INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if destination is None:
+                kind = _FileDispositionInfoEx
+                data = wintypes.DWORD(
+                    _FILE_DISPOSITION_DELETE | _POSIX_SEMANTICS | _FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE
+                )
+            else:
+                kind = _FileRenameInfoEx
+                name = str(destination.absolute()).encode("utf-16-le")
+                data = ctypes.create_string_buffer(ctypes.sizeof(_FILE_RENAME_INFO) + len(name))
+                info = _FILE_RENAME_INFO.from_buffer(data)
+                info.Flags = _FILE_RENAME_REPLACE_IF_EXISTS | _POSIX_SEMANTICS
+                info.FileNameLength = len(name)
+                ctypes.memmove(ctypes.addressof(data) + _FILE_RENAME_INFO.FileName.offset, name, len(name))
+            if _kernel32.SetFileInformationByHandle(handle, kind, ctypes.byref(data), ctypes.sizeof(data)):
+                return
+            error = ctypes.get_last_error()
+            if error not in (1, 50, 87):  # Filesystem does not implement the extended information classes.
+                raise ctypes.WinError(error)
+        finally:
+            _kernel32.CloseHandle(handle)
+        if destination is None:
+            source.unlink(missing_ok=True)
+        else:
+            source.replace(destination)
+
+    def _open_at(parent: int, part: str, *, directory: bool, create: bool) -> int:
+        """Open one NT name relative to an already checked directory, like openat."""
+        length = len(part.encode("utf-16-le"))
+        if length > 65532:
+            raise OSError(errno.ENAMETOOLONG, "Component too long")
+        name = _UNICODE_STRING(length, length + 2, part)
+        attrs = _OBJECT_ATTRIBUTES(
+            ctypes.sizeof(_OBJECT_ATTRIBUTES), parent, ctypes.pointer(name), _OBJ_CASE_INSENSITIVE,
+        )
+        handle = wintypes.HANDLE()
+        io = _IO_STATUS_BLOCK()
+        options = _FILE_OPEN_REPARSE_POINT | _FILE_SYNCHRONOUS_IO_NONALERT
+        share = _FILE_SHARE_READ_WRITE
+        if directory:
+            access = _DIRECTORY_ACCESS
+            options |= _FILE_DIRECTORY_FILE
+        else:
+            access = _GENERIC_WRITE | _FILE_READ_ATTRIBUTES if create else _GENERIC_READ
+            options |= _FILE_NON_DIRECTORY_FILE
+            share |= _FILE_SHARE_DELETE
+        # FILE_OPEN_IF creates only if missing, without a second path lookup.
+        status = _ntdll.NtCreateFile(
+            ctypes.byref(handle), access | _SYNCHRONIZE, ctypes.byref(attrs), ctypes.byref(io), None,
+            _FILE_ATTRIBUTE_NORMAL, share, _FILE_OPEN_IF if create else _FILE_OPEN,
+            options, None, 0,
+        )
+        if status < 0:
+            raise ctypes.WinError(_ntdll.RtlNtStatusToDosError(status))
+        return handle.value
+
+    def _windows_confined_fd(
+        root: Path, relative: Path, *, writing: bool = False, create_parents: bool = False,
+    ) -> int:
+        parts = relative.parts
+        if relative.anchor or not parts or any(
+            p in ("", ".", "..") or ":" in p or "\0" in p or p.endswith((" ", ".")) for p in parts
+        ):
+            raise ValueError("Invalid relative path")
+        # Pin the entire ancestry without FILE_SHARE_DELETE until validation is
+        # complete. A directory must not be moved outside the root mid-creation.
+        with ExitStack() as pins:
+            parent = _kernel32.CreateFileW(
+                str(root), _DIRECTORY_ACCESS, _FILE_SHARE_READ_WRITE, None, _OPEN_EXISTING,
+                _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None,
+            )
+            if parent == _INVALID_HANDLE_VALUE:
+                raise ctypes.WinError(ctypes.get_last_error())
+            pins.callback(_kernel32.CloseHandle, parent)
+            _check_handle(parent, root, directory=True)
+            root_real = _final_path_for_handle(parent)
+            for part in parts[:-1]:
+                parent = _open_at(parent, part, directory=True, create=writing and create_parents)
+                pins.callback(_kernel32.CloseHandle, parent)
+                _check_handle(parent, root / relative, directory=True)
+                if not _final_path_for_handle(parent).is_relative_to(root_real):
+                    raise OSError(errno.ELOOP, "Directory escaped confined root", str(relative))
+            handle = _open_at(parent, parts[-1], directory=False, create=writing)
+            return _file_descriptor(
+                handle, root / relative, os.O_WRONLY if writing else os.O_RDONLY, root=root_real,
+            )
 
 
 def is_symlink_or_reparse(path: Path) -> bool:
@@ -462,7 +708,7 @@ def verify_private_path(
         return
 
     try:
-        owner_sid, allow_aces = _inspect_windows_acl(path, fd)
+        owner_sid, allow_aces = _inspect_windows_acl(path, fd, secret=secret)
     except OSError as exc:
         raise ValueError(f"{path} NTFS ACL could not be verified") from exc
     _, user_sid, token_owner_sid = _current_token_sids()
@@ -522,16 +768,27 @@ def fsync_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
+def _retry_sharing(operation, *args, **kwargs):
+    if IS_WINDOWS:
+        for delay in (0.002, 0.005, 0.010, 0.020, 0.040):
+            try:
+                return operation(*args, **kwargs)
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (None, 5, 32):
+                    raise
+                time.sleep(delay)
+    return operation(*args, **kwargs)
+
+
 def unlink_force(path: Path) -> None:
-    """Remove a file, clearing Windows read-only bit if needed."""
-    try:
+    """Remove a file, surfacing persistent conflicts to the revoking caller."""
+    if IS_WINDOWS:
+        try:
+            _retry_sharing(_windows_update_entry, path)
+        except FileNotFoundError:
+            pass
+    else:
         path.unlink(missing_ok=True)
-    except PermissionError:
-        if IS_WINDOWS and path.exists():
-            os.chmod(path, 0o600)
-            path.unlink(missing_ok=True)
-        else:
-            raise
 
 
 def open_regular_nofollow(
@@ -549,47 +806,7 @@ def open_regular_nofollow(
             open_flags |= os.O_NONBLOCK
         return os.open(path, open_flags, mode)
 
-    if is_symlink_or_reparse(path):
-        raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(path))
-    open_flags = flags | getattr(os, "O_BINARY", 0)
-    fd = os.open(path, open_flags, mode)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError(errno.EISDIR if stat.S_ISDIR(info.st_mode) else errno.EINVAL, "Not a regular file", str(path))
-        expected = path.parent.resolve() / path.name
-        actual = _final_path_for_fd(fd)
-        if os.path.normcase(str(actual)) != os.path.normcase(str(expected)):
-            raise OSError(errno.ELOOP, "Path redirected across link", str(path))
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _check_confined_components(root: Path, relative: Path, *, create_parents: bool = False) -> Path:
-    """Verify `root` and every relative segment has no symlinks or reparse points."""
-    root_real = root.resolve()
-    if is_symlink_or_reparse(root):
-        raise OSError(errno.ELOOP, "Root directory must not be a link", str(root))
-    cursor = root_real
-    parts = relative.parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        raise ValueError("Invalid relative path")
-    for part in parts[:-1]:
-        cursor = cursor / part
-        if is_symlink_or_reparse(cursor):
-            raise OSError(errno.ELOOP, "Directory component must not be a link", str(cursor))
-        if create_parents:
-            cursor.mkdir(mode=0o700, exist_ok=True)
-        elif not cursor.is_dir():
-            if cursor.exists():
-                raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(cursor))
-            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(cursor))
-    target = cursor / parts[-1]
-    if is_symlink_or_reparse(target):
-        raise OSError(errno.ELOOP, "Target must not be a link", str(target))
-    return target
+    return _retry_sharing(_windows_open_file, path, flags)
 
 
 @contextmanager
@@ -631,17 +848,7 @@ def open_confined_regular(
             os.close(dir_fd)
         return
 
-    root_real = root.resolve()
-    target = _check_confined_components(root_real, relative, create_parents=writing and create_parents)
-    flags = (os.O_WRONLY | os.O_CREAT) if writing else os.O_RDONLY
-    fd = open_regular_nofollow(target, flags, mode)
-    try:
-        actual = _final_path_for_fd(fd)
-        if not actual.is_relative_to(root_real):
-            raise OSError(errno.ELOOP, "File escaped confined root", str(target))
-    except BaseException:
-        os.close(fd)
-        raise
+    fd = _windows_confined_fd(root, relative, writing=writing, create_parents=create_parents)
     with os.fdopen(fd, "wb" if writing else "rb") as stream:
         if writing:
             stream.truncate()
@@ -731,7 +938,10 @@ def atomic_write_bytes(
             os.fsync(handle.fileno())
         if not private and not IS_WINDOWS:
             os.chmod(temp, mode)
-        temp.replace(path)
+        if IS_WINDOWS:
+            _retry_sharing(_windows_update_entry, temp, path)
+        else:
+            temp.replace(path)
         fsync_dir(path.parent)
     finally:
         unlink_force(temp)
