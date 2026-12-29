@@ -100,19 +100,19 @@ class OwnerAccess:
         return owned_tasks.list_tasks(owner)
 
     async def run(self, executor, task, messages, progress, cancel, *args, **kwargs):
-        with events.activity("owner_turn", start_work=True) as admitted:
-            if not admitted:
-                # Only pre-execution refusal can be retried without replaying side effects.
-                return RunnerResult(None, error="宿主暂不接收新任务", meta={"deferred": True})
-            return await self._run(executor, task, messages, progress, cancel, *args, **kwargs)
-
-    async def _run(self, executor, task, messages, progress, cancel, *args, **kwargs):
         owner = self.owner(task["owner_id"])
         if self.caller_owner() is not None:
             raise PermissionError("会话工具不能再次启动独立会话")
         request_id = task.get("request_id")
         if not isinstance(request_id, str) or str(UUID(request_id)) != request_id.lower():
             raise ValueError("会话请求编号无效")
+        with events.activity("owner_turn", start_work=True) as admitted:
+            if not admitted or events.is_shutting_down():
+                # Only pre-execution refusal can be retried without replaying side effects.
+                return RunnerResult(None, error="宿主暂不接收新任务", meta={"deferred": True})
+            return await self._run(owner, request_id, executor, task, messages, progress, cancel, *args, **kwargs)
+
+    async def _run(self, owner, request_id, executor, task, messages, progress, cancel, *args, **kwargs):
         from backend.runtime import owned_tasks
 
         # A tool read or a successful model response does not confirm delivery.

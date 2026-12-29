@@ -625,3 +625,17 @@ def test_legacy_read_marker_does_not_acknowledge_pending_receipt():
     owned_tasks._ack(row, {"accepted": True, "status": "done"})
     assert owned_tasks.result_seen(A, delivery)
     assert not owned_tasks.result_seen(B, delivery)
+
+
+def test_superseded_blocked_receipt_is_retired():
+    tid = dispatch("等待权限")
+    subtasks.claim()
+    subtasks.finish(tid, 1, "done", "等待授权\n<closeout>\nstatus: blocked\nblocker_kind: human_gate\n"
+                    "answer: 等待授权\n</closeout>")
+    row, body = owned_tasks._claim()
+    assert body["kind"] == "blocked"
+    owned_tasks._ack(row, {"accepted": True, "status": "queued"})
+    assert not owned_tasks.result_seen(A, body["delivery_id"])
+    with storage.database() as db:
+        owned_tasks.on_requeue(db, dict(owner=A, id=tid, attempt=2))
+    assert owned_tasks.result_seen(A, body["delivery_id"])

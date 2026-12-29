@@ -382,7 +382,7 @@ def result_seen(owner, delivery_id):
         return db.execute(
             """SELECT 1 FROM owned_outbox WHERE owner=? AND delivery_id=?
                AND status IN ('done','expired') AND instruction IS NULL
-               AND payload->>'kind'='task' AND json_array_length(payload,'$.items')=1""",
+               AND payload->>'kind' IN ('task','blocked') AND json_array_length(payload,'$.items')=1""",
             (owner, delivery_id),
         ).fetchone() is not None
 

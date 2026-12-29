@@ -990,3 +990,61 @@ def test_owner_activity_and_drain(memory_trust_home):
         assert "owner_turn" not in events.activity_reasons()
 
     asyncio.run(run())
+
+
+def test_shutdown_preserves_authorized_owner_input(memory_trust_home, monkeypatch):
+    from backend.core import events
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        seen = []
+
+        async def model(task, *args):
+            seen.append(task["_lead"].direct_input)
+            return RunnerResult("ok")
+
+        port = RuntimeExecutionPort(executor=model, _owners=access)
+        rid, text = str(uuid4()), "核对"
+        with session_input.incoming(access.generation.package, {"request_id": rid, "text": text}, ["p"]):
+            assert port.bind_session_input("p", rid, text)
+        task = dict(owner_id="p", request_id=rid, input_text=text, target_provider="ollama")
+
+        async def turn(**overrides):
+            return await port.run_turn(dict(task, **overrides), [], None, asyncio.Event())
+
+        events.set_quiesced(True)
+        try:
+            assert (await turn()).meta["deferred"]
+            with pytest.raises(ValueError):
+                await turn(request_id="bad")
+            with monkeypatch.context() as patch:
+                patch.setattr(access.generation.package, "approved", False)
+                with pytest.raises(PermissionError):
+                    await turn()
+        finally:
+            events.set_quiesced(False)
+        with monkeypatch.context() as patch:
+            patch.setattr(events, "is_shutting_down", lambda: True)
+            assert (await turn()).meta["deferred"]
+        assert not seen and "owner_turn" not in events.activity_reasons()
+        assert (await turn()).text == "ok" and seen == [True]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+def test_owner_activity_released_on_error(memory_trust_home, error):
+    from backend.core import events
+
+    async def run():
+        async def model(*args):
+            assert "owner_turn" in events.activity_reasons()
+            raise error()
+
+        port = RuntimeExecutionPort(executor=model, _owners=access_for(manager.PluginManager(memory_trust_home)))
+        task = dict(owner_id="p", request_id=str(uuid4()), target_provider="ollama")
+        with pytest.raises(error):
+            await port.run_turn(task, [], None, asyncio.Event())
+        assert "owner_turn" not in events.activity_reasons()
+
+    asyncio.run(run())
