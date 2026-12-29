@@ -2,12 +2,12 @@ import { tr } from "../i18n/index.ts";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, Check, ChevronDown, Lock, Moon } from "lucide-react";
 import {
-  COLLAPSE_MS, RECEIPT_MS, canCollapseReceipt, isOlder, receiptText, sortInbox,
+  COLLAPSE_MS, RECEIPT_MS, canCollapseReceipt, highRiskApproval, isOlder, receiptText, sortInbox,
   type DecisionUpdate, type PendingItem,
 } from "../lib/pending-inbox";
 import { ApprovalCard } from "./approval-card";
 import { DecisionCard, type DecisionReplyPayload } from "./decision-card";
-import type { ApprovalDecisionScope } from "../lib/approval-types";
+import { approvalSource, type ApprovalDecisionScope } from "../lib/approval-types";
 import type { DismissMode } from "../lib/decision-ui";
 import { DialogClose, ModalDialog, SheetHandle, dismissDialog } from "./modal-dialog";
 import "./pending-inbox.css";
@@ -221,10 +221,11 @@ export function PendingInboxDrawer(props: Props) {
       <InboxRow key={row.item_uid} item={item} live={Boolean(current)} receipt={receipt}
         clientId={clientId} held={held} hoverBlocked={hoverBlocked} onCollapse={trackCollapse} onRemove={remove}>
         <article tabIndex={item.item_uid === focusedUid ? -1 : undefined}
-          className={`decision-inbox-card${approval ? " high-risk" : ""}`}>
+          className={`decision-inbox-card${highRiskApproval(item) ? " high-risk" : ""}`}>
           <div className="decision-inbox-meta">
             {card && <strong className={card.attention_source ? "plugin" : ""}>{label}</strong>}
-            {!card?.attention_source && <span>{item.subtask_id ? tr("子任务 #{0}", item.subtask_id) : tr("主会话")}</span>}
+            {!card?.attention_source && <span>{approval ? approvalSource(approval)
+              : item.subtask_id ? tr("子任务 #{0}", item.subtask_id) : tr("主会话")}</span>}
             <div className="decision-inbox-links">
               {!!(item.message_id || (approval && item.subtask_id)) &&
                 <button type="button" onClick={() => locate(item, !item.message_id)}>

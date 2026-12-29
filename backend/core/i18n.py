@@ -162,6 +162,10 @@ MESSAGES = {
         "主 Agent 调用失败（{outcome}）。",
         "The chat request failed ({outcome}).",
     ),
+    "chat.analysis_incomplete": (
+        "后台用量已达到上限，本次处理未完成。可在来源插件中查看动态。",
+        "Background usage limit reached. Processing is incomplete. Check the source plugin for updates.",
+    ),
     "chat.unavailable": (
         "当前主聊执行器已停用或不可用。",
         "The selected chat provider is disabled or unavailable.",

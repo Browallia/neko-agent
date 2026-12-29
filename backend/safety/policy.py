@@ -1963,6 +1963,18 @@ class PolicyEngine:
                     "match_key": f"mcp:{tool_name}",
                 },
             )
+        if level == "L1":
+            # A confirmation level alone does not imply a read, a write, or reversibility.
+            return PolicyDecision(
+                level=level,
+                category="tool_action",
+                rule_id="l1.mcp_confirm",
+                summary=f"请核对下方参数，确认是否允许调用{tool_kind}。",
+                preview=preview,
+                impact_scope={"paths": [], "adapter": adapter},
+                fingerprint=fp,
+                suggested_rule=None,
+            )
         return PolicyDecision(
             level=level,
             category="safe",

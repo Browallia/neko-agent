@@ -909,3 +909,24 @@ def test_attention_declaration_cannot_implicitly_grant_permission(sample):
         path.write_text(json.dumps({**data, field: [v for v in data[field] if v != name]}))
         with pytest.raises(ValueError, match="attention:publish"):
             load_manifest(sample)
+
+
+def test_plugin_receipt_is_display_only_and_redacted(sample, monkeypatch):
+    async def resolve(*args, **kwargs):
+        return {"ok": True, "feedback": "已交给项目核查 " + SECRET + "。"*500}
+
+    monkeypatch.setattr(web, "accept_chat", lambda *args: pytest.fail("unexpected model run"))
+    with TestClient(web.app, headers=AUTH) as api:
+        package = activate(api)
+        monkeypatch.setattr(package.instance, "resolve_attention_decision", resolve)
+        mid = gate(api, 1)
+        reply = api.post("/api/chat/send", json=dict(
+            provider="local", text="Ship", decision_reply=dict(
+                message_id=mid, mode="option", answers=[dict(option_id="choice_0")],
+            ),
+        )).json()["turn"]
+        assert reply["reply"].startswith("已交给项目核查")
+        assert len(reply["reply"]) <= 300 and SECRET not in reply["reply"]
+        assert not reply.get("steer_status")
+        with storage.database() as db:
+            assert "plugin:attention" in storage.turn_taint_sources(db, reply["id"])

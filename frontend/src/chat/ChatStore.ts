@@ -73,6 +73,9 @@ function mergeReplyMedia(items?: ReplyMedia[], incoming?: ReplyMedia[]) {
 
 export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEvent): Turn[] {
   const { type, id, turn } = event;
+  if (type === "chat_done" && turn?.context_kind === "silent_event") {
+    return turns.filter(item => item.id !== turn.id);
+  }
   if (type === "chat_user_message" || type === "chat_done") {
     return turn ? upsertChatTurn(turns, turn) : turns;
   }
@@ -87,7 +90,8 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
     const replyMedia = type === "chat_steered" ? mergeReplyMedia(
       mergeReplyMedia(turn?.reply_media, destination?.reply_media), migrated,
     ) : turn?.reply_media;
-    const updated = turns.map((item): Turn => {
+    const remaining = turns.filter(item => item.context_kind !== "plugin_event" || !merged.includes(item.id));
+    const updated = remaining.map((item): Turn => {
       if (merged.includes(item.id) && typeof target === "number") {
         return { ...item, reply: "", steer_status: "merged", merged_into_id: target, ui_cards: [], reply_media: undefined, subtasks: [] };
       }

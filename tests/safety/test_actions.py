@@ -194,6 +194,12 @@ def test_light_confirmation_roundtrip(memory_trust_home):
             card = broker._create_pending_record(
                 ctx, "plugin__fixture__local", evaluate(i), 60
             )
+            assert card["rule_id"] == "l1.mcp_confirm"
+            assert "只读" not in card["action_summary"] and "reversible" not in card["impact_scope"]
+            from backend.api.pending_decisions import pending_decisions
+
+            inbox = pending_decisions(10, 0)
+            assert inbox["count"] == 1 and inbox["high_risk_count"] == 0
             with storage.database() as db:
                 assert (
                     db.execute(

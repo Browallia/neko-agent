@@ -110,7 +110,27 @@ class OwnerAccess:
             if not admitted or events.is_shutting_down():
                 # Only pre-execution refusal can be retried without replaying side effects.
                 return RunnerResult(None, error="宿主暂不接收新任务", meta={"deferred": True})
-            return await self._run(owner, request_id, executor, task, messages, progress, cancel, *args, **kwargs)
+            turns = self.generation.package.owner_turns
+            if len(turns) >= 64:
+                return RunnerResult(None, error="会话正在排队", meta={"deferred": True})
+
+            async def run_when_ready():
+                # Wait before claiming the input or spending budget. One busy
+                # owner only takes a single place in the plugin-wide queue.
+                lock = self.generation.owner_locks.setdefault(owner, asyncio.Lock())
+                async with lock, self.generation.turn_slots:
+                    if cancel.is_set() or not self.active():
+                        raise asyncio.CancelledError
+                    if events.is_draining() or events.is_shutting_down():
+                        return RunnerResult(None, error="宿主暂不接收新任务", meta={"deferred": True})
+                    return await self._run(owner, request_id, executor, task, messages, progress, cancel, *args, **kwargs)
+
+            worker = asyncio.create_task(run_when_ready())
+            turns.add(worker)
+            try:
+                return await wait_or_cancel(worker, cancel)
+            finally:
+                turns.discard(worker)
 
     async def _run(self, owner, request_id, executor, task, messages, progress, cancel, *args, **kwargs):
         from backend.runtime import owned_tasks
@@ -119,6 +139,8 @@ class OwnerAccess:
         if task.get("skip_seen_receipt") and await asyncio.to_thread(owned_tasks.result_seen, owner, request_id):
             return RunnerResult(text=None, meta={"receipt_seen": True})
         lead = LeadTurn(self, owner, UUID(request_id), cancel, task.get("workdir"))
+        if isinstance(title := task.get("title"), str):
+            lead.session_title = " ".join(redact_output(title, parse_json=False).split())[:80]
         # No inherited main turn, subtask IDs, checkpoints or custom MCP context.
         # Thread continuity belongs to the authorized plugin, never to tool args.
         clean = {key: task[key] for key in (
@@ -147,7 +169,9 @@ class OwnerAccess:
         ] or [{"role": "user", "content": clean["prompt"]}]
 
         claimed = await asyncio.to_thread(session_input.claim, owner, request_id, task.get("input_text"))
-        # Task receipts can continue the original assignment, but do not grant a new web turn.
+        if not claimed and task.get("followup_id"):
+            claimed = await asyncio.to_thread(session_input.claim_followup, owner, request_id, task["followup_id"])
+        # A receipt can continue its own assignment, without opening a new web turn.
         lead.instruction = claimed.instruction if claimed else None
         lead.direct_input = bool(claimed and claimed.direct)
         if lead.instruction:
@@ -157,6 +181,11 @@ class OwnerAccess:
         else:
             for name in TASK_TOOLS:
                 if name != "get_subtask_result":
+                    lead.schemas.pop(name, None)
+            from backend.agent.tools import plugin_tool_risk
+
+            for name, binding in lead.bindings.items():
+                if plugin_tool_risk(binding) != "L0" or binding[1].get("side_effect") in ("write", "external_write"):
                     lead.schemas.pop(name, None)
             boundary = "仅查阅资料和汇报进展。本轮未关联用户交办。"
         from backend.agent.harness import build_shared_rules, context_delta
@@ -183,11 +212,8 @@ class OwnerAccess:
                 await asyncio.to_thread(lead.record_usage, provider, tier, result.tokens, usage=result.meta)
             return result
 
-        worker = asyncio.create_task(execute())
-        calls = self.generation.package.calls
-        calls.add(worker)
         try:
-            result = await wait_or_cancel(worker, cancel)
+            result = await execute()
             if not result.error and (result.text or "").strip() and not cancel.is_set():
                 thread = result.meta.get("thread_id")
                 if thread and (not session or thread == session):
@@ -197,11 +223,12 @@ class OwnerAccess:
             return RunnerResult(text=None, error=str(exc))
         finally:
             lead.closed.set()
-            calls.discard(worker)
             get_approval_broker().clear_turn_denials(lead.execution)
 
 
 class LeadTurn:
+    session_title = ""
+
     def __init__(self, access, owner, request, cancel, workdir):
         self.access = access
         self.owner = owner
@@ -357,10 +384,20 @@ class LeadTurn:
             get_approval_broker().record_audit(ctx=self.context, tool_name=tool, decision=decision,
                                                outcome="hard_denied", reason=decision.summary)
             return {"ok": False, "error": decision.summary, "safety_denied": True}
+        continuing = binding and args.get("continue_work") is True
+        if continuing and (decision.level not in ("L1", "L2") or not self.instruction):
+            return {"ok": False, "error": "继续工作需要本轮有明确交办并确认关注范围。"}
         if decision.level in ("L1", "L2"):
             broker = get_approval_broker()
-            decision = replace(decision, summary=f"会话 {self.subject}：{decision.summary}",
-                               suggested_rule=None)
+            summary = decision.summary
+            if binding and decision.level == "L1" and binding[1].get("side_effect") == "write":
+                summary = "此操作会修改插件数据，请核对下方内容。"
+            if continuing:
+                summary += " 后续收到匹配的更新时，负责人可按本次交办继续派发任务。"
+            decision = replace(
+                decision, summary=summary, suggested_rule=None,
+                impact_scope={**decision.impact_scope, "session_title": self.session_title},
+            )
             grant = await broker.request_and_wait(
                 tool, decision, ctx=self.context, cancel_event=self.cancel,
             )
@@ -385,6 +422,13 @@ class LeadTurn:
         except (ValueError, HTTPException, PluginError) as exc:
             result = {"ok": False, "error": str(exc)}
         self.check()
+        ref = result.pop("_followup_id", None)
+        if continuing and result.get("ok") is True:
+            result["continuing"] = await asyncio.to_thread(
+                session_input.remember_followup, self.owner, ref, self.instruction,
+            )
+            if not result["continuing"]:
+                result["notice"] = "已关注，未关联后续执行。"
         result.pop("_ui_view", None)
         policy = result.pop("_output_policy", None) or tool_output_policy(name, args)
         return format_tool_output({

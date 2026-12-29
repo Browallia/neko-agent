@@ -193,6 +193,7 @@ class ManagedStream(StreamingResponse):
                 raise
         finally:
             self.package.active_streams.discard(task)
+            self.package.call_released.set()
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -215,7 +216,8 @@ async def invoke(service, package, request, subpath):
 
     try:
         response = await service.perform(
-            package, instance, dispatch, package.router, request, "/" + subpath, package
+            package, instance, dispatch, package.router, request, "/" + subpath, package,
+            read_request=request.method in {"GET", "HEAD"},
         )
     except StarletteHTTPException as exc:
         raise HTTPException(exc.status_code, sanitize(exc.detail)) from None

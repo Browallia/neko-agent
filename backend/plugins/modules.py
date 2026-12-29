@@ -8,6 +8,7 @@ import inspect
 import sys
 from pathlib import PurePosixPath
 from types import MappingProxyType
+from weakref import WeakValueDictionary
 
 from backend.plugins import secrets
 from backend.plugins.daemon import ServiceSupervisor
@@ -204,6 +205,9 @@ class PluginGeneration:
         self._deliver = deliver
         self._perform = perform
         self._note_result = note_result
+        # Long model calls (including approvals) are independent of plugin RPCs.
+        self.turn_slots = asyncio.Semaphore(4)
+        self.owner_locks = WeakValueDictionary()
 
     def current(self):
         package = self.package

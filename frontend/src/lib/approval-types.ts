@@ -16,6 +16,7 @@ export type SuggestedRule = {
 };
 
 export type ApprovalImpactScope = {
+  session_title?: string;
   paths?: string[];
   hosts?: string[];
   reversible?: boolean;
@@ -50,6 +51,7 @@ export type ApprovalItem = {
 };
 
 const CATEGORY_LABELS: Record<string, string> = {
+  get tool_action() { return tr("调用工具"); },
   get destructive_delete() { return tr("毁灭性删除"); },
   get prod_deploy() { return tr("强推 / 发布"); },
   get credential() { return tr("敏感凭证"); },
@@ -63,8 +65,16 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 export function categoryLabel(category?: string | null): string {
-  if (!category) return tr("高危操作");
-  return Object.hasOwn(CATEGORY_LABELS, category) ? CATEGORY_LABELS[category] : tr("高危操作");
+  return category && Object.hasOwn(CATEGORY_LABELS, category) ? CATEGORY_LABELS[category] : tr("需要确认");
+}
+
+export function approvalSource(item: ApprovalItem): string {
+  if (item.subtask_id) return tr("子任务 #{0}", item.subtask_id);
+  if (item.adapter === "project" || item.session_key?.startsWith("lead:")) {
+    const title = item.impact_scope?.session_title;
+    return title ? tr("项目会话 · {0}", title) : tr("项目会话");
+  }
+  return item.scope_type === "subtask" ? tr("子任务") : tr("主会话");
 }
 
 export function remainingSeconds(expiresAt?: string | null, nowMs = Date.now()): number {

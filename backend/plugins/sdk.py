@@ -370,6 +370,7 @@ async def _noop():
 
 @dataclass(frozen=True)
 class RuntimeExecutionPort:
+    supports_session_followup = True
     executor: Callable | None = None
     _owners: Any = field(default=None, repr=False, kw_only=True)
     _authorized: Callable[[str], bool] | None = field(default=None, repr=False, kw_only=True)
@@ -592,6 +593,7 @@ class PluginBase:
     async def resolve_attention_decision(
         self, item_key, *, option_id, resolution_text, mode, expected_revision
     ):
+        """A successful result may include short, display-only feedback."""
         raise NotImplementedError
 
     async def get_runtime_providers(self) -> Sequence[RuntimeProvider]:

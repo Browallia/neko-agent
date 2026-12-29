@@ -251,12 +251,16 @@ test("the old composer shortcut is removed and the global trigger has three stat
   assert.doesNotMatch(main, /PendingDecision|Knock/);
   const ordinary = { kind: "decision", item_uid: "decision:42", message_id: 42, state_version: 1,
     created_at: "", decision: { status: "pending", title: "继续吗？", questions: [] } } as const;
-  const approval = { kind: "approval" } as Parameters<typeof PendingInboxTrigger>[0]["items"][number];
+  const approval = { kind: "approval", approval: { risk_level: "L2" } } as Parameters<typeof PendingInboxTrigger>[0]["items"][number];
+  const light = { kind: "approval", approval: { risk_level: "L1" } } as Parameters<typeof PendingInboxTrigger>[0]["items"][number];
   const render = (items: Parameters<typeof PendingInboxTrigger>[0]["items"]) =>
     renderToStaticMarkup(createElement(PendingInboxTrigger, { items, onOpen() {} }));
 
   assert.equal(render([]), "");
   assert.match(render([ordinary]), /decision-inbox-trigger ordinary/);
+  assert.match(render([light]), /decision-inbox-trigger ordinary/);
+  assert.doesNotMatch(render([light]), /高危/);
+  assert.match(render([light, approval]), /含 1 项高危操作待确认/);
   assert.match(render([ordinary, approval]), /decision-inbox-trigger warning/);
   assert.match(render([ordinary, approval]), /待拍板，2 项/);
 });

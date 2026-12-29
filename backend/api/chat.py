@@ -229,11 +229,12 @@ class ChatScheduler:
         )
 
     def _prefix(self, db, execution=None):
-        if not self.coalesce:
-            # A busy main chat never claims pending input. An idle one only
-            # claims the oldest row, including when replaying a saved backlog.
-            if execution is not None:
+        # Only an explicitly steerable background turn can take the oldest
+        # compatible message. Subsequent user messages stay independent.
+        if not self.coalesce and execution is not None:
+            if execution.steer_hook is None or execution.steered_requests:
                 return []
+        if not self.coalesce and execution is None:
             row = db.execute(
                 "SELECT id FROM messages WHERE steer_status='queued' ORDER BY id LIMIT 1"
             ).fetchone()
@@ -252,7 +253,7 @@ class ChatScheduler:
             count = row["image_count"]
             if expected is not None and (
                 meta.key != expected.key or meta.decision or expected.decision
-                or (selected and meta.legacy is not None)
+                or ((selected or (execution is not None and not self.coalesce)) and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
                 or (count and execution is not None and meta.provider not in ("codex", "dsh")
                     and not (runtime_registry.is_profile(meta.provider)
@@ -267,7 +268,7 @@ class ChatScheduler:
             selected.append((mid, meta))
             image_count += count
             expected = meta
-            if meta.decision or meta.legacy is not None:
+            if not self.coalesce or meta.decision or meta.legacy is not None:
                 break
         return selected
 
@@ -361,6 +362,19 @@ class ChatScheduler:
                 **({"reply_media_omitted": omitted_media} if omitted_media else {}),
             })
 
+    def execution(self, root, target, meta, *, allow_steer=False):
+        execution = ChatExecution(root, target, meta)
+        if (self.coalesce or allow_steer) and not meta.decision and (
+            runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
+            or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
+        ):
+            execution.steer_hook = MidLoopSteerHook(
+                lambda: self._peek(execution),
+                lambda claimed: self._commit(execution, claimed),
+                lambda: execution.reply_message_id,
+            )
+        return execution
+
     async def _schedule(self):
         lock = chat_lock(self.app)
         await lock.acquire()
@@ -392,16 +406,7 @@ class ChatScheduler:
                     turn = fetch_turn(db, ids[-1])
                 for mid in ids:
                     self.queued_meta.pop(mid, None)
-                execution = ChatExecution(ids[0], ids[-1], meta)
-                if self.coalesce and not meta.decision and (
-                    runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
-                    or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
-                ):
-                    execution.steer_hook = MidLoopSteerHook(
-                        lambda: self._peek(execution),
-                        lambda claimed: self._commit(execution, claimed),
-                        lambda: execution.reply_message_id,
-                    )
+                execution = self.execution(ids[0], ids[-1], meta)
                 if meta.legacy is not None:
                     meta.legacy.start(turn)
 

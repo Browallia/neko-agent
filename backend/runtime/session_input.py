@@ -94,6 +94,42 @@ def claim(owner, request_id, text) -> ClaimedInput | None:
         return ClaimedInput(instruction, direct=False) if instruction else None
 
 
+def remember_followup(owner, ref, instruction):
+    """Only an approved owner tool can link a future signal to the current instruction."""
+    if not valid_ref(ref) or not instruction:
+        return False
+    with storage.database() as db:
+        return db.execute(
+            """INSERT OR IGNORE INTO owned_calls(owner,request_id,fingerprint,response,created_at)
+               VALUES(?,?,?,?,strftime('%s','now'))""",
+            (owner, "event:" + ref, _fingerprint(instruction), json.dumps({"instruction": instruction})),
+        ).rowcount == 1
+
+
+def valid_ref(ref):
+    return isinstance(ref, str) and len(ref) == 32 and all(c in "0123456789abcdef" for c in ref)
+
+
+def claim_followup(owner, request_id, ref):
+    """Reuse the owner's original instruction, never the text of an incoming event."""
+    if not valid_ref(ref):
+        return None
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT response FROM owned_calls WHERE owner=? AND request_id=?",
+                         (owner, "event:" + ref)).fetchone()
+        if not row or not row[0]:
+            return None
+        used = db.execute(
+            """INSERT OR IGNORE INTO owned_calls(owner,request_id,fingerprint,response,created_at)
+               VALUES(?,?,?,'',strftime('%s','now'))""",
+            (owner, "input:" + request_id, _fingerprint(ref)),
+        )
+        if used.rowcount:
+            return ClaimedInput(json.loads(row[0])["instruction"], direct=False)
+    return None
+
+
 def main_input(turn):
     """Classify at the live chat boundary, never from a plugin's task arguments."""
     if "_continuation_context" in turn:
