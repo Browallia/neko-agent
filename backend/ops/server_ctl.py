@@ -367,7 +367,12 @@ async def handle_control(path, policy, reader, writer, app=None, *, control_secr
 def _handoff_active(path: Path) -> bool:
     """Return True while a freshly spawned Windows helper is alive and acquiring restart.lock."""
     handoff = path / "restart.handoff.json"
-    data = runtime.read_json(handoff)
+    if not handoff.is_file():
+        return False
+    try:
+        data = runtime.read_json(handoff)
+    except (OSError, ValueError):
+        return False
     pid = data.get("pid")
     ident = data.get("identity")
     if type(pid) is not int or pid <= 0 or not isinstance(ident, str) or not ident:

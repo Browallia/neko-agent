@@ -413,7 +413,12 @@ def worker(path, root, command, expected):
 def _update_handoff_active(path) -> bool:
     """Return True while a freshly spawned Windows update worker is acquiring update.lock."""
     handoff = path / "update.handoff.json"
-    data = runtime.read_json(handoff)
+    if not handoff.is_file():
+        return False
+    try:
+        data = runtime.read_json(handoff)
+    except (OSError, ValueError):
+        return False
     pid = data.get("pid")
     ident = data.get("identity")
     if type(pid) is not int or pid <= 0 or not isinstance(ident, str) or not ident:
