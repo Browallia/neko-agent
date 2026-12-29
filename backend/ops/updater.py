@@ -410,8 +410,24 @@ def worker(path, root, command, expected):
     return int(tx["status"] != ("rolled_back" if command == "rollback" else "verified"))
 
 
+def _update_handoff_active(path) -> bool:
+    """Return True while a freshly spawned Windows update worker is acquiring update.lock."""
+    handoff = path / "update.handoff.json"
+    data = runtime.read_json(handoff)
+    pid = data.get("pid")
+    ident = data.get("identity")
+    if type(pid) is not int or pid <= 0 or not isinstance(ident, str) or not ident:
+        return False
+    if process_control.process_identity(pid) == ident:
+        return True
+    handoff.unlink(missing_ok=True)
+    return False
+
+
 def launch(path, root, command, *, expected=None, wait=False):
     with lock(path, "update.lock") as fd:
+        if _update_handoff_active(path):
+            raise UpdateError("an update is already in progress")
         previous = update_gate.transaction(path)
         old = active_server(path)
         if command == "apply":
@@ -467,6 +483,13 @@ def launch(path, root, command, *, expected=None, wait=False):
                     cwd=root, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
                     **spawn_kwargs,
                 )
+                if process_control.IS_WINDOWS:
+                    ident = process_control.process_identity(child.pid)
+                    if ident:
+                        runtime.write_json(
+                            path / "update.handoff.json",
+                            {"pid": child.pid, "identity": ident, "id": tx["id"]},
+                        )
             except OSError:
                 if command == "apply":
                     save(path, tx, "failed", error="could not start update worker")
@@ -499,6 +522,8 @@ def status(path, *, current_version=None):
     if tx and tx.get("status") not in TERMINAL and (path / "update.lock").is_file():
         try:
             with lock(path, "update.lock"):
+                if _update_handoff_active(path):
+                    return tx
                 return {**tx, "status": "interrupted", "error": "update worker exited"}
         except UpdateError:
             pass
@@ -511,6 +536,7 @@ def main():
         rt = runtime.runtime_dir(runtime.agent_home())
         if fd_arg == "reacquire":
             with lock(rt, "update.lock", timeout=2):
+                (rt / "update.handoff.json").unlink(missing_ok=True)
                 return worker(rt, Path.cwd(), command, expected)
         try:
             return worker(rt, Path.cwd(), command, expected)

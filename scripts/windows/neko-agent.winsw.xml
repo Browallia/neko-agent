@@ -7,7 +7,7 @@
   <workingdirectory>%NEKO_REPO%</workingdirectory>
   <env name="PERSONAL_AGENT_HOME" value="%NEKO_DATA%" />
   <env name="PYTHONUTF8" value="1" />
-  <env name="NEKO_RESTART_MODE" value="supervised" />
+  <env name="NEKO_RESTART_MODE" value="standalone" />
   <env name="NEKO_NO_BANNER" value="1" />
   <!--
     IMPORTANT for Windows Service mode: uncomment and set your Windows account so Neko can

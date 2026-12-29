@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock
 
-from backend.core import file_lock, telemetry
+from backend.core import file_lock, process_control, telemetry
 from backend.runtime import app_mcp
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.process import cli_env, managed_process
@@ -118,6 +118,28 @@ class ResidentMcpHandle:
             safety_secret_file=str(self.secret_path) if turn.safety_secret_file else "",
             web_tools=web_tools, reload_context=True,
         )
+        if process_control.IS_WINDOWS:
+            env = with_loopback_no_proxy(cli_env({
+                **server["env"], "NEKO_APP_LISTENER_FD": "self-bind",
+                "NEKO_APP_REQUEST_LOCK": str(self.request_lock),
+                "NEKO_APP_HTTP_POST_ONLY": "1" if post_only else "0",
+            }))
+            self.mcp_proc = await self.stack.enter_async_context(spawn(
+                [server["command"], *server["args"]], workdir, env,
+                stdout=asyncio.subprocess.PIPE, capture_stderr=True,
+            ))
+            assert self.mcp_proc.stdout is not None
+            async with asyncio.timeout(10):
+                line = await self.mcp_proc.stdout.readline()
+            try:
+                ready = json.loads(line.decode("utf-8"))
+                port = ready.get("port")
+            except (UnicodeError, ValueError, AttributeError):
+                port = None
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise RuntimeFailure("常驻 MCP 监听端口初始化失败")
+            self.mcp_port = port
+            return
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(64)

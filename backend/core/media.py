@@ -545,7 +545,7 @@ def _directory(root, parts=()):
             os.close(handle)
 
 
-_IMPORT_NAME = re.compile(r"\.import-[0-9a-f]{32}")
+_IMPORT_NAME = re.compile(r"\.import-[0-9a-f]{32}(?:-[0-9a-f]{16})?")
 _IMPORT_GRACE_SECONDS = 300
 _PENDING_GRACE_SECONDS = 3600
 

@@ -545,7 +545,7 @@ def open_regular_nofollow(
         open_flags = flags
         if hasattr(os, "O_NOFOLLOW"):
             open_flags |= os.O_NOFOLLOW
-        if (flags & (os.O_WRONLY | os.O_RDWR)) == 0 and hasattr(os, "O_NONBLOCK"):
+        if hasattr(os, "O_NONBLOCK"):
             open_flags |= os.O_NONBLOCK
         return os.open(path, open_flags, mode)
 
@@ -724,7 +724,8 @@ def atomic_write_bytes(
     try:
         with os.fdopen(fd, "wb") as handle:
             if not IS_WINDOWS:
-                os.fchmod(handle.fileno(), 0o600 if private else mode)
+                effective_mode = ((mode & 0o700) or 0o600) if private else mode
+                os.fchmod(handle.fileno(), effective_mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())

@@ -107,16 +107,9 @@ def _create_private_token_file(path: Path) -> str:
     if not stat.S_ISDIR(parent_info.st_mode):
         raise ValueError(f"{parent} must be a regular directory (not a symlink)")
     token = secrets.token_urlsafe(32)
-    tmp_path = parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_BINARY"):
-        flags |= os.O_BINARY
-    fd = os.open(tmp_path, flags, 0o600)
+    fd, tmp_path = fs_security.create_private_temp_file(parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as handle:
-            fs_security.protect_private_fd(handle.fileno(), tmp_path, is_dir=False)
             handle.write((token + "\n").encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())

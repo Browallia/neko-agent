@@ -184,6 +184,69 @@ def _win32_terminate_pid(pid: int) -> None:
             _kernel32.CloseHandle(proc)
 
 
+def _win32_snapshot_parents() -> dict[int, int]:
+    """Snapshot current Win32 process parent-PID relationships."""
+    if not IS_WINDOWS:
+        return {}
+    snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return {}
+    parents: dict[int, int] = {}
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if _kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                if not _kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        _kernel32.CloseHandle(snap)
+    return parents
+
+
+def _win32_creation_time(pid: int) -> int | None:
+    ident = process_identity(pid)
+    if not ident or ":" not in ident:
+        return None
+    try:
+        return int(ident.split(":", 1)[1])
+    except ValueError:
+        return None
+
+
+def _win32_terminate_tree(root_pid: int) -> None:
+    """Terminate `root_pid` and any verified descendants bottom-up (fallback when Job is unavailable)."""
+    root_ct = _win32_creation_time(root_pid)
+    parents = _win32_snapshot_parents()
+    children_map: dict[int, list[int]] = {}
+    for child, parent in parents.items():
+        if child != parent:
+            children_map.setdefault(parent, []).append(child)
+    order: list[int] = []
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur <= 0:
+            continue
+        seen.add(cur)
+        order.append(cur)
+        for ch in children_map.get(cur, ()):
+            if ch not in seen:
+                stack.append(ch)
+    for target in reversed(order):
+        if target == root_pid:
+            if root_ct is not None:
+                force_kill_verified_pid(target, f"{target}:{root_ct}")
+            else:
+                _win32_terminate_pid(target)
+        else:
+            child_ct = _win32_creation_time(target)
+            if child_ct is not None and (root_ct is None or child_ct >= root_ct):
+                force_kill_verified_pid(target, f"{target}:{child_ct}")
+
+
 def terminate_process_tree(
     pid: int,
     *,
@@ -201,7 +264,7 @@ def terminate_process_tree(
     contained = job is not None and job.contains(pid)
     if contained and force:
         if not job.terminate(1):
-            _win32_terminate_pid(pid)
+            _win32_terminate_tree(pid)
         return
     if not force:
         # Try gentle CTRL_BREAK_EVENT first for CREATE_NEW_PROCESS_GROUP children.
@@ -210,7 +273,7 @@ def terminate_process_tree(
             return
     if contained and job.terminate(1):
         return
-    _win32_terminate_pid(pid)
+    _win32_terminate_tree(pid)
 
 
 def process_alive(pid: int) -> bool:

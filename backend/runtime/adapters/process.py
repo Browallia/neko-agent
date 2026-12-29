@@ -195,6 +195,8 @@ async def managed_process(
     limit: int = STDOUT_LINE_LIMIT,
     pass_fds: tuple[int, ...] = (),
 ) -> AsyncIterator[asyncio.subprocess.Process]:
+    if pass_fds and process_control.IS_WINDOWS:
+        raise NotImplementedError("pass_fds is not supported on Windows")
     job = process_control.ProcessJob() if process_control.IS_WINDOWS else None
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
@@ -205,7 +207,7 @@ async def managed_process(
         stderr=asyncio.subprocess.PIPE if capture_stderr else stderr,
         limit=limit,
         **process_control.subprocess_isolation_kwargs(),
-        **({"pass_fds": pass_fds} if pass_fds and not process_control.IS_WINDOWS else {}),
+        **({"pass_fds": pass_fds} if pass_fds else {}),
     ))
     try:
         proc = await asyncio.shield(spawn)

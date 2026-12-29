@@ -386,3 +386,79 @@ def test_build_release_includes_windows_launch_scripts():
         assert rel in build_release.RELEASE_PATHS
         assert (runtime.PROJECT_ROOT / rel).is_file()
 
+
+def test_media_import_name_matches_windows_and_posix_staging():
+    from backend.core import media
+
+    assert media._IMPORT_NAME.fullmatch(".import-" + "a" * 32)
+    assert media._IMPORT_NAME.fullmatch(".import-" + "a" * 32 + "-" + "0" * 16)
+    assert not media._IMPORT_NAME.fullmatch(".import-short")
+
+
+def test_handle_control_rejects_non_ascii_control_secret_cleanly(tmp_path):
+    import json
+
+    rt = tmp_path / "runtime"
+    rt.mkdir()
+    runtime.write_json(
+        rt / "server.json",
+        {"pid": os.getpid(), "started_at": "2026-01-01T00:00:00+00:00"},
+    )
+
+    class _FakeWriter:
+        def __init__(self):
+            self.chunks: list[bytes] = []
+            self.closed = False
+
+        def write(self, data: bytes):
+            self.chunks.append(data)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    async def scenario():
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            json.dumps(
+                {
+                    "action": "status",
+                    "started_at": "2026-01-01T00:00:00+00:00",
+                    "control_secret": "非ASCII口令🔑",
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        reader.feed_eof()
+        writer = _FakeWriter()
+        await server_ctl.handle_control(
+            rt, ("standalone", []), reader, writer, control_secret="ascii-secret-123"
+        )
+        assert writer.closed is True
+        reply = json.loads(b"".join(writer.chunks).decode("utf-8"))
+        assert "unauthorized" in reply["error"]
+
+    asyncio.run(scenario())
+
+
+def test_server_ctl_handoff_active_tracks_live_helper_identity(tmp_path):
+    rt = tmp_path / "runtime"
+    rt.mkdir()
+    ident = process_control.process_identity(os.getpid())
+    if ident is None:
+        pytest.skip("process_identity unavailable")
+    runtime.write_json(
+        rt / "restart.handoff.json",
+        {"pid": os.getpid(), "identity": ident, "id": "tx-1"},
+    )
+    assert server_ctl._handoff_active(rt) is True
+    runtime.write_json(
+        rt / "restart.handoff.json",
+        {"pid": os.getpid(), "identity": "wrong-identity", "id": "tx-1"},
+    )
+    assert server_ctl._handoff_active(rt) is False
+    assert not (rt / "restart.handoff.json").exists()
+
+

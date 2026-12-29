@@ -166,10 +166,18 @@ def unpack(archive: Path, destination: Path) -> None:
 
 
 def _create_junction(link: Path, target: Path) -> None:
-    """Create an NTFS directory junction without requiring administrator privileges."""
+    """Create an NTFS directory junction safely via PowerShell env vars (no cmd.exe metacharacter parsing)."""
+    env = {**os.environ, "NEKO_J_LINK": str(link), "NEKO_J_TARGET": str(target)}
     subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "New-Item -ItemType Junction -Path $env:NEKO_J_LINK -Target $env:NEKO_J_TARGET | Out-Null",
+        ],
         check=True,
+        env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
@@ -235,7 +243,7 @@ def service_example(service: str, root: Path) -> None:
   <arguments>-m backend.ops.server_runner --host 0.0.0.0 --port 8000</arguments>
   <workingdirectory>{workdir}</workingdirectory>
   <env name="PERSONAL_AGENT_HOME" value="{data}" />
-  <env name="NEKO_RESTART_MODE" value="supervised" />
+  <env name="NEKO_RESTART_MODE" value="standalone" />
   <env name="NEKO_NO_BANNER" value="1" />
   <onfailure action="restart" delay="3 sec" />
   <log mode="roll-by-size"><sizeThreshold>10240</sizeThreshold><keepFiles>5</keepFiles></log>

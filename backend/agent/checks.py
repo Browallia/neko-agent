@@ -63,7 +63,10 @@ def configured():
             ):
                 continue
             try:
-                fs_security.verify_private_path(path, secret=False, is_dir=False)
+                if fs_security.IS_WINDOWS:
+                    fs_security.verify_private_path(path, secret=False, is_dir=False)
+                elif path.stat().st_mode & 0o022:
+                    continue
             except (OSError, ValueError):
                 continue
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,79}", path.name):

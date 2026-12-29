@@ -136,17 +136,15 @@ def codex_app_mcp_args(
 
 
 def write_safety_secret_file(path: Path, secret: str) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(path, flags, 0o600)
+    fd, tmp_path = fs_security.create_private_temp_file(path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            fs_security.protect_private_fd(f.fileno(), path, is_dir=False)
             f.write(secret)
-    except BaseException:
-        fs_security.unlink_force(path)
-        raise
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp_path, path)
+    finally:
+        fs_security.unlink_force(tmp_path)
 
 
 def _read_secure_file(path: str | Path) -> bytes:
@@ -777,13 +775,25 @@ _http_turn = ContextVar("resident_mcp_http_turn", default=None)
 _INACTIVE_TURN = {"ok": False, "error": "当前没有运行中的主会话轮次"}
 
 
-async def _serve_resident_http(server, reloader, fd):
-    """Serve only the current native thread on a private inherited loopback listener."""
+async def _serve_resident_http(server, reloader, fd: int | None):
+    """Serve only the current native thread on a private loopback listener."""
+    import contextlib
+    import threading
+
     import uvicorn
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from starlette.responses import Response
 
-    with socket.socket(fileno=fd) as listener:
+    if fd is None:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(64)
+        sys.stdout.write(json.dumps({"port": listener.getsockname()[1]}) + "\n")
+        sys.stdout.flush()
+    else:
+        listener = socket.socket(fileno=fd)
+
+    with listener:
         host = f"127.0.0.1:{listener.getsockname()[1]}".encode()
         manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
         post_only = os.getenv("NEKO_APP_HTTP_POST_ONLY") == "1"
@@ -819,18 +829,32 @@ async def _serve_resident_http(server, reloader, fd):
         ))
         loop = asyncio.get_running_loop()
         # The parent never writes: EOF means it exited, even on SIGKILL.
-        stdin_fd = sys.stdin.fileno()
+        if fs_security.IS_WINDOWS:
+            def _watch_stdin_eof() -> None:
+                try:
+                    while sys.stdin.buffer.read(1):
+                        pass
+                except OSError:
+                    pass
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(setattr, server, "should_exit", True)
 
-        def parent_exited():
-            loop.remove_reader(stdin_fd)
-            server.should_exit = True
-
-        loop.add_reader(stdin_fd, parent_exited)
-        try:
+            threading.Thread(target=_watch_stdin_eof, daemon=True).start()
             async with manager.run():
                 await server.serve(sockets=[listener])
-        finally:
-            loop.remove_reader(stdin_fd)
+        else:
+            stdin_fd = sys.stdin.fileno()
+
+            def parent_exited():
+                loop.remove_reader(stdin_fd)
+                server.should_exit = True
+
+            loop.add_reader(stdin_fd, parent_exited)
+            try:
+                async with manager.run():
+                    await server.serve(sockets=[listener])
+            finally:
+                loop.remove_reader(stdin_fd)
 
 
 async def main() -> None:
@@ -899,7 +923,8 @@ async def main() -> None:
         return _mcp_result(target, result, policy=policy)
 
     if listener_fd is not None and reloader is not None:
-        await _serve_resident_http(server, reloader, int(listener_fd))
+        fd_val = None if listener_fd == "self-bind" else int(listener_fd)
+        await _serve_resident_http(server, reloader, fd_val)
     else:
         async with stdio_server() as (read, write):
             await server.run(read, write, server.create_initialization_options())

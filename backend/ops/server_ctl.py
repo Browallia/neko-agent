@@ -259,7 +259,9 @@ async def handle_control(path, policy, reader, writer, app=None, *, control_secr
             expected_secret = _read_control_secret(server["control_secret_file"])
         if expected_secret is not None:
             provided = payload.get("control_secret")
-            if not isinstance(provided, str) or not secrets.compare_digest(provided, expected_secret):
+            if not isinstance(provided, str) or not secrets.compare_digest(
+                provided.encode("utf-8"), expected_secret.encode("utf-8")
+            ):
                 raise RestartError("unauthorized control request")
         if payload.get("action") == "announce_switch":
             state = restart_status(path)
@@ -362,6 +364,20 @@ async def handle_control(path, policy, reader, writer, app=None, *, control_secr
                 os.kill(os.getpid(), signal.SIGTERM)
 
 
+def _handoff_active(path: Path) -> bool:
+    """Return True while a freshly spawned Windows helper is alive and acquiring restart.lock."""
+    handoff = path / "restart.handoff.json"
+    data = runtime.read_json(handoff)
+    pid = data.get("pid")
+    ident = data.get("identity")
+    if type(pid) is not int or pid <= 0 or not isinstance(ident, str) or not ident:
+        return False
+    if process_control.process_identity(pid) == ident:
+        return True
+    handoff.unlink(missing_ok=True)
+    return False
+
+
 async def schedule(path, server, policy, options, *, app=None):
     if options.get("triggered_by_subtask_id") is not None and not options.get("proposal_id"):
         raise RestartError("worker restart requires user approval")
@@ -371,6 +387,9 @@ async def schedule(path, server, policy, options, *, app=None):
         fd = runtime.lock_file(path / "restart.lock")
     except BlockingIOError as exc:
         raise RestartError("another restart is in progress") from exc
+    if _handoff_active(path):
+        os.close(fd)
+        raise RestartError("another restart is in progress")
     state = {
         "id": uuid.uuid4().hex, "old_pid": server["pid"], "old_started_at": server["started_at"],
         "new_pid": None, "mode": server["managed_by"], "error": None,
@@ -405,7 +424,7 @@ async def schedule(path, server, policy, options, *, app=None):
                     "close_fds": True,
                     "pass_fds": (fd,),
                 }
-            await asyncio.to_thread(
+            child = await asyncio.to_thread(
                 subprocess.Popen,
                 [
                     server["python_executable"], "-m", "backend.ops.server_ctl",
@@ -415,6 +434,13 @@ async def schedule(path, server, policy, options, *, app=None):
                 env={**os.environ, "_NEKO_RESTART_POLICY": json.dumps(policy)},
                 **spawn_kwargs,
             )
+            if process_control.IS_WINDOWS:
+                ident = process_control.process_identity(child.pid)
+                if ident:
+                    runtime.write_json(
+                        path / "restart.handoff.json",
+                        {"pid": child.pid, "identity": ident, "id": state["id"]},
+                    )
     except (OSError, ValueError, RestartError, sqlite3.Error) as exc:
         if not state.get("change_lock"):
             raise RestartError("change unavailable or worker approval missing") from exc
@@ -830,6 +856,8 @@ def reconcile_status(path):
     except BlockingIOError:
         return
     try:
+        if _handoff_active(path):
+            return
         drain = events.drain_info()
         if drain is not None and drain["reason"] == "restart":
             events.publish("restart_watchdog_recovered")
@@ -991,6 +1019,7 @@ def main():
                     if time.monotonic() >= deadline:
                         return 1
                     time.sleep(0.02)
+            (rt / "restart.handoff.json").unlink(missing_ok=True)
         else:
             lock_fd = int(fd_arg)
         try:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import re
 import sqlite3
 import tempfile
@@ -821,19 +820,17 @@ def _validate_calls(
 
 
 def _write_mcp_context(mcp_turn_ctx: dict[str, Any]) -> tuple[Path, Path]:
+    from backend.core import fs_security
+
     ctx_dir = config.router_workspace() / ".mcp_turns"
-    ctx_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fs_security.ensure_private_dir(ctx_dir)
     token = uuid.uuid4().hex
     ctx_path = ctx_dir / f"ctx-{token}.json"
     events_path = ctx_dir / f"events-{token}.jsonl"
 
-    fd_ev = os.open(str(events_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd_ev)
-
+    fs_security.atomic_write_bytes(events_path, b"", private=True)
     payload = {**mcp_turn_ctx, "events_file": str(events_path)}
-    fd_ctx = os.open(str(ctx_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd_ctx, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False)
+    fs_security.atomic_write_text(ctx_path, json.dumps(payload, ensure_ascii=False), private=True)
     return ctx_path, events_path
 
 

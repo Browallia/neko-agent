@@ -71,7 +71,26 @@ if ($Manager -eq 'winsw') {
 `$binDir = Join-Path '$AgentHome' 'bin'
 if (Test-Path `$binDir) { `$env:PATH = "`$binDir;`$env:PATH" }
 Set-Location '$RepoRoot'
-& '$pythonExe' -m backend.ops.server_runner --host $BindHost --port $Port
+while (`$true) {
+    & '$pythonExe' -m backend.ops.server_runner --host $BindHost --port $Port
+    `$code = `$LASTEXITCODE
+    if (`$code -ne 0) {
+        exit `$code
+    }
+    # Relaunch after a clean supervised restart when restart_status.json indicates an active handoff.
+    `$statusFile = Join-Path '$AgentHome' 'runtime\restart_status.json'
+    `$restarting = `$false
+    if (Test-Path `$statusFile) {
+        try {
+            `$st = (Get-Content -Raw -Path `$statusFile | ConvertFrom-Json).status
+            if (`$st -in @('stopping', 'verifying', 'restarting', 'scheduled')) { `$restarting = `$true }
+        } catch {}
+    }
+    if (-not `$restarting) {
+        exit 0
+    }
+    Start-Sleep -Seconds 1
+}
 "@
     if ($Apply) {
         New-Item -ItemType Directory -Force -Path $AgentHome | Out-Null

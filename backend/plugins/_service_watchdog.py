@@ -91,11 +91,12 @@ def _win32_main(argv):
             )
         except OSError:
             return 127
+        assigned = False
         if job:
             proc = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, child.pid)
             if proc:
                 try:
-                    kernel32.AssignProcessToJobObject(job, proc)
+                    assigned = bool(kernel32.AssignProcessToJobObject(job, proc))
                 finally:
                     kernel32.CloseHandle(proc)
         try:
@@ -108,12 +109,16 @@ def _win32_main(argv):
                 try:
                     child.wait(timeout=0.8)
                 except subprocess.TimeoutExpired:
-                    if job:
+                    if job and assigned:
                         kernel32.TerminateJobObject(job, 1)
-                    else:
-                        child.kill()
-            if job:
+                    if child.poll() is None:
+                        with suppress(OSError):
+                            child.kill()
+            if job and assigned:
                 kernel32.TerminateJobObject(job, 1)
+            if child.poll() is None:
+                with suppress(OSError):
+                    child.kill()
             code = child.wait()
         return code if code >= 0 else 128 - code
     finally:
