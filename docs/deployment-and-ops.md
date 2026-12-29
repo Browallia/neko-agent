@@ -221,7 +221,7 @@ bash install.sh --service runit
 | `NEKO_AGY_RESIDENT` | `1` | AGY ACP 主聊单槽常驻；设为 `0` 恢复原有逐轮执行 |
 | `PERSONAL_AGENT_CODEX_HOME` | 自动解析 | 指定 Codex 配置目录，优先于 `config.toml` 与 `CODEX_HOME` |
 | `CODEX_SANDBOX` | `danger-full-access` | 普通执行任务的 Codex 沙箱设置，另可选 `workspace-write` 或 `read-only`。只读任务与独立工作树的限制见下文 |
-| `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |
+| `SUBTASK_CONCURRENCY` | `16` | 可同时运行的后台子任务上限（限制在 `1`–`16`） |
 | `PERSONAL_AGENT_PLUGIN_REGISTRY` | 官方 `neko-plugins` 索引 | 自定义插件市场 HTTPS 索引地址或本地索引路径 |
 | `NEKO_PLUGIN_SANDBOX_IMAGE` | 空 | `python_process` 默认使用 Linux bubblewrap；指定本地可信 Python 镜像后用 Podman 或 Docker 隔离，不自动拉取。隔离不可用时不会退回普通 Python |
 | `NEKO_PLUGIN_ALLOW_ENV_PROXY` | `0` | 设为 `1` 允许插件 HTTP 客户端使用环境代理；也可对单个插件授权，不授予额外网络权限 |

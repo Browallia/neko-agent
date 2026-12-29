@@ -146,7 +146,7 @@ SUBTASK_WORKDIR = os.getenv("SUBTASK_WORKDIR", str(PROJECT_ROOT)).strip() or str
 SUBTASK_TIMEOUT = max(0, int(os.getenv("SUBTASK_TIMEOUT") or "0"))
 SUBTASK_IDLE_TIMEOUT = max(0, int(os.getenv("SUBTASK_IDLE_TIMEOUT") or "600"))
 SUBTASK_STALL_WARN_SECONDS = max(0, int(os.getenv("SUBTASK_STALL_WARN_SECONDS") or "180"))
-SUBTASK_CONCURRENCY = max(1, min(8, int(os.getenv("SUBTASK_CONCURRENCY", "3") or "3")))
+SUBTASK_CONCURRENCY = max(1, min(16, int(os.getenv("SUBTASK_CONCURRENCY", "16") or "16")))
 
 
 def router_workspace() -> Path:

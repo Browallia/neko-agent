@@ -332,6 +332,64 @@ def test_approval_timeout_fail_closed(safety_env):
     assert rec is not None and rec["status"] == "expired"
 
 
+def test_worker_fills_sixteen_slots_and_queues_the_next_subtask(safety_env, monkeypatch):
+    from backend.runtime.runners import RunnerResult
+
+    monkeypatch.setattr(config, "SUBTASK_CONCURRENCY", 16)
+    monkeypatch.setattr(
+        subtasks, "resolve_route", lambda *args, **kwargs: ("deepseek", "deepseek-chat", None)
+    )
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) "
+            "VALUES('daily','test','ok',datetime('now'),0)"
+        ).lastrowid
+
+    ids = [
+        subtasks.enqueue_for_message(
+            mid, "daily", f"task-{i}", title=f"任务 {i}",
+            target_provider="deepseek", target_model="deepseek-chat",
+        )["id"]
+        for i in range(17)
+    ]
+
+    async def scenario():
+        first_batch = set(ids[:16])
+        started = set()
+        slots_filled = asyncio.Event()
+        extra_started = asyncio.Event()
+        release_one = asyncio.Event()
+        hold = asyncio.Event()
+
+        async def fake_run_subtask(task, *args, **kwargs):
+            tid = task["id"]
+            started.add(tid)
+            if first_batch <= started:
+                slots_filled.set()
+            if tid == ids[-1]:
+                extra_started.set()
+            await (release_one if tid == ids[0] else hold).wait()
+            return RunnerResult(text="completed")
+
+        monkeypatch.setattr(subtasks.runners, "run_subtask", fake_run_subtask)
+        worker_task = asyncio.create_task(subtasks.worker())
+        try:
+            await asyncio.wait_for(slots_filled.wait(), timeout=5)
+            assert subtasks.active_count() == 16
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(extra_started.wait(), timeout=0.5)
+            assert subtasks.detail(ids[-1])["status"] == "queued"
+
+            release_one.set()
+            await asyncio.wait_for(extra_started.wait(), timeout=5)
+            assert subtasks.active_count() == 16
+        finally:
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_three_waiting_approval_subtasks_do_not_block_fourth_subtask(safety_env, monkeypatch):
     monkeypatch.setattr(config, "SUBTASK_CONCURRENCY", 3)
     monkeypatch.setattr(

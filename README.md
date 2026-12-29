@@ -233,7 +233,7 @@ Common settings are listed below. For the full parameter list and precedence rul
 | `FAST_PROVIDER` | `local` | Default model provider (`deepseek` or `local`) |
 | `DEEPSEEK_API_KEY` | — | DeepSeek / OpenAI-compatible API key (recommended to bind via **Models & Quota** in the UI) |
 | `OLLAMA_URL` / `OLLAMA_EMBED_MODEL` | `http://127.0.0.1:11434` / Empty | Local Ollama endpoint and optional local embedding model (e.g. `bge-m3`) |
-| `SUBTASK_CONCURRENCY` | `3` | Maximum concurrent background sub-tasks |
+| `SUBTASK_CONCURRENCY` | `16` | Maximum concurrent background sub-tasks (clamped to `1`–`16`) |
 
 <details>
 <summary><strong>Repository Layout</strong></summary>

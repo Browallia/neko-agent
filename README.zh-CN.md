@@ -227,7 +227,7 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 | `FAST_PROVIDER` | `local` | 默认模型服务，可选 `deepseek` 或 `local` |
 | `DEEPSEEK_API_KEY` | — | DeepSeek / OpenAI 兼容密钥（推荐在「模型与额度」中绑定） |
 | `OLLAMA_URL` / `OLLAMA_EMBED_MODEL` | `http://127.0.0.1:11434` / 空 | 本机 Ollama 地址与可选本地向量模型（如 `bge-m3`） |
-| `SUBTASK_CONCURRENCY` | `3` | 后台并发子任务上限 |
+| `SUBTASK_CONCURRENCY` | `16` | 后台并发子任务上限（限制在 `1`–`16`） |
 
 <details>
 <summary><strong>仓库目录结构</strong></summary>
