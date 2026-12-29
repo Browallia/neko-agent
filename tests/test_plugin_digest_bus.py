@@ -926,7 +926,8 @@ def test_plugin_data_write_invalidates_only_own_current_cards(
             return now.astimezone(tz)
 
     monkeypatch.setattr(digest_bus, "datetime", Clock)
-    monkeypatch.setattr(dreaming, "datetime", Clock)
+    from backend.knowledge import dreaming_briefing
+    monkeypatch.setattr(dreaming_briefing, "datetime", Clock)
     published = []
     monkeypatch.setattr(events, "publish", lambda kind, *args: published.append(kind))
     token = "digest-webhook-token-for-testing"

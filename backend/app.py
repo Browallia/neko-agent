@@ -117,7 +117,6 @@ from backend.knowledge import (
     mentions,
     routines,
     topics,
-    user_feedback,
     watches,
     wiki,
 )
@@ -616,7 +615,6 @@ app.include_router(routines.api)
 app.include_router(wiki.api)
 app.include_router(echoes.api)
 app.include_router(dreaming.api)
-app.include_router(user_feedback.api)
 app.include_router(subtasks.api)
 app.get("/api/quotas")(quotas.snapshots)
 
@@ -681,6 +679,13 @@ async def upload_limit(request: Request, call_next):
             return JSONResponse({"detail": "上传请求过大"}, status_code=413)
     with i18n.request_language(request.headers.get("accept-language", "")):
         return await call_next(request)
+
+
+@app.get("/api/system/health")
+def system_health():
+    from backend.knowledge import dreaming_health
+
+    return dreaming_health.diagnostics()
 
 
 @app.get("/api/dreams")

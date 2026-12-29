@@ -223,11 +223,9 @@ def test_dreaming_calls_radar_once_and_isolates_errors_or_pause(env_home, monkey
 
     monkeypatch.setattr(loose_ends, "scan", scan)
     assert routines._dream_with_budget(NOW, "02:30", True, None)[1] == "original"
-    assert len(calls) == 1 and calls[0][0] == NOW
-    assert calls[0][1]["headline"] == "original"
-    assert calls[0][1]["wiki_audit"]["documents"] == 0
+    assert calls == []  # Daily uses already pending items; no seven-day LLM sweep.
     assert routines._dream_with_budget(NOW, "02:30", True, SimpleNamespace(paused=True))[1] == "original"
-    assert len(calls) == 1
+    assert calls == []
 
 
 @pytest.mark.parametrize("cloud_block", ["token_cap", "fallback_disabled"])

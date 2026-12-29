@@ -8,7 +8,7 @@ from test_topics_and_dreaming import add_turn
 
 from backend.agent import compaction
 from backend.core import delivery_gate, events, storage, todos
-from backend.knowledge import dreaming, routines
+from backend.knowledge import dreaming, dreaming_briefing, routines
 from backend.plugins.sdk import NotificationMessage
 
 NOW = datetime(2026, 12, 19, 8, tzinfo=UTC)
@@ -24,6 +24,7 @@ def freeze_briefing(monkeypatch, instant):
             return self
 
     monkeypatch.setattr(dreaming, "datetime", FixedDatetime)
+    monkeypatch.setattr(dreaming_briefing, "datetime", FixedDatetime)
 
 
 def test_schedule_patch_and_briefing_notifications(client, monkeypatch):  # noqa: F811
@@ -182,6 +183,8 @@ def test_structured_briefing_empty_and_populated(client, monkeypatch):  # noqa: 
             add_turn(
                 db, instant - timedelta(hours=age), "主题对话", domain, topic_id=topic
             )
+            if index < 3:
+                add_turn(db, instant - timedelta(hours=age), "继续推进", domain, topic_id=topic)
         overdue = add_turn(db, instant, "昨日到期")
         older = add_turn(db, instant, "前日到期")
         timed = add_turn(db, instant, "下午发布")
@@ -230,7 +233,7 @@ def test_structured_briefing_empty_and_populated(client, monkeypatch):  # noqa: 
     assert result["stats"] == {
         "yesterday_turns": 1,
         "open_todos": 4,
-        "active_topics": 4,
+        "active_topics": 3,
     }
     assert client.patch(f"/api/tasks/{overdue}", json={"done": True}).status_code == 200
     updated = client.get("/api/briefing").json()["morning_briefing"]
@@ -253,7 +256,7 @@ def test_morning_feed_manual_and_concurrent_daily_schedules(client, monkeypatch)
     messages = client.get("/api/messages").json()["messages"]
     assert len(messages) == 1
     scheduled = messages[0]
-    assert scheduled["morning_briefing"] == {"date": "2026-12-19", "sections": []}
+    assert scheduled["morning_briefing"] == {"layout_version": 2, "date": "2026-12-19", "sections": []}
     assert scheduled["system_record"] == 1
     assert scheduled["content"] == scheduled["reply"] == ""
     assert [mid for kind, mid in emitted if kind == "message"] == [scheduled["id"]]
@@ -301,6 +304,7 @@ def test_morning_feed_sections_task_state_and_context(client):  # noqa: F811
                VALUES ('work','release','发布','等待复核',?,?,?)""",
             (day, day, day),
         ).lastrowid
+        add_turn(db, now, "准备发布", "work", topic_id=topic)
         add_turn(db, now, "复核发布", "work", topic_id=topic)
         before = storage.context_messages(db, "系统", "下一轮", None)
     baseline = compaction.context_state()
@@ -537,7 +541,7 @@ def test_feed_only_morning_publish_preserves_schedule_and_skips_push(client, mon
     message_id = response.json()["message_id"]
     assert published == [("message", message_id)]
     turn = client.get(f"/api/messages/{message_id}").json()
-    assert turn["morning_briefing"] == {"date": turn["created_at"][:10], "sections": []}
+    assert turn["morning_briefing"] == {"layout_version": 2, "date": turn["created_at"][:10], "sections": []}
     assert turn["scheduled_briefing_day"] is None
     assert turn["system_record"] == 1 and turn["filed"] == 0
     with storage.database() as db:

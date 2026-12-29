@@ -285,6 +285,13 @@ max_bytes = 1073741824
 
 自定义项依次为 `budget_daily_tokens`、`budget_daily_runs`、`budget_dreaming_tokens`、`budget_dreaming_calls`。升级保留自定义数值。提高上限可能增加按量付费，第三方服务配额不变；`budget_dreaming_cloud_fallback` 默认仍关闭。单任务链与单次执行防循环限制不变。
 
+### 每日整理与每周维护
+
+- 每日 03:00 的 `dreaming` 只归类近 24 小时对话、对近 48 小时的 Wiki 做可撤销的轻量合并、核对变动的偏好，并保存 `memory/dreams/YYYY-MM-DD.json`。`GET /api/dreams` 按需渲染 Markdown，仍可读历史 Markdown。默认不按词频建议新空间；可用 `[dreaming] space_discovery = true` 显式启用。
+- 每周日 03:30 的 `weekly_maintenance` 独立于每周简报。它归纳近一周的 Skill、复核长期偏好、归档冷 Wiki、按需压缩 Wiki 仓库，然后维护 SQLite。可在定时任务面板调整或关闭，`GET /api/routine-runs` 可查阶段结果。
+- 备份应同时包含数据库、`uploads/`、报告目录和 Wiki（包括 `wiki/archive/`、`.git/`）。新附件只写上传目录；老附件只有在磁盘副本可读且内容一致时才清理冗余 BLOB。仅清理超过七天的终态任务步骤与上下文快照，不删除任务、报告或消息。旧库从 NONE 转为 INCREMENTAL 需要一次 `VACUUM`，周维护仅在磁盘余量充足时执行。
+- 已鉴权的 `GET /api/system/health` 返回即时问题及上一次深度检查时间。普通请求不做完整性扫描；`quick_check(1)` 仅周维护运行（60 秒）。这些诊断不进入晨报，也不替代服务存活探针。
+
 ## 声明式盯梢与本机事件
 
 - 通过 `POST /api/schedules` 或 `manage_schedule` 新建 `kind: "custom_watch"`。在 `watch` 中提供 `name`、`instruction`、`gate_type` 和 `gate_config`，例如 `gate_type: "json_field"` 配合 `gate_config: {"url":"https://example.org/status.json","json_path":"/status"}`。`daily` / `weekly` 使用 `at`，`weekly` 还需指定 `watch.weekdays`（周一为 0）；`interval` 提供 `watch.interval_minutes`（15–1440）。`POST /api/schedules/{id}/run` 手动检查，`GET /api/schedules/{id}/runs` 查看回执。

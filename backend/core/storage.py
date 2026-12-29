@@ -4,6 +4,7 @@ import os
 import random
 import re
 import sqlite3
+import stat
 import tempfile
 import time
 from collections.abc import Callable
@@ -284,6 +285,8 @@ def save_upload_file(message_id: int, name: str, data: bytes, *, attachment_id: 
     base = (name or "upload.bin").replace("\\", "/").split("/")[-1].strip() or "upload.bin"
     safe = _SAFE_UPLOAD_RE.sub("_", base).strip("._")[:80] or "upload.bin"
     day_dir = ROOT / "uploads" / date.today().strftime("%Y%m%d")
+    if day_dir.parent.is_symlink() or day_dir.is_symlink():
+        raise OSError("Invalid upload directory")
     day_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if attachment_id is None:
         target = day_dir / f"{message_id}-{safe}"
@@ -294,6 +297,8 @@ def save_upload_file(message_id: int, name: str, data: bytes, *, attachment_id: 
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
     except Exception:
         try:
             target.unlink(missing_ok=True)
@@ -303,11 +308,58 @@ def save_upload_file(message_id: int, name: str, data: bytes, *, attachment_id: 
     return str(target.resolve())
 
 
+def upload_path(path):
+    """Only read regular files inside the managed uploads tree, never follow symlinks."""
+    if not path:
+        return None
+    candidate = Path(path)
+    try:
+        relative = candidate.relative_to(ROOT / "uploads")
+        if ".." in relative.parts or candidate.resolve(strict=True) != candidate:
+            return None
+        return candidate if candidate.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+@contextmanager
+def open_upload(path):
+    """Pin every path component before reading. Never follow a replaced directory."""
+    parts = Path(path).relative_to(ROOT / "uploads").parts
+    if not parts or ".." in parts:
+        raise ValueError("Invalid upload path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(ROOT / "uploads", flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise OSError("Not a regular upload")
+            yield fh
+    finally:
+        os.close(parent)
+
+
+def read_attachment(row):
+    if row["file_path"]:
+        try:
+            with open_upload(row["file_path"]) as fh:
+                return fh.read()
+        except (OSError, ValueError):
+            if not row["data"]:
+                return None
+    return bytes(row["data"] or b"")
+
+
 def save_attachments(db, message_id: int, attachments):
     for name, mime, data in attachments:
         aid = db.execute(
             "INSERT INTO attachments(message_id, name, mime, data) VALUES (?,?,?,?)",
-            (message_id, name, mime, data),
+            (message_id, name, mime, b""),
         ).lastrowid
         path = save_upload_file(message_id, name, data, attachment_id=aid)
         db.uploaded_paths.append(path)
@@ -336,11 +388,11 @@ def previous_interrupted_images(
            WHERE message_id=? AND mime LIKE 'image/%' ORDER BY id""",
         (row["id"],),
     ):
-        if not image["data"]:
+        data = read_attachment(image)
+        if not data:
             continue
-        data = bytes(image["data"])
         path = image["file_path"]
-        if not path or not Path(path).is_file():
+        if not upload_path(path):
             try:
                 path = save_upload_file(row["id"], image["name"] or "image.bin", data, attachment_id=image["id"])
             except OSError:
@@ -663,6 +715,7 @@ def init():
         if db.execute("PRAGMA user_version").fetchone()[0] > DB_SCHEMA_VERSION:
             raise RuntimeError("database schema is newer than this Neko version")
         db.executescript("""
+        PRAGMA auto_vacuum=INCREMENTAL;
         PRAGMA journal_mode=WAL;
         BEGIN IMMEDIATE;
         CREATE TEMP TABLE first_install AS
@@ -1390,6 +1443,10 @@ def init():
         db.execute("""DELETE FROM owned_outbox
                     WHERE status IN ('done','failed','archived','expired','absorbed','cancelled')
                       AND julianday(updated_at)<julianday('now','-30 days')""")
+        if "details_pruned_attempt" not in sub_cols:
+            db.execute("ALTER TABLE subtasks ADD COLUMN details_pruned_attempt INTEGER")
+        if db.execute("INSERT OR IGNORE INTO settings VALUES ('internal:dreaming:weekly-seeded','1')").rowcount:
+            db.execute("INSERT OR IGNORE INTO schedules(kind,at,weekday) VALUES ('weekly_maintenance','03:30',6)")
         _init_dag(db)
         db.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
 

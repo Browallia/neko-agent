@@ -224,7 +224,7 @@ def test_dreaming_extract_wiki_relations_and_pipeline(env_home, client, monkeypa
     assert rel_map[(p2["id"], p1["id"])] == ("conflicts", "冲突")
     assert rel_map[(p3["id"], p1["id"])] == ("depends_on", label)
 
-    # 3. Verify routines._dream invokes extract_wiki_relations right after curate_wiki
+    # 3. Verify routines._dream no longer extracts relations as part of the daily run
     order: list[str] = []
     monkeypatch.setattr(dreaming, "reclassify_unassigned_turns", lambda **kwargs: [])
     monkeypatch.setattr(dreaming, "cluster_all_spaces", lambda **kwargs: None)
@@ -257,7 +257,7 @@ def test_dreaming_extract_wiki_relations_and_pipeline(env_home, client, monkeypa
         },
     )
     routines._dream(datetime.now().astimezone(), "03:00", manual=True)
-    assert order == ["curate", "relations"]
+    assert order == ["curate"]
 
 
 def test_graph_rebuild_filters_common_words_and_caps_undirected_links(env_home):  # noqa: F811

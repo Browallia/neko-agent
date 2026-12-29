@@ -10,8 +10,8 @@ import httpx
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from backend.core import events
-from backend.knowledge import user_feedback, wiki
+from backend.core import events, storage
+from backend.knowledge import wiki
 from backend.runtime import budget_guard
 from backend.runtime.adapters.base import (
     RuntimeFailure,
@@ -180,7 +180,8 @@ def watermarks(db, plugin_facts):
         "friction_signals": db.execute(
             "SELECT max(id) FROM friction_signals"
         ).fetchone()[0],
-        "user_feedback": user_feedback.watermark(db),
+        "preferences": [wiki.digest(storage.read_behavior()), wiki.digest(storage.read_profile()),
+                        db.execute("SELECT max(updated_at) FROM memory_confirmations WHERE kind IN ('profile','behavior')").fetchone()[0]],
         "wiki": wiki.revision(db),
         "plugin_facts": hashlib.sha256(canonical.encode()).hexdigest(),
     }

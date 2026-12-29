@@ -417,7 +417,9 @@ def test_sigterm_releases_real_sse_connection(backend):
         assert next(events) == ""
         start = time.monotonic()
         backend.old.terminate()
-        assert list(events) == ['data: {"type":"server_restarting"}', ""]
+        # A due schedule may publish between the initial sync and SIGTERM.
+        # The terminal notification still has to be the last complete frame.
+        assert list(events)[-2:] == ['data: {"type":"server_restarting"}', ""]
         assert backend.old.wait(timeout=2) == 0
         assert time.monotonic() - start < 2
     assert not (backend.runtime / "server.json").exists()

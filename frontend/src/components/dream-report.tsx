@@ -2,7 +2,6 @@ import { useState } from "react";
 import { tr } from "../i18n/index.ts";
 import { ArrowUpRight, BookOpen, ChevronDown, Download, History, ListTodo, LockKeyhole, MoonStar, NotebookPen, ShieldCheck, Sparkles } from "lucide-react";
 import { digestSensitivityLabels, dreamDetailsAvailable, dreamMetrics, filterDreamReport, proposalLabels, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type DreamReport, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
-import { DreamAttentionList, WikiAuditSummary } from "./dream-maintenance.tsx";
 import { Markdown } from "./markdown";
 import { SkillProposalCard } from "./skill-proposal-card";
 import { ProposalActions } from "./proposal-actions";
@@ -129,7 +128,6 @@ export function DreamReportView({
           {hasDetails && (!report ? <div className="dream-section"><Markdown text={entry.memory} /></div> : <div className="dream-columns">
             <div>
               <CrossDomainSignals report={report} />
-              {report.wiki_audit && <WikiAuditSummary audit={report.wiki_audit} className="dream-section" />}
               {hidden > 0 && <button type="button" className="pill" aria-expanded={showAll}
                 onClick={() => setExpandedDay(showAll ? "" : entry.day)}>
                 {showAll ? tr("收起") : tr("展开其余 {0} 条", hidden)} <ChevronDown aria-hidden="true" />
@@ -185,7 +183,6 @@ export function DreamReportView({
                   </small>
                 </li>)}</ul>
               </section>}
-              {!!report.attention?.length && <DreamAttentionList items={report.attention} className="dream-section" />}
               {(report.conflicts_text || review.length > 0) && <section className="dream-section dream-review">
                 <h3><ShieldCheck aria-hidden="true" />{tr("待核对事项")}</h3>
                 {report.conflicts_text && <p>{tr("记忆冲突待核对 ·")} {report.conflicts_text}</p>}

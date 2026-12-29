@@ -1561,6 +1561,7 @@ def execution(tid: TaskId):
             finished_at,tokens,estimated,target_provider,target_model,target_effort,
             task_kind,task_mode,pipeline_key,resume_from_subtask_id,
             quota_fallback_from,runner_meta,report_path,report_chars,last_activity_at,
+            (details_pruned_attempt=attempt AND status IN ('done','failed','cancelled')) AS details_pruned,
             workdir,progress,retry_context,depends_on_json,on_dep_fail,dependency_mode
             FROM subtasks WHERE id=?""",
             (tid,),

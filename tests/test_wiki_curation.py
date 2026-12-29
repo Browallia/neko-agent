@@ -525,11 +525,9 @@ def test_morning_briefing_wiki_section_and_delete_sync(env_home, client, monkeyp
     msg = client.get(f"/api/messages/{msg_id}").json()
     wiki_sec = next((s for s in msg["morning_briefing"]["sections"] if s["kind"] == "wiki"), None)
     assert wiki_sec is not None
-    assert {item["id"] for item in wiki_sec["items"]} == {p1["id"], p2["id"]}
+    assert {item["id"] for item in wiki_sec["items"]} == {p1["id"]}
     items = {item["id"]: item for item in wiki_sec["items"]}
     assert items[p1["id"]]["evolution_delta"] == p1["timeline"][-1]["delta"]
-    assert items[p2["id"]]["review_after"] == now.date().isoformat()
-    assert items[p2["id"]]["as_of"] == "2026-Q3"
     assert wiki_sec["curation"]["merged_count"] == 1
     assert wiki_sec["curation"]["pruned_count"] == 1
     assert wiki_sec["curation"]["rollback_sha"] == "abc1234"
@@ -538,7 +536,7 @@ def test_morning_briefing_wiki_section_and_delete_sync(env_home, client, monkeyp
     assert client.delete(f"/api/wiki/{p1['id']}").status_code == 200
     msg_after = client.get(f"/api/messages/{msg_id}").json()
     wiki_sec_after = next((s for s in msg_after["morning_briefing"]["sections"] if s["kind"] == "wiki"), None)
-    assert [item["id"] for item in wiki_sec_after["items"]] == [p2["id"]]
+    assert [item["id"] for item in wiki_sec_after["items"]] == []
 
     # Legacy briefing message without wiki section remains compatible
     with storage.database() as db:

@@ -11,7 +11,15 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
-from backend.core import delivery_gate, events, i18n, storage, todos
+from backend.core import (
+    config,
+    delivery_gate,
+    events,
+    i18n,
+    storage,
+    storage_maintenance,
+    todos,
+)
 from backend.core.storage import database, propose_memory
 from backend.knowledge import (
     dreaming,
@@ -25,6 +33,7 @@ from backend.knowledge import (
     watches,
     wiki,
     wiki_archive,
+    wiki_engine,
 )
 from backend.runtime import aux_llm, budget_guard, tool_output
 
@@ -74,7 +83,7 @@ ScheduleTime = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
 
 class Schedule(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["morning", "dreaming", "weekly_briefing", "custom_watch"]
+    kind: Literal["morning", "dreaming", "weekly_briefing", "weekly_maintenance", "custom_watch"]
     at: ScheduleTime | None = None
     watch: watches.WatchSpec | None = None
     weekday: int | None = Field(default=None, ge=0, le=6, strict=True)
@@ -87,9 +96,9 @@ class Schedule(BaseModel):
             if self.watch is None or self.watch.schedule_mode != "interval":
                 raise ValueError("请提供定时任务的 at")
             self.at = "00:00"  # Parent compatibility; interval timing lives in watch_specs.
-        if self.kind == "weekly_briefing":
+        if self.kind in ("weekly_briefing", "weekly_maintenance"):
             if self.weekday is None:
-                self.weekday = 0
+                self.weekday = 6 if self.kind == "weekly_maintenance" else 0
         elif self.weekday is not None:
             raise ValueError("仅周报任务支持设置 weekday")
         return self
@@ -142,7 +151,7 @@ def update_schedule(sid: int, body: SchedulePatch):
         existing = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
         if not existing:
             raise HTTPException(404, i18n.ui_text(db, "schedule.missing"))
-        if body.weekday is not None and existing["kind"] != "weekly_briefing":
+        if body.weekday is not None and existing["kind"] not in ("weekly_briefing", "weekly_maintenance"):
             raise HTTPException(422, "仅周报任务支持修改 weekday")
         if existing["kind"] == "custom_watch":
             return watches.update(db, existing, at=body.at, enabled=body.enabled, spec=body.watch)
@@ -269,83 +278,39 @@ def _dream_with_budget(now, at, manual, budget, plugin_facts=None, scheduled_sta
     def stage(name, fn, default=None):
         return run.stage(name, fn, default, budget=budget, fail_if=abort_for_scheduling)
 
-    result = stage("topics", lambda: topics.backfill_topics(
-        now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW), {})
-    reclassified = result.get("reclassified", [])
-    stage("reconcile", lambda: topics.reconcile_open_topics(now=now))
+    def organize():
+        result = topics.backfill_topics(now, days=1, lane="daily", status_window=timedelta(days=1))
+        topics.reconcile_open_topics(now=now, window=timedelta(days=1))
+        options = config.read_toml_config().get("dreaming")
+        if isinstance(options, dict) and options.get("space_discovery") is True:
+            dreaming.discover_spaces(briefing_day, now=now)
+        with database() as db:
+            topics.close_finished_topics(db, now.isoformat(timespec="seconds"))
+            state = dreaming.meta()
+            if dreaming.learn(db, state):
+                dreaming.save(state)
+        return result
+
     with database() as db:
-        briefing_day = (
-            now.date().isoformat() if manual else dreaming.briefing_day_for(scheduled_start or now, at, db)
-        )
-    stage("spaces", lambda: dreaming.discover_spaces(briefing_day, now=now))
-    conflicts, conflict_data = stage("memory", dreaming.review_shared_memory) or ("", [])
-    _, _, skills = stage("skills", lambda: dreaming.discover_skills(briefing_day, now=now)) or ("", [], [])
-    verified = stage("lint", dreaming.verify_lint, [])
+        briefing_day = now.date().isoformat() if manual else dreaming.briefing_day_for(scheduled_start or now, at, db)
 
-    wiki_audit = None
-    own_wiki_revisions = 0
-
-    def curate():
-        nonlocal wiki_audit, own_wiki_revisions
-        wiki_audit = wiki_archive.maintain(now)
-        if wiki_audit["archived"]:
-            own_wiki_revisions += 1
-        dreaming.unattended_curation.set(True)  # isolated stage context
-        with database() as db:
-            curation = dreaming.curate_wiki(db, today=now, scope="recent")
-        if curation and (curation.get("merged") or curation.get("pruned")):
-            own_wiki_revisions += 1
-            if wiki_audit["archived"]:
-                with database() as db:
-                    db.execute("BEGIN IMMEDIATE")
-                    archive = dreaming_schedule.get(db, dreaming_schedule.LAST_WIKI_CURATION_KEY)
-                    if archive and archive["rollback_sha"] == wiki_audit["rollback_sha"]:
-                        dreaming_schedule.put(db, dreaming_schedule.LAST_WIKI_CURATION_KEY, {
-                            **archive, "timestamp": wiki.now(), "merged": curation["merged"],
-                            "pruned": curation["pruned"],
-                        })
-
-    def relations():
-        nonlocal own_wiki_revisions
-        with database() as db:
-            result = dreaming.extract_wiki_relations(db)
-        if result and result.get("revision_changed"):
-            own_wiki_revisions += 1
-
-    stage("wiki", curate)
-    stage("relations", relations)
+    reclassified = stage("topics", organize, {}).get("reclassified", [])
+    curation = stage("wiki", lambda: _curate(now, "recent"), {})
     if watermarks is not None:
         with database() as db:
             revision = wiki.revision(db)
-        if revision == watermarks["wiki"] + own_wiki_revisions:
+        if revision == watermarks["wiki"] + bool(curation and curation.get("merged")):
             watermarks["wiki"] = revision
-
-    def review():
-        with database() as db:
-            topics.close_finished_topics(db, now.isoformat(timespec="seconds"))
-        with database() as db:
-            return dreaming.collect_review_delta(db, now.date())
-
-    review_data = run.stage("review", review, required=True)
-    if plugin_facts is None:
-        plugin_facts = _dream_facts(now, briefing_day, stage)
-
+    conflicts, conflict_data = stage("memory", lambda: dreaming.review_preferences(now, incremental=True)) or ("", [])
     def build():
-        attention = dreaming_health.check()
         with database() as db:
-            report = dreaming.build_dream_report(
-                db, now, review_data=review_data, reclassified=reclassified,
-                verified_lint=verified, conflicts_text=conflicts, plugin_facts=plugin_facts,
+            return dreaming.build_dream_report(
+                db, now, review_data={"pending_proposals": list(dreaming.pending_proposals(now=now).values())},
+                reclassified=reclassified, verified_lint=[], conflicts_text=conflicts,
                 local_only=bool((budget and budget.paused) or run.failures >= 3),
             )
-        if wiki_audit is not None:
-            report["wiki_audit"] = wiki_audit
-        if attention:
-            report["attention"] = attention
-        return report
 
     report = run.stage("report", build, required=True)
-    stage("loose_ends", lambda: loose_ends.scan(now, report))
     lang = report.get("language", i18n.DEFAULT_LANGUAGE)
     if budget and (budget.paused or budget.cloud_limit_hit):
         report["brief_note"] = " ".join(filter(None, (report.get("brief_note"), "Nightly limit reached; some analysis was skipped." if lang == "en" else budget_guard.PAUSE_NOTICE)))
@@ -356,19 +321,57 @@ def _dream_with_budget(now, at, manual, budget, plugin_facts=None, scheduled_sta
     summary = report["headline"]
     if reclassified:
         summary += " · " + i18n.t("dream.filed", lang, n=len(reclassified))
-    return report, summary, briefing_day, conflict_data, skills
+    return report, summary, briefing_day, conflict_data, []
 
 
-def _dream_facts(now, briefing_day, stage):
-    tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
-    return stage("facts", lambda: dreaming._collect_plugin_dreaming_facts_sync(
-        now, tz_name, briefing_day), ())
+def _curate(now, scope):
+    token = dreaming.unattended_curation.set(True)
+    try:
+        with database() as db:
+            return dreaming.curate_wiki(db, today=now, scope=scope)
+    finally:
+        dreaming.unattended_curation.reset(token)
+
+
+def _weekly_wiki(now):
+    wiki_archive.maintain(now)
+    _curate(now, "weekly")
+    wiki_engine.WikiGitRepo().compact()
+
+
+def _weekly_storage(now):
+    try:
+        storage_maintenance.maintain(now)
+    finally:
+        dreaming_health.inspect_weekly(now)
+
+
+def _weekly_maintenance(sid, now, manual):
+    run = job_runs.current()
+    if not manual:
+        # Claim before doing expensive work; never spin/replay W1-W3 after a W4 failure.
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
+            if not job or not _due(job, now):
+                return
+            db.execute("UPDATE schedules SET last_scheduled_day=? WHERE id=?", (now.date().isoformat(), sid))
+    with budget_guard.dreaming_run() as budget:
+        day = (now.date() + timedelta(days=1)).isoformat()
+        run.stage("skills", lambda: dreaming.discover_skills(day, now=now), budget=budget)
+        run.stage("preferences", lambda: dreaming.review_preferences(now), budget=budget)
+        run.stage("wiki_maintenance", lambda: _weekly_wiki(now))
+        run.stage("storage_health", lambda: _weekly_storage(now), required=True, timeout=600)
+    with database() as db:
+        return dict(db.execute("""UPDATE schedules SET last_run=?,result=NULL,
+            last_scheduled_day=CASE WHEN ? THEN last_scheduled_day ELSE ? END WHERE id=? RETURNING *""",
+            (now.isoformat(), manual, now.date().isoformat(), sid)).fetchone())
 
 
 def _due(job, now):
     if not job["enabled"] or job["kind"] == "custom_watch":
         return False
-    if job["kind"] == "weekly_briefing":
+    if job["kind"] in ("weekly_briefing", "weekly_maintenance"):
         target_weekday = job["weekday"] if job["weekday"] is not None else 0
         if now.weekday() != target_weekday:
             return False
@@ -442,7 +445,8 @@ def run(sid, manual=False, now=None, *, chat_busy=None):
         if probe["kind"] == "custom_watch":
             raise HTTPException(422, "盯梢使用独立运行入口")
 
-    with events.activity("dreaming" if is_dream else "briefing", start_work=not manual) as admitted:
+    maintenance = probe["kind"] == "weekly_maintenance"
+    with events.activity("dreaming" if is_dream or maintenance else "briefing", start_work=not manual) as admitted:
         if not admitted:
             if manual:
                 raise HTTPException(503, "服务正在更新")
@@ -450,6 +454,18 @@ def run(sid, manual=False, now=None, *, chat_busy=None):
                 with database() as db:
                     dreaming_schedule.defer(db, probe, slot, now, "busy")
             return
+        if is_dream or maintenance:
+            if not _maintenance_lock.acquire(blocking=False):
+                if manual:
+                    raise HTTPException(409, "Dreaming 正在整理中，请稍候")
+                return
+            try:
+                with job_runs.record(probe["kind"], sid):
+                    if maintenance:
+                        return _weekly_maintenance(sid, now, manual)
+                    return _run(sid, manual, now, probe, is_dream, is_weekly, slot=slot, chat_busy=chat_busy)
+            finally:
+                _maintenance_lock.release()
         with job_runs.record(probe["kind"], sid):
             return _run(sid, manual, now, probe, is_dream, is_weekly, slot=slot, chat_busy=chat_busy)
 
@@ -501,7 +517,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly, *, slot=None, chat_busy=N
             with database() as db:
                 briefing_day = now.date().isoformat() if manual else dreaming.briefing_day_for(schedule_start, probe["at"], db)
             # Probe the existing consent-filtered provider path once. Only a digest is persisted.
-            plugin_facts = run_state.stage("facts", lambda: dreaming._collect_plugin_dreaming_facts_sync(
+            plugin_facts = run_state.stage("gate", lambda: dreaming._collect_plugin_dreaming_facts_sync(
                 now, tz_name, briefing_day,
             ), ())
             with database() as db:
@@ -531,18 +547,8 @@ def _run(sid, manual, now, probe, is_dream, is_weekly, *, slot=None, chat_busy=N
                 now, probe["at"], manual, plugin_facts=plugin_facts,
                 scheduled_start=schedule_start, watermarks=watermarks,
             )
-            markdown = dreaming.render_dream_markdown(report)
-            # The existing schedule tool can return result to main chat. Keep
-            # offline plugin evidence confined to the report artifacts.
-            result = markdown
-            if (
-                any(key in report for key in ("plugin_signals", "plugin_signal_meta", "attention"))
-                or any(item["kind"] == "behavior" for item in report["proposals"])
-            ):
-                result = dreaming.render_dream_markdown({
-                    **{key: value for key, value in report.items() if key != "attention"},
-                    "proposals": [item for item in report["proposals"] if item["kind"] != "behavior"],
-                }, include_plugin_signals=False)
+            result = summary
+            report.update(manual=manual, conflict_data=conflicts)
         elif is_weekly:
             week_key = dreaming.previous_completed_week_key(now.date())
             week_key, start_date, end_date = dreaming._iso_week_bounds(week_key)
@@ -573,7 +579,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly, *, slot=None, chat_busy=N
                 run_state.failures += 1
                 run_state.error = "TimeoutError"
             run_state.log("digest", "timeout" if late else "success", started)
-        with run_state.publication(), database() as db:
+        with run_state.publication("report" if is_dream else "publish"), database() as db:
             db.execute("BEGIN IMMEDIATE")
             job = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
             if not job:
@@ -584,15 +590,8 @@ def _run(sid, manual, now, probe, is_dream, is_weekly, *, slot=None, chat_busy=N
             if not manual and not is_dream and not _due(job, now):
                 return
             if is_dream:
-                dreaming.write_report(report, markdown)
-                dreaming.queue_summary(
-                    db,
-                    briefing_day,
-                    summary,
-                    dreaming.report_highlights(report, manual),
-                    conflicts,
-                    skills,
-                )
+                dreaming.write_report(report)
+                dreaming.queue_summary(db, briefing_day, "", {"report_day": report["day"]}, [], [])
                 if not run_state.failures and not run_state.skipped:
                     dreaming_schedule.put(db, dreaming_schedule.WATERMARK_KEY, watermarks)
                 if slot:
@@ -823,6 +822,7 @@ def _incremental_topics(now):
                 topics._backfill_merged_turns(now=now, days=1, batch_size=25, max_batches=1, lane=lane)
 
 
+_maintenance_lock = threading.Lock()
 _workers = set()
 _worker_lock = threading.Lock()
 

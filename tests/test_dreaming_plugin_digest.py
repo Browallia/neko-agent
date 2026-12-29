@@ -427,7 +427,7 @@ def test_isolated_payload_cleaning_evidence_validation_and_legacy_report(
     assert "已核对洞察" not in result["result"] and quote not in result["result"]
     saved = next(row["result"] for row in routines.schedules() if row["id"] == sid)
     assert saved == result["result"]
-    assert quote in path.read_text()
+    assert quote in entry["memory"] and not path.exists()
 
 
 @pytest.mark.parametrize("meta", [None, {}, {"cloud_skipped": None}, {"cloud_skipped": []}])
@@ -465,11 +465,11 @@ def test_routine_collects_outside_transaction_and_timeouts_do_not_degrade(
             [],
             [],
         )
-        assert len(slow.calls) == 1
+        assert len(slow.calls) == 0
         install(host, "writing-src", [fact()], write=True)
         report, *_ = await asyncio.to_thread(routines._dream, NOW, "02:00", True)
-        assert report["plugin_signals"][0]["plugin_id"] == "writing-src"
-        assert storage.get_settings()["digest-collected"] == "yes"
+        assert "plugin_signals" not in report
+        assert "digest-collected" not in storage.get_settings()
 
     asyncio.run(scenario())
 

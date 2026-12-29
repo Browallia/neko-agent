@@ -192,13 +192,16 @@ def download_attachment(mid: int, aid: int):
 def _download(mid: int, aid: int | None = None):
     with database() as db:
         row = db.execute(
-            "SELECT name,mime,data FROM attachments WHERE message_id=? AND (? IS NULL OR id=?) ORDER BY id LIMIT 1",
+            "SELECT name,mime,file_path,data FROM attachments WHERE message_id=? AND (? IS NULL OR id=?) ORDER BY id LIMIT 1",
             (mid, aid, aid),
         ).fetchone()
         if not row:
             raise HTTPException(404, "附件不存在")
+        data = storage.read_attachment(row)
+        if data is None:
+            raise HTTPException(404, "附件文件不可用")
         return Response(
-            row["data"],
+            data,
             media_type=row["mime"],
             headers={
                 "Content-Disposition": "attachment; filename*=UTF-8''"

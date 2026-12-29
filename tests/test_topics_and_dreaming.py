@@ -130,7 +130,8 @@ def test_dream_reclassifies_before_reporting_and_refreshes_manual_briefing(
                 "evidence_subtask_id": tid, "evidence_quote": "支持查询行情和持仓",
                 "reason": "长桥 CLI 接入调研已验证",
             }]}
-        assert "decisions" not in body
+        if "decisions" in body:
+            return {}
         if "turns" in body and "spaces" in body:
             return {
                 "assignments": [{"id": mid, "domain": "stock", "confidence": "high"}]
@@ -145,10 +146,11 @@ def test_dream_reclassifies_before_reporting_and_refreshes_manual_briefing(
     entry = next(d for d in client.get("/api/dreams").json() if d["day"] == day)
     report = entry["report"]
     assert report["version"] == 2
-    assert report["topics"] == []
-    assert report["stats"]["active_topics"] == 0
-    assert "核心主题进展" not in entry["memory"]
-    assert entry["memory"] == (storage.MEM / "dreams" / f"{day}.md").read_text()
+    assert [item["status"] for item in report["topics"]] == ["done"]
+    assert report["stats"]["active_topics"] == 1
+    assert "核心主题进展" in entry["memory"]
+    assert entry["memory"] == dreaming.render_dream_markdown(report)
+    assert not (storage.MEM / "dreams" / f"{day}.md").exists()
     assert report == json.loads((storage.MEM / "dreams" / f"{day}.json").read_text())
     assert report["brief_note"] == ""
     assert "整理并归类了 1 条未归类对话" in entry["memory"]
@@ -176,11 +178,11 @@ def test_dream_reclassifies_before_reporting_and_refreshes_manual_briefing(
             if c["kind"] == "dreaming"
         )
         assert card["headline"] == report["headline"]
-        assert card["top_topics"] == []
+        assert card["top_topics"][0]["topic_id"] == topic_id
         assert card["stats"]["reclassified_turns"] == 0
         assert (
             db.execute("SELECT summary FROM dream_briefings").fetchone()[0]
-            == report["headline"]
+            == ""
         )
         assert (
             db.execute("SELECT last_scheduled_day FROM schedules").fetchone()[0] is None
@@ -371,7 +373,7 @@ def test_model_clustering_accepts_only_eligible_unlocked_same_space_turns(
 def test_dream_report_filters_current_and_historical_topics(client, monkeypatch):  # noqa: F811
     monkeypatch.setattr(aux_llm, "routes", lambda: [])
     now = datetime.now().astimezone()
-    cutoff = now - timedelta(hours=48)
+    cutoff = now - timedelta(hours=24)
     with storage.database() as db:
 
         def linked(title, when, status="active", **fields):
@@ -382,10 +384,12 @@ def test_dream_report_filters_current_and_historical_topics(client, monkeypatch)
                 when.isoformat(),
             )
             mid = add_turn(db, when, title, topic_id=topic)
+            if title in ("近期主题", "恰好一天"):
+                add_turn(db, when, "补充证据", topic_id=topic)
             return topic, mid
 
         recent, _ = linked("近期主题", now - timedelta(hours=1))
-        boundary, _ = linked("恰好两天", cutoff)
+        boundary, _ = linked("恰好一天", cutoff)
         stale, old_message = linked("过期主题", cutoff - timedelta(seconds=1))
         db.execute(
             "INSERT INTO tasks(source_msg_id,status) VALUES(?,'todo')", (old_message,)
@@ -419,20 +423,20 @@ def test_dream_report_filters_current_and_historical_topics(client, monkeypatch)
     assert generated.keys() == {recent, boundary, refreshed, pending}
     assert report["stats"]["active_topics"] == 4
     assert {todo["message_id"] for todo in report["todos"]} == {
-        old_message,
         pending_mid,
     }
 
     def item(topic_id, **overrides):
         return {**generated[recent], "topic_id": topic_id, **overrides}
 
+    report.pop("daily_delta")  # Exercise the legacy active-topic reader below.
     report["topics"] = [
         item(recent, last_activity_at=None),
-        item(stale, last_activity_at=now.isoformat()),
+        item(stale, last_activity_at=(now - timedelta(days=3)).isoformat()),
         item(completed),
         item(paused),
         item(closed),
-        item(refreshed, last_activity_at=(cutoff - timedelta(seconds=1)).isoformat()),
+        item(refreshed, last_activity_at=(now - timedelta(days=3)).isoformat()),
         item(pending, status="done"),
     ]
     report["headline"] = "旧标题指向已完成的主题"
@@ -511,7 +515,7 @@ def test_dream_report_reconciles_tasks_without_rewriting_snapshot(client):  # no
     ]
     assert entry["report"]["stats"]["open_todos"] == 1
     assert "- [x] 昨日完成（日常） · 已归档" in entry["memory"]
-    assert len(originals) == 2
+    assert len(originals) == 1
     assert {path: path.read_bytes() for path in originals} == originals
 
 

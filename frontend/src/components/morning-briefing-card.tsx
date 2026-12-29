@@ -10,7 +10,6 @@ import { TopicFollowups, TopicWait } from "./topic-followups";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
 import { BriefingActions, hasWatchUpdates, WatchDigest } from "./watch-notices";
 import { briefingDigest, briefingSummary } from "../lib/briefing-text";
-import { DreamAttentionList, WikiAuditSummary } from "./dream-maintenance.tsx";
 import { ProposalActions } from "./proposal-actions";
 import "./morning-briefing-card.css";
 
@@ -89,7 +88,7 @@ export function MorningBriefingCard({
   const pending = currentTodos.filter(todo => !todo.done && !saving.has(todo.id)).length;
   const digest = briefingDigest(sections.find(section => section.kind === "watch_digest"));
   const looseCount = sections.find(section => section.kind === "loose_ends")?.items.filter(item => item.status === "open").length ?? 0;
-  const actionCount = digest.actionable.length + pending + echoes.length + looseCount + proposalCount;
+  let actionCount = digest.actionable.length + pending + echoes.length + looseCount + proposalCount;
   const wiki = sections.find(section => section.kind === "wiki");
   const hasWiki = wiki?.items.some(item => !removedWikiIds.has(item.id))
     || wiki?.curation?.merged_count || wiki?.curation?.pruned_count || wiki?.curation?.archived_count;
@@ -220,10 +219,6 @@ export function MorningBriefingCard({
             </ul>
           </section>
         );
-      case "dream_attention":
-        return section.items.length ? <DreamAttentionList key={section.kind} items={section.items} className="morning-section" /> : null;
-      case "wiki_audit":
-        return <WikiAuditSummary key={section.kind} audit={section.audit} className="morning-section" />;
       case "wiki": {
         const wikiItems = section.items.filter((item) => !removedWikiIds.has(item.id));
         const extraCount = wikiItems.length - collapsedWikiLimit;
@@ -476,10 +471,39 @@ export function MorningBriefingCard({
     }
   }
 
+  const compact = briefing.layout_version === 2 && !isWeekly;
   const overview = [];
   const updates = [];
-  const order = ["dream_attention", "watch_digest", "todos", "loose_ends", "echoes", "proposals", "wiki", "wiki_audit", "topics", "plugin_sections"];
-  if (!isWeekly) {
+  const order = ["watch_digest", "todos", "loose_ends", "echoes", "proposals", "wiki", "topics", "plugin_sections"];
+  if (compact) {
+    const actions = [
+      ...digest.actionable.map(a => ({ title: a.title, open: () => a.target && openBriefingTarget?.(a.target) })),
+      ...(proposals?.items ?? []).map(p => ({title: p.title || p.text, open: openProposals})),
+      ...currentTodos.filter(t => !t.done && !digest.actionable.some(a => a.target?.kind === "todo" && a.target.id === t.id))
+        .map(t => ({title: todoDisplaySummary(t), open: () => openBriefingTarget?.({kind: "todo", id: t.id})})),
+      ...echoes.filter(e => !digest.actionable.some(a => a.target?.kind === "echo" && a.target.id === e.id))
+        .map(e => ({title: e.decision_quote || tr("去复盘"), open: () => openEcho(e.id)})),
+      ...(sections.find(s => s.kind === "loose_ends")?.items ?? []).filter(e => e.status === "open")
+        .map(e => ({title: e.title, open: () => locateLooseEnd?.(e.source_message_id)})),
+    ];
+    actionCount = actions.length;
+    overview.push(<section className="morning-section" key="actions"><h3>{tr("今日需要处理")}</h3>
+      {actions.length ? <ul>{actions.slice(0, 5).map((a,i) => <li key={i}><button className="morning-topic" onClick={a.open}>{a.title}</button></li>)}</ul> : tr("今早暂无需要立刻处理的事")}
+      {actions.length > 5 && <button onClick={openHistory}>{tr("另有 {0} 条未列出", actions.length-5)}</button>}
+    </section>);
+    const progress = [
+      ...(wiki?.items ?? []).map(w => ({key: `w${w.id}`, title: w.title, open: () => openWiki?.(w.id)})),
+      ...(sections.find(s => s.kind === "topics")?.items ?? []).map(t => ({key: `t${t.topic_id}`, title:t.title, open: () => openSpace(t.space_slug)})),
+    ];
+    updates.push(<section className="morning-section" key="progress"><h3>{tr("昨日推进与沉淀")}</h3>
+      {progress.length ? <ul>{progress.slice(0, 5).map(p => <li key={p.key}><button className="morning-topic" onClick={p.open}>{p.title}<ArrowUpRight /></button></li>)}</ul> : tr("暂无更新")}
+    </section>);
+    if (plugins.length || hasWatchUpdates(digest)) updates.push(<section key="plugins" className="morning-section"><h3>{tr("插件精选")}</h3>
+      {plugins.length > 0 && <BriefingPluginSections items={plugins.slice(0, 1)} endDate={date} onAsk={askPrompt} onOpenDetail={openPluginDetail}
+        canOpenWorkbench={canOpenWorkbench} onOpenWorkbench={openWorkbench} />}
+      {hasWatchUpdates(digest) && <details><summary>{tr("盯梢与昨夜动态")}</summary><WatchDigest {...digest} ask={askWatch ?? askPrompt} /></details>}
+    </section>);
+  } else if (!isWeekly) {
     const open = (target: BriefingTarget) => {
       if (target.kind === "echo") openEcho(target.id);
       else openBriefingTarget?.(target);
@@ -487,10 +511,10 @@ export function MorningBriefingCard({
     overview.push(<BriefingActions key="actionable" items={digest.actionable} count={actionCount}
       open={openBriefingTarget ? open : undefined} ask={askWatch ?? askPrompt} />);
   }
-  for (const section of [...sections].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
+  for (const section of (compact ? [] : [...sections]).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
     const content = renderSection(section);
     if (!content) continue;
-    if (["dream_attention", "todos", "loose_ends", "echoes", "proposals"].includes(section.kind) || (isWeekly && section.kind === "topics")) {
+    if (["todos", "loose_ends", "echoes", "proposals"].includes(section.kind) || (isWeekly && section.kind === "topics")) {
       overview.push(content);
     } else {
       updates.push(content);
@@ -545,7 +569,11 @@ export function MorningBriefingCard({
         {!!updates.length && <div ref={updatesRef} tabIndex={-1}>{updates}</div>}
       </div> : <p className="morning-empty">{isWeekly ? tr("本周暂无汇总事项") : tr("今日暂无待办或跟进事项")}</p>}
       <footer className="morning-footer">
-        {!hasWiki && <button type="button" onClick={openDreaming}>{tr("查看完整 Dreaming")}</button>}
+        {(compact || !hasWiki) && <button type="button" onClick={openDreaming}>{tr("查看完整 Dreaming")}</button>}
+        {compact && wiki?.curation?.rollback_sha && rollbackWiki && <button disabled={rollingBack || rolledBackSha === wiki.curation.rollback_sha}
+          onClick={() => confirmRollback ? void handleRollbackWiki(wiki.curation!.rollback_sha!) : setConfirmRollback(true)}>
+          {confirmRollback ? tr("确认撤销") : tr("撤销本次整理")}</button>}
+        {compact && wikiError && <small role="alert">{wikiError}</small>}
         {openHistory && <button type="button" onClick={openHistory}><History aria-hidden="true" />{tr("简报回看")}</button>}
         <button type="button" onClick={editSchedule}>
           {scheduledAt && <span>{tr("每日 {0} 推送 · ", scheduledAt)}</span>}<span className="morning-adjust">{tr("调整")}</span>

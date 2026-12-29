@@ -196,7 +196,7 @@ def test_dreaming_two_stage_lint_structural_and_semantic(env_home, client):
         notes = dreaming.review(db, date(2026, 12, 16))
         assert "Wiki 与待办巡检" in notes
         assert not dreaming.meta().get("last_snapshot")
-    assert dreaming.meta().get("last_snapshot")
+    assert not dreaming.meta().get("last_snapshot")
 
 
 def test_wiki_structural_issues_are_only_shown_in_wiki_catalog(env_home, client):
@@ -730,6 +730,8 @@ def test_dreaming_queues_space_for_morning_and_accepts(client, env_home, monkeyp
         ]
         sid = db.execute("SELECT id FROM schedules WHERE kind='dreaming'").fetchone()[0]
     routines.run(sid, now=now)
+    assert not any(p.get("kind") == "space" for p in dreaming.meta()["pending_proposals"])
+    dreaming.discover_spaces(now.date().isoformat(), now=now)
 
     with storage.database() as db:
         assert all(

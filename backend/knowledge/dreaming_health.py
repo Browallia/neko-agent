@@ -1,5 +1,6 @@
 """Bounded, read-only checks for the standard local Neko paths."""
 
+import json
 import os
 import re
 import sqlite3
@@ -40,7 +41,7 @@ def _readonly_local_db(path):
     )
 
 
-def _sqlite(path):
+def _sqlite(path, *, deep=False):
     try:
         with _regular(path) as stream:
             size = os.fstat(stream.fileno()).st_size
@@ -50,7 +51,17 @@ def _sqlite(path):
         return [{"code": "sqlite_unavailable"}]
     try:
         with _readonly_local_db(path) as db:
-            deadline = time.monotonic() + 3
+            if not deep:
+                db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+                free = db.execute("PRAGMA freelist_count").fetchone()[0]
+                wal = path.with_name(path.name + "-wal")
+                wal_bytes = wal.lstat().st_size if wal.exists() else 0
+                return (
+                    [{"code": "large_wal", "bytes": wal_bytes}]
+                    if wal_bytes > 64 * 1024**2
+                    else []
+                ) + ([{"code": "free_pages", "pages": free}] if free > 4096 else [])
+            deadline = time.monotonic() + 60
             db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
             row = db.execute("PRAGMA quick_check(1)").fetchone()
     except (OSError, sqlite3.Error):
@@ -75,7 +86,7 @@ def _logs(path, now):
                 stream.seek(0)
             lines = stream.read(LOG_TAIL_BYTES).splitlines()
     except OSError:
-        return []
+        return None  # Unreadable: let the caller try the legacy service log.
     counts = {"errors": 0, "critical": 0}
     threshold = now.astimezone(UTC) - _OLD
     for line in lines[partial:]:
@@ -190,7 +201,11 @@ def _orphan_task_worktrees(root, now):
 def check(now=None):
     now = now or datetime.now().astimezone()
     root = config.ROOT
-    attention = _sqlite(root / "agent.sqlite3") + _logs(root / "server.log", now)
+    log = root / "logs" / "current"
+    logs = None if log.parent.is_symlink() else _logs(log, now)
+    if logs is None:
+        logs = _logs(root / "server.log", now)
+    attention = _sqlite(root / "agent.sqlite3") + (logs or [])
     if count := _orphan_task_worktrees(root, now):
         attention.append({"code": "orphan_task_worktrees", "count": count})
     scratch = storage.MEM / ".wiki-worktrees"
@@ -209,3 +224,34 @@ def check(now=None):
         elif scan_limited:
             attention.append({"code": "tmp_scan_limit", "area": area})
     return attention
+
+
+def inspect_weekly(now):
+    live = check(now)
+    items = _sqlite(config.ROOT / "agent.sqlite3", deep=True)
+    with storage.database() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO settings VALUES(?,?)",
+            (
+                "internal:dreaming:weekly-health",
+                json.dumps({"at": now.isoformat(), "issues": items, "observations": live}),
+            ),
+        )
+
+
+def diagnostics():
+    issues = check()
+    weekly = None
+    try:
+        with _readonly_local_db(config.ROOT / "agent.sqlite3") as db:
+            row = db.execute(
+                "SELECT value FROM settings WHERE key='internal:dreaming:weekly-health'"
+            ).fetchone()
+            if row:
+                weekly = json.loads(row[0])
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return {
+        "issues": issues + (weekly["issues"] if weekly else []),
+        "last_deep_check": weekly and weekly["at"],
+    }

@@ -3,6 +3,7 @@ import { ContinuationSources, ScheduledContinuation } from "./chat/ContinuationS
 import { aggregatePlans, drawerDeliveries, livePipelines, PlanChain } from "./chat/PlanChain";
 import { spaceLabel } from "./i18n/format.ts";
 import { SettingsSection, enabledText, revealSetting } from "./components/settings-section";
+import { SystemHealth, useSystemHealth } from "./components/system-health";
 import { RotationSettings } from "./components/rotation-settings";
 import { LanguagePicker } from "./components/language-picker";
 import { tr, getLocale, getLanguages, listenLanguages, setLanguages, subscribeLanguage, type LanguageSettings } from "./i18n/index.ts";
@@ -231,7 +232,7 @@ type TodoItem = {
   status: "todo" | "done";
   due_at: string | null;
 };
-type JobKind = "morning" | "dreaming" | "weekly_briefing";
+type JobKind = "morning" | "dreaming" | "weekly_briefing" | "weekly_maintenance";
 type Job = ScheduleRow & { kind: JobKind; weekday?: number | null };
 type Schedule = Job | WatchJob;
 type DreamStatus = {
@@ -291,6 +292,7 @@ const providers: Record<string, string> = {
 };
 const kinds: Record<JobKind, string> = {
   get morning() { return tr("每日早报"); },
+  get weekly_maintenance() { return tr("每周深度维护"); },
   get weekly_briefing() { return tr("每周报告"); },
   get dreaming() { return tr("Dreaming 夜间整理"); },
 };
@@ -794,6 +796,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     async (path: string, signal?: AbortSignal) => (await api(path, { signal })).json(),
     [api],
   );
+  const diagnosticsOpen = panel === "模型与额度";
+  const health = useSystemHealth(json, locked, diagnosticsOpen);
   const refreshContext = useCallback(async () => {
     const generation = authGeneration.current;
     const request = ++contextRequest.current;
@@ -3184,7 +3188,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         <button type="button" className="sidebar-settings" title={tr("模型与额度")} aria-label={tr("模型与额度")} aria-haspopup="dialog"
           onClick={() => {
             open("模型与额度");
-          }}><Settings aria-hidden="true" /></button>
+          }}><Settings aria-hidden="true" />{!!health?.issues.length && <span className="health-dot" aria-label={tr("需关注")} />}</button>
       </div>
     </>
   );
@@ -4558,6 +4562,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               </SettingsSection>}
             </>
           )}
+          {diagnosticsOpen && <SystemHealth health={health} />}
           {panel === "模型与额度" && <SettingsSection id="version" label={tr("应用版本")}
             value={versionUpdate.latest ? tr("有新版本") : versionUpdate.info?.current_version || tr("正在加载…")}>
             <VersionPanel update={versionUpdate} />
@@ -4604,7 +4609,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       kind: newJobKind,
                       at: data.get("at"),
                     };
-                    if (newJobKind === "weekly_briefing") {
+                    if (newJobKind === "weekly_briefing" || newJobKind === "weekly_maintenance") {
                       payload.weekday = newJobWeekday;
                     }
                     mutate("schedules", payload, "POST");
@@ -4617,9 +4622,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       value: k,
                       label: v,
                     }))}
-                    onChange={(val) => setNewJobKind(val as JobKind)}
+                    onChange={(val) => { setNewJobKind(val as JobKind); setNewJobWeekday(val === "weekly_maintenance" ? 6 : 0); }}
                   />
-                  {newJobKind === "weekly_briefing" && (
+                  {(newJobKind === "weekly_briefing" || newJobKind === "weekly_maintenance") && (
                     <CustomSelect
                       ariaLabel={tr("周报星期")}
                       value={String(newJobWeekday)}
@@ -4642,10 +4647,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   <div className="card" key={j.id} ref={j.id === firstMorningJob?.id ? morningSchedule : undefined}>
                     <b>
                       {kinds[j.kind] || j.kind}
-                      {j.kind === "weekly_briefing" &&
+                      {(j.kind === "weekly_briefing" || j.kind === "weekly_maintenance") &&
                         ` · ${WEEKDAY_OPTIONS[j.weekday ?? 0]?.label || tr("每周一")}`}
                     </b>
-                    {j.kind === "weekly_briefing" && (
+                    {(j.kind === "weekly_briefing" || j.kind === "weekly_maintenance") && (
                       <CustomSelect
                         ariaLabel={tr("修改周报星期")}
                         value={String(j.weekday ?? 0)}

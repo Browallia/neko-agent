@@ -19,13 +19,13 @@ from pydantic import (
 )
 
 from backend.core import i18n, storage
-from backend.knowledge import skills, topics, user_feedback, wiki
+from backend.knowledge import skills, topics, wiki
 from backend.knowledge.router import SECRET
 from backend.runtime import aux_llm
 
 logger = logging.getLogger(__name__)
 
-WINDOW_DAYS = 14
+WINDOW_DAYS = 7
 MAX_MESSAGES = 80
 PROMPT_EPISODE_CHARS = 14_000
 PENDING_LIMIT = 2
@@ -186,13 +186,16 @@ def collect_episodes(db, now=None, *, days=WINDOW_DAYS):
             (end.date() + timedelta(days=2)).isoformat(),
         ),
     )
-    selected = []
+    # A busy final day must not crowd the rest of the week out of the sample.
+    # Keep a bounded pool per day and interleave days before applying the cap.
+    buckets = {}
     while batch := rows.fetchmany(MAX_MESSAGES):
-        candidates = _episode_batch(db, batch, now, start, end)
-        selected.extend(candidates[: MAX_MESSAGES - len(selected)])
-        if len(selected) == MAX_MESSAGES:
-            break
-    return selected
+        for ep in _episode_batch(db, batch, now, start, end):
+            bucket = buckets.setdefault(ep["day"], [])
+            if len(bucket) < MAX_MESSAGES:
+                bucket.append(ep)
+    sample = [bucket[i] for i in range(MAX_MESSAGES) for bucket in buckets.values() if i < len(bucket)]
+    return sorted(sample[:MAX_MESSAGES], key=lambda ep: ep["id"], reverse=True)
 
 
 def _episode_batch(db, rows, now, start, end):
@@ -529,7 +532,12 @@ def _prompt_episodes(episodes, cursor):
         return []
     selected = {}
     remaining = PROMPT_EPISODE_CHARS
-    for ep in (*pair, *episodes):
+    # Interleave days in the model input too: serialized evidence has a second, tighter budget.
+    by_day = {}
+    for episode in episodes:
+        by_day.setdefault(episode["day"], []).append(episode)
+    balanced = (bucket[i] for i in range(max(map(len, by_day.values()))) for bucket in by_day.values() if i < len(bucket))
+    for ep in (*pair, *balanced):
         cost = len(wiki.dump(ep))
         if ep["id"] not in selected and cost <= remaining:
             selected[ep["id"]] = ep
@@ -570,11 +578,10 @@ def discover_skills(briefing_day=None, *, now=None, load_state, save_state):
         for item in known
         if not SECRET.search(wiki.dump(item))
     ][:40]
-    feedback = user_feedback.evidence()
     prompt = [
         {
             "role": "system",
-            "content": SYSTEM_PROMPT + user_feedback.EVIDENCE_INSTRUCTION + i18n.output_instruction(lang),
+            "content": SYSTEM_PROMPT + i18n.output_instruction(lang),
         },
         {
             "role": "user",
@@ -583,7 +590,6 @@ def discover_skills(briefing_day=None, *, now=None, load_state, save_state):
                 "shared_rules_summary": [_excerpt(rule, 120) for rule in rules[:20]],
                 "available_executors": EXECUTORS,
                 "episodes": samples,
-                "explicit_user_feedback": feedback,
             }),
         },
     ]

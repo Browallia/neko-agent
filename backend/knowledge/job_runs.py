@@ -111,10 +111,10 @@ class Run:
             )
 
     @contextmanager
-    def publication(self):
+    def publication(self, name="publish"):
         """Cooperative deadline: never abandon a writer or retry after a commit."""
         started = time.monotonic()
-        self.log("publish", "running", started)
+        self.log(name, "running", started)
         token = storage.stage_deadline.set(started + STAGE_TIMEOUT)
         status = "success"
         try:
@@ -125,7 +125,7 @@ class Run:
             raise
         finally:
             storage.stage_deadline.reset(token)
-            self.log("publish", status, started)
+            self.log(name, status, started)
 
     def stage(
         self, name, fn, default=None, *, budget=None, timeout=None, required=False, fail_if=None

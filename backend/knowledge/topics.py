@@ -974,9 +974,9 @@ def apply_turn_updates(db, mid, space, updates, candidates):
             notify_lifecycle(db)
 
 
-def _reconciliation_evidence(db, now, candidates):
+def _reconciliation_evidence(db, now, candidates, window=timedelta(hours=72)):
     end = now.isoformat()
-    start = (now - timedelta(hours=72)).isoformat()
+    start = (now - window).isoformat()
     turns = {}
     for row in db.execute(
         """SELECT m.* FROM messages m LEFT JOIN spaces p ON p.slug=m.domain
@@ -1070,7 +1070,7 @@ _RECONCILIATION_TOPIC_FIELDS = (
 )
 
 
-def reconcile_open_topics(*, now=None, adapter=None):
+def reconcile_open_topics(*, now=None, adapter=None, window=timedelta(hours=72)):
     """Reconcile old goals against newer evidence without moving their source turns."""
     from backend.core import config, storage
     from backend.runtime import aux_llm, closeout
@@ -1095,7 +1095,7 @@ def reconcile_open_topics(*, now=None, adapter=None):
             for kind in ("message_id", "subtask_id")
         }
         with storage.database() as db:
-            turns, tasks, todos = _reconciliation_evidence(db, now, candidates)
+            turns, tasks, todos = _reconciliation_evidence(db, now, candidates, window)
         if not (turns or tasks):
             continue
         response = aux_llm.complete(
@@ -1125,7 +1125,7 @@ def reconcile_open_topics(*, now=None, adapter=None):
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
             current = _reconciliation_topics(db)
-            current_turns, current_tasks, _ = _reconciliation_evidence(db, now, candidates)
+            current_turns, current_tasks, _ = _reconciliation_evidence(db, now, candidates, window)
             allowed = {row["id"] for row in batch}
             for item in updates:
                 if not isinstance(item, dict):
@@ -1415,6 +1415,9 @@ def _cluster_topic_page(space_slug, *, days, batch_size, now, adapter, status_wi
                 ):
                     eligible.append(current)
             if not eligible:
+                continue
+            if (lane == "daily" and not target and len(eligible) < 2
+                    and not any(allowed[r["id"]]["subtasks"] or allowed[r["id"]]["task"] for r in eligible)):
                 continue
             latest = max(
                 (

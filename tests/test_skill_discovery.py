@@ -71,8 +71,8 @@ def workflow_pair(
     return ids
 
 
-def test_collect_fourteen_days_with_context_and_privacy_filters(env_home):  # noqa: F811
-    boundary = NOW - timedelta(days=14)
+def test_collect_seven_days_with_context_and_privacy_filters(env_home):  # noqa: F811
+    boundary = NOW - timedelta(days=7)
     with storage.database() as db:
         topic = add_topic(db, "发布检查")
         source = add_turn(db, boundary - timedelta(days=1), REQUEST)
@@ -218,7 +218,7 @@ def test_tool_context_skips_non_objects_and_marks_reads_without_arguments():
 
 def test_low_signal_rows_do_not_use_candidate_quota_and_query_uses_time_index(env_home):  # noqa: F811
     with storage.database() as db:
-        earlier = NOW - timedelta(days=13)
+        earlier = NOW - timedelta(days=6)
         anchor = add_turn(
             db, earlier, "复核", created_at=earlier.replace(tzinfo=None).isoformat(" ")
         )
@@ -388,7 +388,7 @@ def test_successful_discovery_report_round_trip_and_create_only(
             return {}
         calls.append(prompt)
         assert options == {"structured": True, "timeout": 60, "effort": "medium"}
-        assert "14 天" in prompt[0]["content"]
+        assert "7 天" in prompt[0]["content"]
         payload = json.loads(prompt[1]["content"])
         assert payload["episodes"][0]["subtasks"][0]["prompt_excerpt"]
         # A writer can proceed during inference.
@@ -517,31 +517,22 @@ def test_memory_review_runs_without_candidates_and_caches_by_digest(
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("broken", ["review_shared_memory", "discover_skills"])
-def test_scheduler_runs_other_pipeline_when_one_fails(env_home, monkeypatch, broken):  # noqa: F811
+@pytest.mark.parametrize("broken", ["review_preferences", "discover_skills"])
+def test_weekly_optional_failure_does_not_skip_other_stages(env_home, monkeypatch, broken):  # noqa: F811
     calls = []
-
-    def fail(*args, **kwargs):
-        calls.append(broken)
-        raise RuntimeError("temporary failure")
-
-    monkeypatch.setattr(
-        dreaming, "review_shared_memory", lambda: ("记忆冲突", ["digest", [[1, 2]]])
-    )
-    monkeypatch.setattr(
-        dreaming, "discover_skills", lambda *a, **kw: ("", [], ["skill-id"])
-    )
-    monkeypatch.setattr(dreaming, broken, fail)
-    monkeypatch.setattr(dreaming, "reclassify_unassigned_turns", lambda **kw: [])
-    monkeypatch.setattr(dreaming, "cluster_all_spaces", lambda **kw: {})
-    monkeypatch.setattr(dreaming, "discover_spaces", lambda *a, **kw: None)
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
-    _, _, _, conflicts, added = routines._dream(NOW, "03:00", True)
-    assert calls == [broken]
-    if broken == "review_shared_memory":
-        assert conflicts == [] and added == ["skill-id"]
-    else:
-        assert conflicts == ["digest", [[1, 2]]] and added == []
+    def record(name):
+        def run(*args, **kwargs):
+            calls.append(name)
+            if name == broken:
+                raise RuntimeError("temporary failure")
+        return run
+    for name in ("review_preferences", "discover_skills"):
+        monkeypatch.setattr(dreaming, name, record(name))
+    with storage.database() as db:
+        sid = db.execute("SELECT id FROM schedules WHERE kind='weekly_maintenance'").fetchone()[0]
+    routines.run(sid, now=NOW, manual=True)
+    assert calls == ["discover_skills", "review_preferences"]
+    assert routines.recent_runs()[0]["status"] == "partial"
 
 
 def test_pending_expiry_and_bounded_recent_rejections(draft_context, monkeypatch):

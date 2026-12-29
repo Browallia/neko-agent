@@ -784,6 +784,7 @@ export type Execution = Subtask & {
   blocker_kind?: BlockerKind | null;
   retry_model_selection?: boolean;
   metrics?: { exit_code?: number; num_turns?: number; duration_ms?: number };
+  details_pruned?: boolean;
   waiting_auth: boolean;
   steps: SubtaskStep[];
   messages?: SubtaskMessage[];
@@ -1240,7 +1241,7 @@ export function ExecutionDrawer({
                   <span className="exec-failed-badge">{stats.step_counts.failed} {tr("项异常")}</span>
                 )}
               </div>
-              {!failed && !mergedSteps.some((step) => step.detail || step.title) && (
+              {snapshot?.details_pruned ? <p className="exec-muted-hint">{tr("执行明细已归档清理，完整结果见上方报告")}</p> : !failed && !mergedSteps.some((step) => step.detail || step.title) && (
                 <p className="exec-muted-hint">
                   {isActive ? tr("等待执行器上报步骤…") : tr("未保存详细步骤，仅显示状态节点。")}
                 </p>

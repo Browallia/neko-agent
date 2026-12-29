@@ -512,6 +512,7 @@ def test_report_gates_actions_by_fresh_source_and_later_completion(client, monke
         valid, v = seed_topic(
             db, now - timedelta(hours=1), "新接口实现", summary="旧摘要"
         )
+        add_turn(db, now - timedelta(hours=2), "核对实施条件", topic_id=valid)
         db.execute("UPDATE messages SET reply=? WHERE id=?", (quote, v))
         stale, old = seed_topic(
             db, now - timedelta(days=4), "旧接口范围讨论", summary=quote
@@ -559,8 +560,9 @@ def test_report_gates_actions_by_fresh_source_and_later_completion(client, monke
         report = make_report(db, now, MockRuntimeAdapter(respond))
     by_id = {t["topic_id"]: t for t in report["topics"]}
     assert all(
-        by_id[tid]["next_action_items"] == [] for tid in (stale, superseded, info)
+        by_id[tid]["next_action_items"] == [] for tid in (stale, superseded)
     )
+    assert info not in by_id  # A single informational turn is not daily progress.
     assert by_id[valid]["next_action_items"] == [action(v)]
     dreaming.write_report(report, dreaming.render_dream_markdown(report))
     original = (storage.MEM / "dreams" / f"{report['day']}.json").read_bytes()
@@ -591,11 +593,15 @@ def test_wait_followup_survives_six_days_then_dismisses_everywhere(client):
         adapter = MockRuntimeAdapter(
             lambda _: {"topics": [{"topic_id": topic, "next_actions": [proposal]}]}
         )
-        report = make_report(db, now, adapter)
+        assert make_report(db, now, adapter)["topics"] == []  # No six-day-old repeat.
+        # A historic wait still has a source and can be dismissed from its historic snapshot.
+        add_turn(db, wait-timedelta(minutes=1), "确认复审约束", topic_id=topic)
+        report = make_report(db, wait, adapter)
+        report.pop("daily_delta")
         assert report["topics"][0]["next_action_items"] == [proposal]
         dreaming.write_report(report, dreaming.render_dream_markdown(report))
-        briefing = dreaming.morning_message(db, now)
-        bid = add_turn(db, now, "", morning_briefing=json.dumps(briefing))
+        briefing = dreaming.morning_message(db, wait)
+        bid = add_turn(db, wait, "", morning_briefing=json.dumps(briefing))
     detail_path = f"/api/topics/{topic}"
     assert client.get(detail_path).json()["next_action_items"] == [proposal]
     space_path = "/api/spaces/daily/topics"
@@ -616,7 +622,7 @@ def test_wait_followup_survives_six_days_then_dismisses_everywhere(client):
     assert client.get(detail_path).json()["next_action_items"] == []
     assert client.get(space_path).json()["topics"][0]["next_actions"] == []
     with storage.database() as db:
-        assert make_report(db, now, adapter)["topics"][0]["next_actions"] == []
+        assert make_report(db, now, adapter)["topics"] == []
     assert (
         client.patch(f"/api/topics/{topic}", json={"status": "done"}).status_code == 200
     )
@@ -640,7 +646,9 @@ def test_legacy_report_actions_render_and_can_be_dismissed(client):
     superseded = "联系供应商重新排期"
     with storage.database() as db:
         tid, _ = seed_topic(db, now - timedelta(minutes=5), "历史报告兼容主题")
+        add_turn(db, now, "复核方案", topic_id=tid)
         report = make_report(db, now)
+    report.pop("daily_delta")
     report["topics"][0].pop("next_action_items")
     report["topics"][0]["next_actions"] = [text, superseded]
     dreaming.write_report(report, dreaming.render_dream_markdown(report))
@@ -676,7 +684,9 @@ def test_newest_empty_structured_followups_do_not_resurface_legacy_actions(env_h
     yesterday = now - timedelta(days=1)
     with storage.database() as db:
         tid, _ = seed_topic(db, yesterday, "历史报告兼容主题")
+        add_turn(db, yesterday, "后续进展", topic_id=tid)
         legacy = make_report(db, yesterday)
+        legacy.pop("daily_delta")
         legacy["topics"][0].pop("next_action_items")
         legacy["topics"][0]["next_actions"] = ["安排后续方案复审"]
         newest = make_report(db, now)
@@ -697,7 +707,10 @@ def test_historical_report_uses_new_lifecycle_evidence_and_expires_at_cutoff(env
     with storage.database() as db:
         tid, _ = seed_topic(db, saved, "供应商接口复审")
         related, _ = seed_topic(db, saved, "供应商合同进展")
+        for topic in (tid,related):
+            add_turn(db, saved, "补充证据", topic_id=topic)
         report = make_report(db, saved)
+        report.pop("daily_delta")
         for item in report["topics"]:
             item.pop("next_action_items")
             item["next_actions"] = ["安排旧方案复审"]

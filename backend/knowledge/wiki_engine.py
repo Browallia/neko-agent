@@ -1083,6 +1083,20 @@ class WikiGitRepo:
             head = self._run("rev-parse", "--short", "HEAD")
             return head.stdout.strip() if head.returncode == 0 else None
 
+    def compact(self):
+        """Serialize pruning with all mirror publications and rollback worktrees."""
+        from backend.knowledge import wiki
+
+        root = storage.MEM / "wiki"
+        with wiki.mirror_lock(), _GIT_LOCK:
+            if not self.available or root.is_symlink() or (root / ".git").is_symlink() or not (root / ".git").is_dir():
+                return
+            count = self._run("count-objects", "-v")
+            count.check_returncode()
+            loose = re.search(r"^count: (\d+)$", count.stdout, re.MULTILINE)
+            if loose and int(loose[1]) > 500:
+                self._run("-c", "gc.autoDetach=false", "gc", "--prune=now").check_returncode()
+
     def snapshots(self, limit: int = 20) -> list[dict[str, str]]:
         if not self._git or not (self.root / ".git").exists():
             return []

@@ -453,7 +453,8 @@ header .brand {
 .sidebar-footer .sidebar-version { font-family: var(--font-sans); font-size: 11.5px; }
 .sidebar-footer .sidebar-theme { anchor-name: --theme-toggle; }
 /* Keep settings at the right edge when install is hidden or already complete. */
-.sidebar-footer .sidebar-settings { grid-column: -2; }
+.sidebar-footer .sidebar-settings { grid-column: -2; position: relative; }
+.health-dot { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--status-danger); }
 .theme-picker {
   position: fixed;
   inset: auto auto calc(68px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));

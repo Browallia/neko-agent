@@ -262,7 +262,7 @@ def test_dreaming_reclassify_backfills_only_high_confidence_and_skips_private_se
     env_home, monkeypatch
 ):
     now = datetime.now().astimezone().replace(hour=3, minute=30, second=0, microsecond=0)
-    recent_ts = (now - timedelta(days=2)).isoformat(timespec="seconds")
+    recent_ts = (now - timedelta(hours=12)).isoformat(timespec="seconds")
     old_ts = (now - timedelta(days=20)).isoformat(timespec="seconds")
 
     with storage.database() as db:
@@ -352,7 +352,7 @@ def test_dreaming_reclassify_backfills_only_high_confidence_and_skips_private_se
         }
         sched = db.execute("SELECT result FROM schedules WHERE id=?", (sid,)).fetchone()
         brief = db.execute(
-            "SELECT summary FROM dream_briefings WHERE day=?", (now.date().isoformat(),)
+            "SELECT highlights_json FROM dream_briefings WHERE day=?", (now.date().isoformat(),)
         ).fetchone()
 
     assert rows[m_stock] == ("stock", 1)
@@ -365,7 +365,7 @@ def test_dreaming_reclassify_backfills_only_high_confidence_and_skips_private_se
     assert rows[m_old] == (None, 0)
 
     assert "整理并归类了 2 条未归类对话" in sched["result"]
-    assert brief is not None and "整理并归类了 2 条未归类对话" in brief["summary"]
+    assert json.loads(brief["highlights_json"]) == {"report_day": now.date().isoformat()}
 
 
 def test_storage_migration_allows_nullable_domain_on_existing_db(monkeypatch, tmp_path):

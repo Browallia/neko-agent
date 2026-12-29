@@ -728,7 +728,7 @@ test("legacy watch digests retain safe links, merged counts and an overnight dis
   assert.deepEqual(prompts, ["聊聊早报里的「新书到馆」这条变化。"]);
 });
 
-test("Dreaming and the morning card show Wiki audit and only nonempty attention", (t) => {
+test("Dreaming and the morning card ignore legacy Wiki audit and attention", (t) => {
   const { container, render } = mount(t);
   const audit = { documents: 14, bytes: 1024, oversized: 2, page_limit_bytes: 64 * 1024, cold_candidates: 3, cold_days: 90, archived: 1 };
   const attention = [{ code: "service_log_errors" as const, errors: 4, critical: 1 }];
@@ -741,9 +741,9 @@ test("Dreaming and the morning card show Wiki audit and only nonempty attention"
     ] },
     rollbackWiki: async () => true,
   }));
-  assert.match(container.textContent!, /Wiki 体积审计/);
+  assert.doesNotMatch(container.textContent!, /Wiki 体积审计/);
   assert.match(container.textContent!, /归档 1 篇/);
-  assert.match(container.textContent!, /ERROR 4 · CRITICAL 1/);
+  assert.doesNotMatch(container.textContent!, /ERROR 4 · CRITICAL 1/);
   assert.match(container.textContent!, /撤销本次整理/);
 
   const report = {
@@ -758,8 +758,27 @@ test("Dreaming and the morning card show Wiki audit and only nonempty attention"
   };
   render(createElement(DreamReportView, { ...props, entries: [{ day: empty.date, memory: "", report }] }));
   assert.match(container.textContent!, /最近有效报告/);
-  assert.match(container.textContent!, /冷页 3 篇/);
-  assert.match(container.textContent!, /ERROR 4 · CRITICAL 1/);
+  assert.doesNotMatch(container.textContent!, /冷页 3 篇/);
+  assert.doesNotMatch(container.textContent!, /ERROR 4 · CRITICAL 1/);
   render(createElement(DreamReportView, { ...props, entries: [{ day: empty.date, memory: "", report: { ...report, attention: [] } }] }));
   assert.doesNotMatch(container.textContent!, /需关注|CRITICAL/);
+});
+
+
+test("new daily layout groups actions and caps combined progress at five, with direct Wiki links", t => {
+  const {container, render} = mount(t);
+  const visited: number[] = [];
+  render(createElement(MorningBriefingCard, {...actions, openWiki: (id: number) => visited.push(id),
+    briefing: {...empty, layout_version: 2, sections: [
+      {kind: "wiki", items: Array.from({length: 6}, (_,i) => ({id:i+1, title:`Note ${i+1}`, space_slug:"work", space_name:"Work"}))},
+      {kind: "todos", items: [{id:12, content:"Review plan", done:false, due_at:null}]},
+      {kind: "proposals", count:1, items:[{id:"p", kind:"memory", text:"Merge rules?"}]},
+    ]}}));
+  const sections = Array.from(container.querySelectorAll(".morning-section"));
+  assert.equal(sections.length, 2); // Empty plugin highlights do not occupy a block.
+  assert.match(sections[0].textContent!, /今日需要处理.*Merge rules.*Review plan/);
+  assert.equal(sections[1].querySelectorAll("li").length, 5);
+  act(() => sections[1].querySelector("button")!.click());
+  assert.deepEqual(visited, [1]);
+  assert.match(container.querySelector("footer")?.textContent ?? "", /Dreaming/);
 });

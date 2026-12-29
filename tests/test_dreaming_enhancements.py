@@ -17,7 +17,6 @@ from backend.knowledge import (
     dreaming_schedule,
     routines,
     skill_discovery,
-    user_feedback,
     wiki,
     wiki_archive,
     wiki_engine,
@@ -99,7 +98,7 @@ def successful_dream(monkeypatch):
         "messages_time",
         "subtasks",
         "friction_signals",
-        "user_feedback",
+        "preferences",
         "wiki",
         "plugin_facts",
     ],
@@ -130,8 +129,8 @@ def test_each_watermark_restarts_the_pipeline(
                 add_subtask(db)
             case "friction_signals":
                 storage.friction(db, "route", "", "work", "")
-            case "user_feedback":
-                user_feedback.record_proposal(db, "proposal", "accept")
+            case "preferences":
+                storage.write(storage.MEM / "profile.md", "- New preference")
             case "wiki":
                 db.execute(
                     "INSERT INTO wiki_mirror_revisions(created_at) VALUES(?)",
@@ -233,6 +232,7 @@ def test_http_429_survives_auxiliary_fallback_and_retries_inside_window(
 ):
     sid = schedule_id()
     storage.write_behavior("- Rule A\n- Rule B\n")
+    os.utime(storage.MEM / "behavior.md", (NOW.timestamp(), NOW.timestamp()))
     monkeypatch.setattr(aux_llm, "routes", lambda: [("mock-provider", "m")])
 
     async def fail(*args, **kwargs):
@@ -268,6 +268,7 @@ def test_optional_auxiliary_output_errors_publish_a_report(
 ):
     sid = schedule_id()
     storage.write_behavior("- Rule A\n- Rule B\n")
+    os.utime(storage.MEM / "behavior.md", (NOW.timestamp(), NOW.timestamp()))
     monkeypatch.setattr(aux_llm, "routes", lambda: [("mock-provider", "m")])
     calls = []
 
@@ -302,14 +303,14 @@ def test_optional_stage_output_errors_use_stage_fallback(
             SkillOutput.model_validate({"evidence_id": "not an id"})
         raise RuntimeFailure("provider stream ended before it produced a result")
 
-    monkeypatch.setattr(dreaming, "discover_skills", skills)
+    monkeypatch.setattr(dreaming, "review_preferences", skills)
     result = routines.run(sid, now=NOW)
     assert result["dreaming"]["last_status"] == "done"
     assert result["last_scheduled_day"] == NOW.date().isoformat()
     run = routines.recent_runs()[0]
     assert run["status"] == "partial"
     assert {stage["stage"]: stage["status"] for stage in run["stages"]}[
-        "skills"
+        "memory"
     ] == "failed"
     assert retry_state(sid) is None
 
@@ -317,19 +318,19 @@ def test_optional_stage_output_errors_use_stage_fallback(
 def test_required_stage_output_error_can_retry(memory_trust_home, monkeypatch):
     sid = schedule_id()
     monkeypatch.setattr(aux_llm, "routes", lambda: [])
-    collect = dreaming.collect_review_delta
+    collect = dreaming.build_dream_report
 
-    def invalid_output(*args):
+    def invalid_output(*args, **kwargs):
         return json.loads('{"unclosed":')
 
-    monkeypatch.setattr(dreaming, "collect_review_delta", invalid_output)
+    monkeypatch.setattr(dreaming, "build_dream_report", invalid_output)
     with pytest.raises(json.JSONDecodeError):
         routines.run(sid, now=NOW)
     pending = retry_state(sid)
     assert pending["failures"] == 1
     assert schedule_state(sid)["last_scheduled_day"] is None
     assert routines.run(sid, now=NOW + timedelta(seconds=30)) is None
-    monkeypatch.setattr(dreaming, "collect_review_delta", collect)
+    monkeypatch.setattr(dreaming, "build_dream_report", collect)
     result = routines.run(sid, now=datetime.fromisoformat(pending["next_at"]))
     assert result["dreaming"]["last_status"] == "done"
     assert retry_state(sid) is None
@@ -343,6 +344,7 @@ def test_auxiliary_request_failure_still_closes_slot(
 ):
     sid = schedule_id()
     storage.write_behavior("- Rule A\n- Rule B\n")
+    os.utime(storage.MEM / "behavior.md", (NOW.timestamp(), NOW.timestamp()))
     monkeypatch.setattr(aux_llm, "routes", lambda: [("mock-provider", "m")])
 
     async def fail(*args, **kwargs):
@@ -355,7 +357,7 @@ def test_auxiliary_request_failure_still_closes_slot(
     assert retry_state(sid) is None
 
 
-@pytest.mark.parametrize("pause_at", ["topics", "loose_ends", "route_fallback"])
+@pytest.mark.parametrize("pause_at", ["topics", "memory", "route_fallback"])
 def test_scheduled_budget_pause_publishes_report_and_completes_slot(
     memory_trust_home, monkeypatch, pause_at
 ):
@@ -373,7 +375,6 @@ def test_scheduled_budget_pause_publishes_report_and_completes_slot(
     attention = [{"code": "service_log_errors", "errors": 1, "critical": 0}]
     monkeypatch.setattr(dreaming_health, "check", lambda: attention)
     calls = []
-    received_report = []
 
     async def reply(provider, *args, **kwargs):
         calls.append(provider)
@@ -397,19 +398,18 @@ def test_scheduled_budget_pause_publishes_report_and_completes_slot(
             assert complete() == {}
             if pause_at == "topics":
                 assert complete() == {}
-        if pause_at != "loose_ends":
+        if pause_at != "memory":
             assert budget_guard.dreaming_budget.get().paused
         return {"reclassified": []}
 
-    def loose_ends_scan(now, report):
-        assert pause_at == "loose_ends"
-        received_report.append(report)
+    def memory_review(now, **kwargs):
+        assert pause_at == "memory"
         assert complete() == {}
         assert budget_guard.dreaming_budget.get().paused
 
     monkeypatch.setattr(aux_llm, "_invoke", reply)
     monkeypatch.setattr(routines.topics, "backfill_topics", backfill)
-    monkeypatch.setattr(routines.loose_ends, "scan", loose_ends_scan)
+    monkeypatch.setattr(dreaming, "review_preferences", memory_review)
 
     # A prior busy retry must be cleared when the degraded report is published.
     routines.run(sid, now=NOW, chat_busy=lambda: True)
@@ -424,26 +424,17 @@ def test_scheduled_budget_pause_publishes_report_and_completes_slot(
 
     saved = dreaming.recent_reports(storage.MEM / "dreams", start)[0]["report"]
     assert saved["headline"] and budget_guard.PAUSE_NOTICE in saved["brief_note"]
-    assert saved["attention"] == attention
+    assert "attention" not in saved
     with storage.database() as db:
         snapshot = db.execute("SELECT highlights_json FROM dream_briefings").fetchone()
-        assert json.loads(snapshot[0])["attention"] == attention
+        assert json.loads(snapshot[0]) == {"report_day": saved["day"]}
         assert dreaming_schedule.get(db, dreaming_schedule.WATERMARK_KEY) is None
     run = routines.recent_runs()[0]
     assert run["status"] == "partial"
     stage_status = {stage["stage"]: stage["status"] for stage in run["stages"]}
-    assert (
-        stage_status["review"]
-        == stage_status["report"]
-        == stage_status["publish"]
-        == "success"
-    )
-    if pause_at == "loose_ends":
-        assert stage_status["loose_ends"] == "partial"
-        assert saved["wiki_audit"] == received_report[0]["wiki_audit"]
-        assert json.loads(snapshot[0])["wiki_audit"] == saved["wiki_audit"]
-    else:
-        assert stage_status["loose_ends"] == "skipped" and not received_report
+    assert set(stage_status) == {"gate", "topics", "wiki", "memory", "report"}
+    assert stage_status["report"] == "success"
+    assert stage_status["memory"] == ("partial" if pause_at == "memory" else "skipped")
 
 
 @pytest.mark.parametrize(
@@ -596,7 +587,6 @@ def test_proposal_feedback_api_and_prompt_isolation(batch_a_home, monkeypatch):
         "/api/messages/1/feedback", headers=master, json={"action": "like"}
     )
     assert response.status_code in (404, 405)
-    assert user_feedback.evidence() == []
 
     for pid, action in (
         ("sample", "ignore"),
@@ -611,24 +601,14 @@ def test_proposal_feedback_api_and_prompt_isolation(batch_a_home, monkeypatch):
         "/api/proposals/sample/resolve", headers=master, json={"action": "ignore"}
     ).status_code == 404
 
-    rows = client.get("/api/dreaming/feedback", headers=master).json()
-    assert [(r["target"], r["action"]) for r in rows] == [
-        ("dismissed", "ignored"),
-        ("accepted", "accepted"),
-        ("sample", "ignored"),
-    ]
-    assert all(r["source"] == "dreaming_proposal" for r in rows)
-    assert "EXTERNAL PR BODY" not in json.dumps(rows)
-    assert "Prefer local time" in storage.read_profile()
+    assert client.get("/api/dreaming/feedback", headers=master).status_code == 404
     before = storage.read_behavior()
-    evidence = [{k: r[k] for k in ("id", "source", "target", "action")} for r in rows]
     stages = []
 
     def complete(prompt, **kwargs):
-        assert "不得调用工具" in prompt[0]["content"]
         assert kwargs["structured"] is True
         data = json.loads(prompt[-1]["content"])
-        assert data["explicit_user_feedback"] == evidence
+        assert "explicit_user_feedback" not in data
         assert "EXTERNAL PR BODY" not in json.dumps(data)
         if "memory" in data:
             stages.append("memory")
@@ -645,38 +625,14 @@ def test_proposal_feedback_api_and_prompt_isolation(batch_a_home, monkeypatch):
     assert dreaming.meta()["pending_proposals"] == []
 
 
-def test_legacy_chat_feedback_is_excluded_from_proposal_reads(batch_a_home):
+def test_legacy_feedback_is_preserved_but_not_a_signal(batch_a_home):
     with storage.database() as db:
-        db.execute("DROP TABLE user_feedback")
-        db.execute(
-            """CREATE TABLE user_feedback(
-                id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL,
-                target TEXT NOT NULL, action TEXT NOT NULL,
-                correction TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)"""
-        )
-        user_feedback.record_proposal(db, "old-proposal", "accept")
-        db.execute(
-            """INSERT INTO user_feedback(source,target,action,correction,created_at)
-               VALUES('main_chat','1','correction','private old text',?)""",
-            (NOW.isoformat(),),
-        )
+        before = dreaming_schedule.watermarks(db, [])
+        db.execute("INSERT INTO user_feedback(source,target,action,created_at) VALUES ('dreaming_proposal','legacy','accepted',?)", (NOW.isoformat(),))
     storage.init()
-
-    client = TestClient(web.app)
-    rows = client.get(
-        "/api/dreaming/feedback", headers={"Authorization": "Bearer batch-test-master"}
-    ).json()
-    assert [r["target"] for r in rows] == ["old-proposal"]
-    assert user_feedback.evidence() == [
-        {"id": 1, "source": "dreaming_proposal", "target": "old-proposal", "action": "accepted"}
-    ]
     with storage.database() as db:
-        assert dreaming_schedule.watermarks(db, [])["user_feedback"] == 1
-        user_feedback.record_proposal(db, "new-proposal", "ignore")
-        assert dreaming_schedule.watermarks(db, [])["user_feedback"] == 3
-        assert db.execute("SELECT correction FROM user_feedback WHERE id=2").fetchone()[0] == (
-            "private old text"
-        )
+        assert dreaming_schedule.watermarks(db, []) == before
+        assert db.execute("SELECT target FROM user_feedback").fetchone()[0] == "legacy"
 
 
 def test_pending_legacy_correction_can_still_be_accepted(memory_trust_home):
@@ -695,9 +651,6 @@ def test_pending_legacy_correction_can_still_be_accepted(memory_trust_home):
     assert storage.read_behavior().endswith(
         "- Use metric units for future measurements\n"
     )
-    assert user_feedback.evidence() == [
-        {"id": 1, "source": "dreaming_proposal", "target": "legacy", "action": "accepted"}
-    ]
 
 
 def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch):
@@ -757,7 +710,7 @@ def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch):
     ]
 
 
-def test_real_pipeline_publishes_attention_and_audit_to_next_morning(
+def test_diagnostics_do_not_leak_into_report_or_next_morning(
     memory_trust_home, monkeypatch
 ):
     monkeypatch.setattr(aux_llm, "routes", lambda: [])
@@ -771,17 +724,13 @@ def test_real_pipeline_publishes_attention_and_audit_to_next_morning(
     start = NOW.replace(hour=23)
     result = routines.run(sid, now=start)
     report = dreaming.recent_reports(storage.MEM / "dreams", start)[0]["report"]
-    assert (
-        report["wiki_audit"]["documents"] == 0 and report["attention"][0]["errors"] == 2
-    )
-    assert "CRITICAL 1" in dreaming.render_dream_markdown(report)
-    assert "CRITICAL 1" not in result["result"]
+    assert "wiki_audit" not in report and "attention" not in report
+    assert "CRITICAL" not in result["result"]
     tomorrow = start + timedelta(hours=10)
     with storage.database() as db:
         card = dreaming.morning_message(db, tomorrow)
     kinds = {section["kind"]: section for section in card["sections"]}
-    assert kinds["wiki_audit"]["audit"] == report["wiki_audit"]
-    assert kinds["dream_attention"]["items"] == report["attention"]
+    assert "wiki_audit" not in kinds and "dream_attention" not in kinds
 
 
 def test_retry_that_started_in_window_can_publish_after_expiry(
@@ -813,10 +762,10 @@ def test_retry_that_started_in_window_can_publish_after_expiry(
 def test_wiki_changes_during_run_are_not_consumed(memory_trust_home, monkeypatch):
     monkeypatch.setattr(aux_llm, "routes", lambda: [])
     sid = schedule_id()
-    original = wiki_archive.maintain
+    original = routines._curate
 
-    def concurrent_edit(now):
-        audit = original(now)
+    def concurrent_edit(now, scope):
+        audit = original(now, scope)
         with storage.database() as db:
             db.execute(
                 "INSERT INTO wiki_mirror_revisions(created_at) VALUES(?)",
@@ -824,9 +773,9 @@ def test_wiki_changes_during_run_are_not_consumed(memory_trust_home, monkeypatch
             )
         return audit
 
-    monkeypatch.setattr(wiki_archive, "maintain", concurrent_edit)
+    monkeypatch.setattr(routines, "_curate", concurrent_edit)
     routines.run(sid, now=NOW)
-    monkeypatch.setattr(wiki_archive, "maintain", original)
+    monkeypatch.setattr(routines, "_curate", original)
     next_run = routines.run(sid, now=NOW + timedelta(days=1))
     assert next_run["dreaming"]["last_status"] == "done"
     assert routines.run(sid, now=NOW + timedelta(days=2))["status"] == "skipped"

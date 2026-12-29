@@ -310,8 +310,8 @@ class ChatScheduler:
             for item in db.execute(
                 "SELECT name,mime,file_path,data FROM attachments WHERE message_id=? ORDER BY id", (mid,)
             ):
-                if item["mime"].startswith("image/") and item["data"]:
-                    images.append((item["mime"], bytes(item["data"])))
+                if item["mime"].startswith("image/") and (data := storage.read_attachment(item)):
+                    images.append((item["mime"], data))
                     if item["file_path"] and (hint := image_fallback_hint(item["name"] or "", item["file_path"])):
                         image_hints.append(hint)
                 elif item["file_path"]:
