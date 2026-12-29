@@ -102,7 +102,7 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, 
             receipt = result.structuredContent
             assert receipt == {
                 "ok": True, "delivered": True, "has_options": True, "body_chars": len(body),
-                "instruction": "正文和选项已保存到本轮聊天，可结束本轮；不要重复输出。",
+                "instruction": "正文和选项已保存到本轮聊天。请用一句非空短句确认交付，不要重复正文或选项，也不要代替用户选择。",
             }
             (text,) = result.content
             assert json.loads(text.text) == receipt

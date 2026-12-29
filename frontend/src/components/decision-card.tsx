@@ -79,6 +79,7 @@ export type DecisionData = {
   card_id?: string;
   state_version?: number;
   preference_conflict?: string;
+  preference_write?: { tool: string; action: string; content: string; replacement?: string };
   title: string;
   allow_custom?: boolean;
   allow_delegate?: boolean;
@@ -429,7 +430,9 @@ export function DecisionCard<Id extends number | string>({
       <div className="dc-head">
         <div className="dc-head-title">
           <ListChecks aria-hidden="true" />
-          <span>{(!isMulti && singleQ.prompt) || decision.title || tr("请确认")}</span>
+          <span className={decision.preference_write ? "dc-exact-preference" : undefined}>
+            {(!isMulti && singleQ.prompt) || decision.title || tr("请确认")}
+          </span>
         </div>
         {(!inbox || submitting || isMulti) && statusPill}
         {closed && (

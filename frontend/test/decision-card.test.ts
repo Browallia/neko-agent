@@ -81,6 +81,22 @@ const scope: DecisionQuestion = {
   ],
 };
 
+test("exact preference entries are visible as inert text in the inbox too", () => {
+  const entry = "`literal` <tag> " + "完整文本".repeat(90);
+  const html = renderToStaticMarkup(createElement(DecisionCard, {
+    turnId: 42,
+    inbox: true,
+    decision: {
+      title: "请确认", status: "pending", preference_conflict: "简述",
+      preference_write: { tool: "manage_behavior", action: "add", content: entry },
+      questions: [{ ...scope, prompt: `拟新增交互行为规则：\n${entry}` }],
+    },
+  }));
+  assert.match(html, /class="dc-exact-preference"/);
+  assert.ok(html.includes("\n" + entry.replace("<tag>", "&lt;tag&gt;")));
+  assert.doesNotMatch(html, /<tag>|<code>|简述/);
+});
+
 test("a single question uses compact choices and keeps recommendation and custom reply", () => {
   function render(questions: DecisionQuestion[], deep_link?: string) {
     return renderToStaticMarkup(createElement(DecisionCard, {

@@ -189,11 +189,14 @@ def normalize_decision(
     if not isinstance(args, dict):
         raise ValueError("选项卡参数必须是对象")
 
-    from backend.agent import proposals
+    from backend.agent import preference_writes, proposals
 
     metadata = proposals.metadata(args)
-    if "preference_conflict" in args:
-        conflict = _clean_text(args["preference_conflict"], MAX_PROMPT_LEN)
+    if "preference_conflict" in args or "preference_write" in args:
+        change = preference_writes.proposal(args["preference_write"]) if "preference_write" in args else None
+        conflict = _clean_text(args.get("preference_conflict"), MAX_PROMPT_LEN)
+        if change and not conflict:
+            conflict = "确认长期偏好变更"
         if not conflict:
             raise ValueError("请说明原偏好和本次要求的差异")
         card, _ = normalize_decision(
@@ -223,6 +226,11 @@ def normalize_decision(
         )
         card.update(metadata)
         card["preference_conflict"] = conflict
+        if change:
+            card["preference_write"] = change
+            # Approval must show what will actually be written, even in the
+            # pending inbox where the model's accompanying prose is absent.
+            card["questions"][0]["prompt"] = preference_writes.preview(change)
         return card, "请先选择如何处理这次冲突。"
 
     body = _clean_multiline(args.get("body") or "", MAX_BODY_LEN)
@@ -556,8 +564,11 @@ def preference_choice(source):
     card = source.get("decision") or {}
     if not card.get("preference_conflict") or card.get("status") != "resolved":
         return None
-    answer = card["resolution"]["answers"][0]
-    return {
+    answers = (card.get("resolution") or {}).get("answers") or []
+    if not answers:
+        return None
+    answer = answers[0]
+    choice = {
         "choice": answer["option_id"] or "custom",
         "answer": answer["custom_text"] or answer["label"],
         "conflict": card["preference_conflict"],
@@ -565,6 +576,9 @@ def preference_choice(source):
         "quote": source.get("quoted_text"),
         "source_id": source["id"],
     }
+    if "preference_write" in card:
+        choice["write"] = card["preference_write"]
+    return choice
 
 
 def format_context_hint(decision: dict[str, Any] | None) -> str:

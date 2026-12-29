@@ -239,10 +239,15 @@ def test_native_core_catalog_is_fixed_across_unrelated_tool_intents(memory_trust
     assert {"list_subtasks", "search_memory", "read_wiki"} <= names
     assert ("get_subtask_result" in names) is has_task
     assert len(first) == (11 if has_task else 10)
-    assert len(encode(first)) < (8300 if has_task else 8100)
     card = next(tool for tool in first if tool["name"] == "present_options")
-    assert len(encode(card)) < 3400
     fields = card["inputSchema"]["properties"]
+    # Budget the new, single exact-write field separately; do not relax
+    # the existing baseline for other tools or unrelated card fields.
+    exact_write = fields.pop("preference_write")
+    assert len(encode(exact_write)) < 420
+    assert set(exact_write["required"]) == {"tool", "action", "content"}
+    assert len(encode(first)) < (8300 if has_task else 8100)
+    assert len(encode(card)) < 3400
     assert {"body", "questions", "options", "preference_conflict", "selection_mode"} <= fields.keys()
     assert fields["questions"]["items"]["properties"]["options"] == fields["options"]
 

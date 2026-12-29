@@ -2,7 +2,7 @@
 
 import os
 
-from backend.agent import checks, preferences, proposals
+from backend.agent import checks, preference_writes, preferences, proposals
 from backend.knowledge import echoes, wiki
 
 _DECISION_DETAIL_DISPLAY = {"type": "string", "enum": ["collapsed", "inline"]}
@@ -396,8 +396,9 @@ TOOLS = [
                     **proposals.SCHEMA,
                     "preference_conflict": {
                         "type": "string",
-                        "description": "Brief difference; no private details",
+                        "description": "Brief difference; for behavior/profile edits, supply preference_write separately",
                     },
+                    "preference_write": preference_writes.SCHEMA,
                     "title": {
                         "type": "string",
                         "description": "Max 24 chars",

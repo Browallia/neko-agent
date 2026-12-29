@@ -621,6 +621,64 @@ def test_confirmed_route_is_limited_to_the_route_on_the_card(
     assert tools.execute_tool("manage_routing_rule", {**route, "key": "code"}, ctx)[0]
 
 
+def test_tainted_native_chat_confirms_exact_visible_write_not_summary(memory_trust_home):
+    first = message("检查上一份任务报告")
+    source = message("这种情况记得提醒我以后在开发的时候先提醒我")
+    active = message("选择：更新长期偏好")
+    storage.bind_native_session_turn("codex", "thread", first, resuming=False)
+    storage.mark_turn_tainted(first, "system:subtask_result")
+    storage.bind_native_session_turn("codex", "thread", source, resuming=True)
+    storage.bind_native_session_turn("codex", "thread", active, resuming=True)
+    before = storage.read_behavior()
+    entry = "开发前检查未合并改动，并先提醒和确认处理方式。包含：" + "未提交、分支分叉或落后远端；" * 20
+    args = {"action": "add", "content": entry}
+    ok, denied, *_ = tools.execute_tool("manage_behavior", args, {"id": source})
+    assert not ok and denied["blocked_by"] == "untrusted_source_guard"
+    assert storage.read_behavior() == before
+    summary = "开发前提醒未合入代码"
+    for typed in (False, True):
+        card, _ = decisions.normalize_decision({
+            "preference_conflict": summary,
+            "body": f"> {entry}",
+            **({"preference_write": denied["preference_write"]} if typed else {}),
+        })
+        assert card["questions"][0]["prompt"].endswith(entry if typed else summary)
+        card = decisions.validate_and_resolve(card, {"mode": "option", "answers": [{"option_id": "remember"}]},
+                                              reply_message_id=active, resolved_at="2026-01-01")
+        with storage.database() as db:
+            db.execute("UPDATE messages SET decision=? WHERE id=?", (json.dumps(card), source))
+            choice = decisions.preference_choice(storage.fetch_turn(db, source))
+        ctx = {"id": active, "_preference_choice": choice}
+        for tool, candidate in (
+            ("manage_behavior", {**args, "content": summary}),
+            ("manage_profile", {**args, "scope": "behavior"}),
+            ("manage_behavior", {**args, "content": entry + "另行修改发布权限"}),
+            ("manage_behavior", {**args, "action": "remove"}),
+        ):
+            if not typed:
+                continue
+            success, error, *_ = tools.execute_tool(tool, candidate, ctx)
+            assert not success and "用户确认的内容不一致" in error["error"]
+        success, error, *_ = tools.execute_tool("manage_behavior", {**args, "content": "  - " + entry + " "}, ctx)
+        assert success is typed, error
+        if not typed:
+            assert "用户确认的内容不一致" in error["error"]
+            assert storage.read_behavior() == before
+    assert storage.read_behavior() == before + f"- {entry}\n"
+    with storage.database() as db:
+        assert storage.turn_taint_sources(db, active) == ("session:prior_taint",)
+
+
+def test_structured_replacement_card_validates_complete_unambiguous_entries():
+    write = {"tool": "manage_behavior", "action": "replace", "content": "旧条目", "replacement": "新条目"}
+    card, _ = decisions.normalize_decision({"preference_write": write})
+    assert card["preference_write"] == write
+    assert card["questions"][0]["prompt"].splitlines() == ["拟替换交互行为规则", "原条目：旧条目", "新条目：新条目"]
+    for invalid in ("行一\n行二", "长" * 1201, "改\u202e动", "- - 原条目"):
+        with pytest.raises(ValueError):
+            decisions.normalize_decision({"preference_write": {**write, "replacement": invalid}})
+
+
 @pytest.mark.parametrize(
     ("proposal", "action", "replacement", "allowed"),
     [

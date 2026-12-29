@@ -3849,6 +3849,7 @@ svg.lucide.mp-acc-chevron {
 .dc-head { margin-bottom: 14px; flex-wrap: wrap; }
 .dc-head-title { flex: 1 1 140px; font-size: 15px; font-weight: 620; color: var(--text-primary); }
 .dc-head-title svg.lucide { color: var(--accent-primary); flex: none; }
+.dc-exact-preference { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .dc-status { gap: 4px; font: 550 12px/1.5 var(--font-sans); color: var(--text-secondary); }
 .dc-status svg.lucide { width: 14px; height: 14px; }
 .dc-status.pending::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--reserve); }

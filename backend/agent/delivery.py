@@ -66,7 +66,7 @@ def deliver(mid, card, body, *, write_event=None, recovered=False):
     if card:
         telemetry.record_event("card_recovered" if recovered else "card_delivered")
     return {"ok": True, "delivered": True, "has_options": bool(card), "body_chars": len(body),
-            "instruction": "正文和选项已保存到本轮聊天，可结束本轮；不要重复输出。"}
+            "instruction": "正文和选项已保存到本轮聊天。请用一句非空短句确认交付，不要重复正文或选项，也不要代替用户选择。"}
 
 
 def valid_card(card):

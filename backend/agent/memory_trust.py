@@ -3,7 +3,7 @@
 import re
 import unicodedata
 
-from backend.agent import delivery, preferences
+from backend.agent import delivery, preference_writes, preferences
 from backend.core import retrieval, storage
 
 _INJECTION = re.compile(
@@ -74,11 +74,20 @@ _REVOCATION = re.compile(
 
 
 class Blocked(ValueError):
-    def __init__(self, reason):
+    def __init__(self, reason, *, proposal=None, mismatch=False):
         self.reason = reason
-        super().__init__(
-            "未写入长期偏好：当前来源不能自动写入。请用 present_options 明示拟修改的完整条目，通过 preference_conflict 交由用户选择是否记住。"
-        )
+        self.proposal = proposal
+        if mismatch:
+            text = "未写入长期偏好：提交的变更与用户确认的内容不一致。只能重试用户实际确认的操作和完整条目。"
+        elif reason == "non_user_turn":
+            text = "未写入长期偏好：后台或系统消息不能授权此操作。"
+        elif reason == "injection_pattern":
+            text = "未写入长期偏好：条目含用户未直接提供的高风险指令。"
+        elif proposal:
+            text = "未写入长期偏好：当前上下文包含不可信来源。请把返回的 preference_write 原样传给 present_options，让用户确认完整变更。"
+        else:
+            text = "未写入长期偏好：当前上下文包含不可信来源。请用 present_options 在 preference_conflict 中展示完整操作及条目，交由用户确认。"
+        super().__init__(text)
 
 
 def clean_utterance(text, *, strip_quotes=True):
@@ -357,6 +366,16 @@ def _confirmed(db, turn, name, args, targets):
         if not _AFFIRMATIVE.fullmatch(_normalize(answer).rstrip("。. !")):
             # A custom instruction carries only the authority of its own words.
             return _write_matches(answer, name, args, targets)
+    if "write" in verified:
+        try:
+            change = preference_writes.proposal(verified["write"])
+        except ValueError:
+            return False
+        questions = card.get("questions") or []
+        return bool(
+            questions and questions[0].get("prompt") == preference_writes.preview(change)
+            and preference_writes.from_tool(name, args) == change
+        )
     return _write_matches(
         _card_proposal(verified["conflict"]), name, args, targets, confirmed=True
     )
@@ -408,16 +427,16 @@ def guard(db, name, args, turn):
         ):
             raise Blocked("injection_pattern")
     choice = turn.get("_preference_choice") or {}
-    sources = storage.turn_taint_sources(db, *ids, choice.get("source_id"))
     if choice.get("choice") in ("remember", "custom"):
         if _confirmed(db, {**turn, "id": mid}, name, args, targets):
             return mid
-        raise Blocked("untrusted_source_guard")
+        raise Blocked("untrusted_source_guard", mismatch=True)
+    sources = storage.turn_taint_sources(db, *ids, choice.get("source_id"))
     if sources:
         if original and _write_matches(original["content"], name, args, targets):
             storage.mark_turn_tainted(turn_id, "preference:user_anchored", db=db)
             return mid
-        raise Blocked("untrusted_source_guard")
+        raise Blocked("untrusted_source_guard", proposal=preference_writes.from_tool(name, args))
     return mid
 
 

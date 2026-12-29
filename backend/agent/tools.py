@@ -1213,7 +1213,8 @@ def execute_tool(
         )
     except memory_trust.Blocked as exc:
         return False, {"ok": False, "error": str(exc), "blocked_by": exc.reason,
-                       "confirmation_tool": "present_options"}, str(exc), None
+                       "confirmation_tool": "present_options",
+                       **({"preference_write": exc.proposal} if exc.proposal else {})}, str(exc), None
     except HTTPException as exc:
         return (
             False,
