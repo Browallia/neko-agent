@@ -65,8 +65,10 @@ try {
     foreach ($attempt in 1..2) {
         & $installer -Manager startup-task @options -TaskName $taskName -Apply
         [xml]$task = Export-ScheduledTask -TaskName $taskName
-        if (-not $task.Task.Triggers.BootTrigger -or $task.Task.Settings.RestartOnFailure.Count -ne 255) {
-            throw "Task registration $attempt failed validation."
+        $restartNode = $task.SelectSingleNode('//*[local-name()="RestartOnFailure"]/*[local-name()="Count"]')
+        $restartCount = if ($restartNode) { $restartNode.InnerText } else { '' }
+        if (-not $task.Task.Triggers.BootTrigger -or $restartCount -ne '255') {
+            throw "Task registration $attempt failed validation (BootTrigger=$([bool]$task.Task.Triggers.BootTrigger), RestartCount='$restartCount')."
         }
     }
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false

@@ -80,8 +80,8 @@ jobs:
         run: .\scripts\windows\smoke-service.ps1
 
   macos-smoke:
-    runs-on: macos-14
-    timeout-minutes: 20
+    runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
