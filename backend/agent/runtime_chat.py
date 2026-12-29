@@ -50,10 +50,9 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
             import tempfile
 
             with tempfile.TemporaryDirectory(prefix="event-") as cwd:
-                event_ctx = mcp_turn_ctx if allow_tools and (mcp_turn_ctx or {}).get("event_tools") else None
                 yield from cli_chat.stream(
-                    provider, model, messages, tools if event_ctx else None, effort,
-                    allow_tools=False, isolated_cwd=cwd, mcp_turn_ctx=event_ctx,
+                    provider, model, messages, None, effort,
+                    allow_tools=False, isolated_cwd=cwd,
                     **({"metered_request": reserve_bridge} if metered else {}),
                 )
             return

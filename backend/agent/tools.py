@@ -396,12 +396,9 @@ def execute_tool(
     )
 
     if turn.get("_plugin_event"):
-        from backend.core.event_analysis import allows
-
-        if not allows(name, args):
-            with storage.database() as db:
-                error = i18n.ui_text(db, "chat.event_read_only")
-            return False, {"ok": False, "error": error, "safety_denied": True}, error, None
+        with storage.database() as db:
+            error = i18n.ui_text(db, "chat.event_read_only")
+        return False, {"ok": False, "error": error, "safety_denied": True}, error, None
     service = plugins.host()
     binding = service.binding(name) if service else None
     caller = bound_safety_context()
@@ -776,7 +773,6 @@ def execute_tool(
                     depends_on=depends_on,
                     on_dep_fail=on_dep_fail,
                     dependency_mode=args.get("dependency_mode"),
-                    _event_ref=args.get("event_ref") if turn.get("_plugin_event") else None,
                 )
             payload = {
                 "ok": True,

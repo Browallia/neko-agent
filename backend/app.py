@@ -1666,8 +1666,6 @@ def generate_events(turn, cloud, provider, *, images=()):
                 report_path = None
                 report_chars = None
         context_kind = "plugin_event" if turn.get("_plugin_event") else "chat"
-        if context_kind == "plugin_event" and completed and not decision_card and answer.strip() == event_analysis.SILENT:
-            answer, context_kind = "", "silent_event"
         if answer and not streamed_live:
             yield {"delta": answer}
         elif streamed_tail:
@@ -1782,11 +1780,9 @@ def start_plugin_chat(app, lock, scheduler, turn, prompt, review_only):
         cloud = available_chat_model(turn, meta.provider)
         if cloud is None or not event_analysis.prepare(turn, prompt, meta.provider, meta.model):
             return
-        if not review_only:
-            yield from generate_events(turn, cloud, meta.provider)
-            return
         try:
-            yield from event_analysis.review_excerpts(turn, prompt, meta)
+            analyze = event_analysis.review_excerpts if review_only else event_analysis.triage
+            yield from analyze(turn, prompt, meta)
         except Exception as exc:
             key = "chat.analysis_incomplete" if isinstance(exc, budget_guard.BudgetExceeded) else "chat.review_failed"
             with database() as db:

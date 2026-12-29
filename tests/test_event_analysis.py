@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend import app as web
-from backend.core import attention, config, event_analysis, storage, telemetry
+from backend.core import attention, config, event_analysis, storage
 from backend.plugins import manager
 
 
@@ -26,9 +26,12 @@ def source(tmp_path, monkeypatch):
     gen = SimpleNamespace(current=lambda: True, permissions=permissions, loading=False)
     instance = SimpleNamespace(ctx=SimpleNamespace())
     pkg = SimpleNamespace(instance=instance, generation=gen, enabled=True, broken=False, failures=0,
-                          missing=lambda: False, manifest={"permissions": list(permissions)})
+                          missing=lambda: False, official=False, fingerprint="verified", manifest={"permissions": list(permissions)})
     host = SimpleNamespace(packages={"mail": pkg}, get=lambda key: pkg, skills=lambda: {}, binding=lambda name: None)
     monkeypatch.setattr(manager, "host", lambda: host)
+    with storage.database() as db:
+        db.execute("INSERT INTO plugins(id,enabled,approved_digest) VALUES('mail',1,'verified')")
+        db.execute("INSERT INTO plugin_grants VALUES('mail',?)", (json.dumps(list(permissions)),))
     return pkg
 
 
@@ -65,7 +68,7 @@ def configure(monkeypatch, stream):
     monkeypatch.setattr(agent.runtime_chat, "stream_round", stream)
 
 
-@pytest.mark.parametrize("outcome", ["quiet", "dispatch", "decision"])
+@pytest.mark.parametrize("outcome", ["quiet", "dispatch", "decision", "notify"])
 def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome):
     calls = []
     results = []
@@ -73,33 +76,17 @@ def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome)
     app = SimpleNamespace(state=SimpleNamespace())
 
     def stream(provider, model, messages, tools, *args, **kwargs):
-        calls.append({item["function"]["name"] for item in tools})
-        for item in tools:
-            if item["function"]["name"] == "dispatch_subtask":
-                params = item["function"]["parameters"]
-                assert "task_mode" in params["required"]
-                assert params["properties"]["task_mode"]["enum"] == ["review", "research"]
-                assert "workdir" not in params["properties"]
-        assert kwargs["budget_pipeline"] and "青桐" in str(messages)
+        calls.append(provider)
+        assert tools is None and kwargs["isolated"] and not kwargs["allow_tools"]
+        assert kwargs["budget_pipeline"] == "chain:2"
         assert "本月邮件" in str(messages) and secret not in str(messages)
         assert str(messages).count("</events>") == 1
-        if messages[-1]["role"] == "tool":
-            results.append(json.loads(messages[-1]["content"]))
-        if len(calls) == 1:
-            name, params = "list_subtasks", {}
-        elif len(calls) == 2 and outcome == "dispatch":
-            name = "dispatch_subtask"
-            params = dict(title="核验青桐", prompt="检查青桐的反馈", target_provider="deepseek", task_mode="review")
-        elif len(calls) == 2 and outcome == "decision":
-            name = "present_options"
-            params = dict(title="交付安排", question="预算和日期优先保留哪个？", options=["预算", "日期"])
-        else:
-            answer = {"quiet": "NO_REPLY", "dispatch": "已安排青桐核验。", "decision": "请决定交付安排。"}[outcome]
-            yield {"round_end": dict(content=answer, tool_calls=[])}
-            return
-        yield {"round_end": {"content": "", "tool_calls": [
-            {"id": name, "function": dict(name=name, arguments=json.dumps(params))}
-        ]}}
+        assert "请持续跟进青桐" not in str(messages)  # unrelated private chat
+        payload = {"quiet": {"decision": "silent"},
+                   "dispatch": {"decision": "dispatch", "prompt": "检查邮件", "title": "核验", "task_mode": "review"},
+                   "decision": {"decision": "options", "question": "预算和日期优先保留哪个？", "options": ["预算", "日期"]},
+                   "notify": {"decision": "notify", "text": "交付日期已确认。"}}[outcome]
+        yield {"round_end": {"content": json.dumps(payload)}}
 
     configure(monkeypatch, stream)
     with storage.database() as db:
@@ -115,9 +102,7 @@ def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome)
         await drain(app)
         assert box.analyze("mail-1", **args)
         assert not event_analysis.has_ready()
-        assert calls and {"list_subtasks", "dispatch_subtask", "present_options"} <= calls[0]
-        assert all(names <= event_analysis.EVENT_TOOLS for names in calls)
-        assert results and results[0]["ok"], results
+        assert calls == ["deepseek"]
         with storage.database() as db:
             row = db.execute("SELECT * FROM attention_items").fetchone()
             assert row["status"] == "resolved" and secret not in row["payload_json"]
@@ -140,7 +125,8 @@ def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome)
                 assert task and task["status"] == "queued", results
                 assert task["dispatch_key"].startswith(f"event:{mid}:")
                 assert task["pipeline_key"] == f"chain:{mid}"
-                assert {"role": "assistant", "content": "已安排青桐核验。"} in context
+            if outcome == "notify":
+                assert message["reply"] == "交付日期已确认。"
     asyncio.run(run())
 
 
@@ -212,24 +198,21 @@ def test_event_hands_off_to_user_while_dispatched_work_is_running(source, monkey
     def stream(provider, model, messages, tools, *args, **kw):
         rounds.append((messages[-1]["content"], get_safety_context().user_message_id))
         if len(rounds) == 1:
-            params = dict(prompt="检查邮件反馈", title="核验", target_provider="deepseek", task_mode="review")
-            yield {"round_end": {"content": "", "tool_calls": [
-                {"id": "dispatch", "function": dict(name="dispatch_subtask", arguments=json.dumps(params))}
-            ]}}
+            yield {"round_end": {"content": json.dumps(dict(decision="dispatch", prompt="检查邮件反馈", title="核验", task_mode="review"))}}
         else:
             yield {"round_end": {"content": "先处理新消息", "tool_calls": []}}
 
-    original = web.agent.execute_tool
+    original = event_analysis.apply_decision
 
     def dispatch(*args, **kwargs):
         result = original(*args, **kwargs)
-        assert result[0] and release.wait(8)
+        assert result["delta"] and release.wait(8)
         return result
 
     configure(monkeypatch, stream)
     organized = []
     monkeypatch.setattr(chat.organizer, "submit", lambda turn: organized.append(turn["id"]))
-    monkeypatch.setattr(web.agent, "execute_tool", dispatch)
+    monkeypatch.setattr(event_analysis, "apply_decision", dispatch)
     monkeypatch.setattr(subtasks, "_run_and_guard", member)
 
     async def run():
@@ -257,9 +240,8 @@ def test_event_hands_off_to_user_while_dispatched_work_is_running(source, monkey
                     if event["type"] == "chat_done" and event["id"] == mid:
                         break
             assert rounds[0][1] is None
-            assert rounds[1][1] is None
             assert mid - 2 not in organized
-            assert rounds[2:] == [("先看日程", mid - 1), ("再看待办", mid)], rounds
+            assert rounds[1:] == [("先看日程", mid - 1), ("再看待办", mid)], rounds
             with storage.database() as db:
                 rows = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
                 assert [r["steer_status"] for r in rows] == ["done", "done", "done"]
@@ -511,14 +493,8 @@ def test_event_worker_does_not_inherit_full_access(source, monkeypatch):
 def test_event_mcp_catalog_and_dispatch_are_closed(source, monkeypatch):
     from backend.runtime import app_mcp
 
-    ctx = {"event_tools": sorted(event_analysis.EVENT_TOOLS | {"invoke_app_tool", "search_tools", "read_skill"}),
-           "turn": {"id": 42, "_plugin_event": True, "_known_tasks": [3]}}
-    tools = {tool.name: tool.inputSchema for tool in app_mcp.list_mcp_tools(ctx)}
-    assert tools.keys() == event_analysis.EVENT_TOOLS
-    dispatch = tools["dispatch_subtask"]
-    assert dispatch["properties"]["task_mode"]["enum"] == ["review", "research"]
-    assert dispatch["additionalProperties"] is False and "workdir" not in dispatch["properties"]
-    assert "supersedes" not in tools["present_options"]["properties"]
+    ctx = {"turn": {"id": 42, "_plugin_event": True}}
+    assert app_mcp.list_mcp_tools(ctx) == []
 
     calls = []
 
@@ -533,8 +509,7 @@ def test_event_mcp_catalog_and_dispatch_are_closed(source, monkeypatch):
                        ("present_options", {"supersedes": "existing-card"})]:
         assert not app_mcp.execute_mcp_call(name, args, ctx)["ok"]
     assert not calls
-    assert app_mcp.execute_mcp_call("dispatch_subtask", {"task_mode": "review", "prompt": "review"}, ctx)["ok"]
-    assert calls[0]["operation"] == "main_task" and calls[0]["known_tasks"] == [3]
+    assert not app_mcp.execute_mcp_call("dispatch_subtask", {"task_mode": "review", "prompt": "review"}, ctx)["ok"]
     assert "invoke_app_tool" in {tool.name for tool in app_mcp.list_mcp_tools({})}
     assert app_mcp.list_mcp_tools({"turn": {"_plugin_event": True}}) == []
 
@@ -544,7 +519,6 @@ async def test_main_task_rpc_uses_host_event_kind(source, monkeypatch):
     from fastapi import HTTPException
 
     from backend.api.plugins import internal_mcp
-    from backend.runtime import app_mcp
     from backend.safety.broker import get_approval_broker
     from backend.safety.policy import SafetyContext
 
@@ -556,7 +530,6 @@ async def test_main_task_rpc_uses_host_event_kind(source, monkeypatch):
     execution = SimpleNamespace(root_message_id=mid, reply_message_id=mid, safety=SafetyContext(scope_type="main_chat"),
                                 cancel_token=SimpleNamespace(is_cancelled=False))
     app = SimpleNamespace(state=SimpleNamespace(chat_execution=execution))
-    ctx = {"event_tools": sorted(event_analysis.EVENT_TOOLS), "turn": {"id": mid}}
 
     async def invoke(key, **overrides):
         async def body():
@@ -567,18 +540,11 @@ async def test_main_task_rpc_uses_host_event_kind(source, monkeypatch):
         ))
 
     normal_key = get_approval_broker().hook_secret
-    assert (await invoke(normal_key))["result"]["safety_denied"]
-    with app_mcp.scoped_grant(ctx, event=True) as grant:
-        assert (await invoke(grant))["result"]["safety_denied"]
-        assert (await invoke(grant, name="list_subtasks", arguments={}))["result"]["ok"]
-        for fields in ({"operation": "discover"}, {"operation": "invoke"}, {"name": "retry_subtask"},
-                       {"message_id": normal}):
-            with pytest.raises(HTTPException, match="403"):
-                await invoke(grant, **fields)
-        assert (await invoke(grant, name="present_options", arguments={"supersedes": "existing-card"},
-                             request_id="card"))["result"]["safety_denied"]
-    with pytest.raises(HTTPException, match="403"):
-        await invoke(grant)
+    for name in ("dispatch_subtask", "list_subtasks", "present_options"):
+        with pytest.raises(HTTPException, match="403"):
+            await invoke(normal_key, name=name)
+        with pytest.raises(HTTPException, match="403"):
+            await invoke("event:retired", name=name)
 
     received = []
 
@@ -592,45 +558,17 @@ async def test_main_task_rpc_uses_host_event_kind(source, monkeypatch):
     assert "_plugin_event" not in received[0]
 
 
-def test_event_cli_only_receives_revocable_grant(source, monkeypatch):
-    from pathlib import Path
-
-    from backend.agent import cli_chat, runtime_chat
-    from backend.runtime import app_mcp
-    from backend.runtime.adapters.base import RuntimeEvent
-    from backend.safety.broker import get_approval_broker
-
-    observed = []
-
-    async def stream(turn, cancel):
-        assert turn.isolated_auxiliary and turn.auxiliary and not turn.main_session
-        assert turn.sandbox == "read-only" and not turn.allow_native_tools and not turn.web_mcp
-        assert not turn.session_id and not turn.trust_turn_id
-        assert "search_tools" not in turn.system_prompt
-        path = Path(turn.safety_secret_file)
-        info = await asyncio.to_thread(path.stat)
-        assert path.parent == Path(turn.workdir) and info.st_mode & 0o777 == 0o600
-        key = await asyncio.to_thread(path.read_text)
-        assert key.startswith("event:") and key != get_approval_broker().hook_secret
-        assert app_mcp.lookup_grant(key)[0]["turn"]["id"] == 1
-        ctx = json.loads(await asyncio.to_thread(Path(turn.app_mcp_context).read_text))
-        assert {tool.name for tool in app_mcp.list_mcp_tools(ctx)} == event_analysis.EVENT_TOOLS
-        observed.append((path, key))
-        yield RuntimeEvent("session", "ephemeral")
-        yield RuntimeEvent("delta", "NO_REPLY")
-        yield RuntimeEvent("done", None)
-
-    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: SimpleNamespace(stream=stream, supports_mcp=True))
-    for name in ("_load_native_session_meta", "_save_native_session", "_invalidate_native_session"):
-        monkeypatch.setattr(cli_chat, name, lambda *a, **kw: pytest.fail("shared native state"))
-    state = {"session_id": "main"}
-    result = list(runtime_chat.stream_round(
-        "codex", "test", [{"role": "user", "content": "facts"}], [], isolated=True, session_state=state,
-        mcp_turn_ctx={"event_tools": sorted(event_analysis.EVENT_TOOLS), "turn": {"id": 1, "_plugin_event": True}},
-    ))
-    (path, key), = observed
-    assert not path.parent.exists() and app_mcp.lookup_grant(key) is None
-    assert state == {"session_id": "main"} and result[-1]["round_end"]["content"] == "NO_REPLY"
+@pytest.mark.parametrize("fields", [
+    {"decision": "dispatch", "task_mode": "execute", "title": "t", "prompt": "p"},
+    {"decision": "dispatch", "task_mode": "review", "title": "t", "prompt": "p", "workdir": "/tmp"},
+    {"decision": "options", "options": ["a","b"], "question": "which?", "supersedes": 1},
+    {"decision": "options", "options": ["a",{"label":"b", "supersedes": "x"}], "question": "which?"},
+    {"decision": "notify", "text": "news", "tool": "manage_todo"},
+    {"decision": "silent", "prompt": "do work"},
+])
+def test_triage_schema_rejects_untrusted_commands(fields):
+    with pytest.raises(ValueError):
+        event_analysis.EventTriageDecision.model_validate(fields)
 
 
 @pytest.mark.anyio
@@ -707,119 +645,52 @@ async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, mo
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("action", ["dispatch", "decision", "delivery_failure"])
-async def test_cli_event_scheduler_delivers_tool_results(source, monkeypatch, action):
-    from pathlib import Path
+@pytest.mark.parametrize("provider", ["codex", "claude", "agy", "dsh", "openai-compatible"])
+async def test_forge_pr_batch_dispatches_one_read_only_review(source, monkeypatch, provider):
+    from backend.agent import runtime_chat
+    from backend.runtime import runners, subtasks
 
-    from backend.agent import cli_chat
-    from backend.api.plugins import internal_mcp
-    from backend.runtime import app_mcp, subtasks
-    from backend.runtime.adapters.base import RuntimeEvent
-
-    app = SimpleNamespace(state=SimpleNamespace())
-    main_loop = asyncio.get_running_loop()
-    monkeypatch.setattr(web, "selection", lambda: ("codex", "test"))
-    monkeypatch.setattr(web, "offline", lambda provider: False)
-    monkeypatch.setattr(web, "chat_meta", lambda provider: web.QueuedMeta(provider, "test", False, None))
-    monkeypatch.setattr(subtasks, "resolve_route", lambda *args, **kwargs: ("deepseek", "test", None))
-    monkeypatch.setattr(web.agent, "recover_decision", lambda *args, **kwargs: None)
-
-    if action == "delivery_failure":
-        from backend.agent import delivery
-
-        def fail_event(*args):
-            raise delivery.EventWriteError
-
-        monkeypatch.setattr(app_mcp, "_write_delivery_event", fail_event)
-
-    key = ""
-    calls = []
-    results = []
-    card_args = {
-        "body": "两项复审已准备就绪，等待确认范围。",
-        "title": "复审范围",
-        "question": "本轮复审哪一项？",
-        "options": ["两项都看", "只看第一项"],
-    }
-
-    def rpc(payload, **kwargs):
-        calls.append(payload["name"])
-
-        async def body():
-            return payload
-
-        request = SimpleNamespace(
-            app=app, client=SimpleNamespace(host="127.0.0.1"), headers={"x-pa-safety-secret": key}, json=body,
-        )
-        return asyncio.run_coroutine_threadsafe(internal_mcp(request), main_loop).result(timeout=4)
-
-    async def model(turn, cancel):
-        nonlocal key
-        assert "Review requested" in turn.user_text and "PR facts" in turn.user_text
-        assert turn.isolated_auxiliary and not turn.allow_native_tools and not turn.session_id
-        key = await asyncio.to_thread(Path(turn.safety_secret_file).read_text)
-        ctx = json.loads(await asyncio.to_thread(Path(turn.app_mcp_context).read_text))
-        if action == "dispatch":
-            args = {"task_mode": "review", "prompt": "Review changed files", "target_provider": "deepseek"}
-            result = await asyncio.to_thread(app_mcp.execute_mcp_call, "dispatch_subtask", args, ctx, request_id=1)
-            assert result["ok"], result
-            yield RuntimeEvent("delta", "NO_REPLY")
-        else:
-            for name, args in (
-                ("manage_behavior", {"action": "add", "content": "自动复审"}),
-                ("dispatch_subtask", {"task_mode": "execute", "prompt": "修改仓库"}),
-            ):
-                denied = await asyncio.to_thread(app_mcp.execute_mcp_call, name, args, ctx, request_id=1)
-                assert denied["ok"] is False
-            # The host uses the event file bound to its grant.
-            if action == "decision":
-                ctx.pop("events_file")
-            result = await asyncio.to_thread(app_mcp.execute_mcp_call, "present_options", card_args, ctx, request_id=3)
-            results.append(result)
-            yield RuntimeEvent("delta", "请确认本轮复审范围。")
-        yield RuntimeEvent("done", None)
-
-    monkeypatch.setattr(app_mcp, "_plugin_rpc", rpc)
-    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: SimpleNamespace(stream=model, supports_mcp=True))
-    box = inbox(source)
-    assert box.analyze("batch", revision=1, title="Review requested", summary="PR facts",
-                       facts={"context_refs": ["repo:1"]})
-    turn = await drain(app)
+    host = manager.host()
+    host.packages["forge-collab"] = source
     with storage.database() as db:
-        (message,) = db.execute("SELECT * FROM messages").fetchall()
-        assert db.execute("SELECT count(*) FROM messages WHERE NOT system_record").fetchone()[0] == 0
-        assert message["steer_status"] == "done"
-        if action == "dispatch":
-            (task,) = db.execute("SELECT * FROM subtasks").fetchall()
-            assert task["task_mode"] == "review" and task["dispatch_key"].startswith("event:")
-            assert db.execute("SELECT reference FROM event_context_selections WHERE subtask_id=?",
-                              (task["id"],)).fetchone()[0] == "repo:1"
-            assert message["id"] == task["message_id"] and message["context_kind"] == "silent_event"
-        else:
-            assert calls == ["present_options"]
-            assert not db.execute("SELECT 1 FROM subtasks").fetchone()
-            assert "plugin:mail" in storage.turn_taint_sources(db, message["id"])
-            assert message["context_kind"] == "plugin_event" and message["turn_outcome"] == "needs_decision"
-            (trace,) = json.loads(message["tool_calls"])
-            (result,) = results
-            stats = telemetry.event_summary(db)
-            assert trace["id"] == "3" and trace["name"] == "present_options"
-            if action == "delivery_failure":
-                assert result["ok"] is trace["ok"] is result["delivered"] is False
-                assert message["decision"] is None and turn["decision"] is None
-                assert stats["card_event_write_failed"] == stats["card_missing"] == 1
-                assert "card_delivered" not in stats
-                return
-            assert trace["ok"]
-            assert message["decision"], dict(reply=message["reply"], trace=trace)
-            card = json.loads(message["decision"])
-            assert card == turn["decision"] and card["status"] == "pending"
-            assert card["title"] == card_args["title"] and card["questions"][0]["prompt"] == card_args["question"]
-            assert [option["label"] for option in card["questions"][0]["options"]] == card_args["options"]
-            assert message["reply"] == card_args["body"] == turn["reply"]
-            assert stats["card_delivered"] == 1 and "card_missing" not in stats
-            assert result["ok"] and result["delivered"] and result["has_options"]
-    assert key and app_mcp.lookup_grant(key) is None
+        db.execute("INSERT INTO plugins(id,enabled,approved_digest) VALUES('forge-collab',1,'verified')")
+        db.execute("INSERT INTO plugin_grants SELECT 'forge-collab',surface FROM plugin_grants WHERE id='mail'")
+        old = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES ('','','now',0)").lastrowid
+        db.execute("INSERT INTO event_context_sources VALUES(?,'forge-collab','[]')", (old,))
+        for i in range(12):
+            db.execute("""INSERT INTO subtasks(message_id,title,prompt,status,created_at,target_provider,target_model)
+                VALUES(?,?, 'private detail', 'running',CURRENT_TIMESTAMP,'p','m')""", (old, f"review {i}"))
+    monkeypatch.setattr(web, "selection", lambda: (provider, "model"))
+    monkeypatch.setattr(web, "available_chat_model", lambda *_: True)
+    monkeypatch.setattr(web, "chat_meta", lambda p: web.QueuedMeta(p, "model", False, None))
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **k: (provider, "model", None))
+    calls = []
+    def infer(selected, model, messages, tools, **kw):
+        calls.append(selected)
+        assert selected == provider and tools is None and kw["isolated"] and not kw["allow_tools"]
+        assert "Review requested" in messages[-1]["content"] and "private detail" not in str(messages)
+        related = json.loads(messages[-1]["content"].split('<related_tasks untrusted="true">')[1].split('</related_tasks>')[0])
+        assert [r["title"] for r in related] == [f"review {i}" for i in range(11,1,-1)]
+        yield {"round_end": {"content": json.dumps({"decision":"dispatch", "title":"Review PR 17",
+            "prompt":"Check the proposed changes", "task_mode":"review", "event_ref":"pr:17"})}}
+    monkeypatch.setattr(runtime_chat, "stream_round", infer)
+    box = attention.AttentionInbox("forge-collab")
+    source.instance.ctx.attention = box
+    assert box.analyze("pr:17", revision=1, title="Review requested", summary="PR facts", facts={"context_refs":["pr:17"]})
+    turn = await drain(SimpleNamespace(state=SimpleNamespace()))
+    assert calls == [provider]
+    with storage.database() as db:
+        task = dict(db.execute("SELECT * FROM subtasks WHERE message_id=?", (turn["id"],)).fetchone())
+        assert task["task_mode"] == "review" and runners.subtask_sandbox(task) == "read-only"
+        assert task["pipeline_key"] == f"chain:{turn['id']}"
+        assert db.execute("SELECT reference FROM event_context_selections WHERE subtask_id=?", (task["id"],)).fetchone()[0] == "pr:17"
+    decision = dict(decision="dispatch", title="Review", prompt="Read", task_mode="review", event_ref="pr:99")
+    with pytest.raises(ValueError, match="event_ref"):
+        event_analysis.apply_decision(turn["id"], event_analysis.EventTriageDecision.model_validate(decision))
+    with storage.database() as db:
+        db.execute("UPDATE plugins SET enabled=0 WHERE id='forge-collab'")
+    with pytest.raises(ValueError, match="authorized"):
+        event_analysis.apply_decision(turn["id"], event_analysis.EventTriageDecision.model_validate({"decision":"silent"}))
 
 
 @pytest.mark.anyio
@@ -846,10 +717,6 @@ async def test_event_worker_closeout_cannot_import_host_artifacts(source, monkey
 
 @pytest.mark.parametrize("reference", [None, ""])
 def test_empty_event_ref_acts_like_an_omitted_reference(reference):
-    args = {"task_mode": "review", "prompt": "Review changes", "event_ref": reference}
-    assert event_analysis.allows("dispatch_subtask", args)
-    for invalid in (False, [], 0, "a" * 513):
-        assert not event_analysis.allows("dispatch_subtask", {**args, "event_ref": invalid})
     assert event_analysis.choose_reference({"refs_json": '["repo:1"]'}, reference) == "repo:1"
     assert event_analysis.choose_reference({"refs_json": '["repo:1", "repo:2"]'}, reference) is None
 

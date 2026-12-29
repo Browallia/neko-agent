@@ -45,8 +45,8 @@ _DISPATCH_PROCESS = uuid.uuid4().hex
 
 
 @contextmanager
-def scoped_grant(turn, lead=None, *, event=False):
-    key = ("event:" if event else "owner:" if lead else "worker:") + secrets.token_urlsafe(32)
+def scoped_grant(turn, lead=None):
+    key = ("owner:" if lead else "worker:") + secrets.token_urlsafe(32)
     _grants[key] = (turn, lead)
     try:
         yield key
@@ -188,8 +188,8 @@ def _load_context() -> dict[str, Any]:
         data = json.loads(Path(ctx_path).read_text(encoding="utf-8"))
         if isinstance(data, dict):
             key = _safety_secret()
-            if key.startswith("event:") != ("event_tools" in data):
-                return {"unavailable": True}
+            if ":" in key and not key.startswith(("owner:", "worker:")):
+                return {"unavailable": True}  # Unknown or retired scoped grant.
             if key.startswith("worker:") or os.getenv("NEKO_SUBTASK_ID"):
                 return {"plugin_only": True, "turn": data.get("turn") or {}}
             if key.startswith("owner:") and "owner_tools" not in data:
@@ -441,7 +441,7 @@ def execute_mcp_call(
     args = arguments if isinstance(arguments, dict) else {}
     if ctx.get("unavailable"):
         return {"ok": False, "error": "当前工具授权不可用"}
-    if "owner_tools" in ctx and "event_tools" not in ctx:
+    if "owner_tools" in ctx:
         if request_id is None or name not in ctx["owner_tools"]:
             return {"ok": False, "error": "本会话不能使用此工具"}
         return _plugin_rpc({
@@ -449,13 +449,7 @@ def execute_mcp_call(
             "call_id": str(request_id),
         }, timeout=660) or {"ok": False, "error": "会话工具授权已失效"}
     turn = ctx.setdefault("turn", {})
-    event_mode = "event_tools" in ctx
-    if event_mode:
-        from backend.core.event_analysis import allows
-
-        if name not in ctx["event_tools"] or not allows(name, args):
-            return {"ok": False, "error": "本会话不能使用此工具"}
-    elif turn.get("_plugin_event"):
+    if turn.get("_plugin_event"):
         return {"ok": False, "error": "当前工具授权不可用"}
     if isinstance(turn.get("_known_tasks"), list):
         turn["_known_tasks"] = set(turn["_known_tasks"])
@@ -567,14 +561,13 @@ def execute_mcp_call(
         turn["_background_app_mcp"] = plugin_only or bool(turn.get("subtask_id"))
 
     subtask_row = None
-    if event_mode or (name in GLOBAL_TASK_TOOLS and plugins.host() is None
+    if (name in GLOBAL_TASK_TOOLS and plugins.host() is None
             and (os.getenv("PA_SAFETY_SECRET_FILE") or os.getenv("PA_SAFETY_SECRET"))):
         # Only the live host can confirm a main turn and signal running workers.
         # Never fall back to local execution if the host rejected the request.
         reply = _plugin_rpc({
             "operation": "main_task", "name": name, "arguments": args,
-            "call_id": f"{epoch}:{call_id}" if event_mode else call_id,
-            **({"request_id": call_id} if event_mode and name == "present_options" else {}),
+            "call_id": call_id,
             "message_id": turn.get("id"), "known_tasks": sorted(turn.get("_known_tasks", ())),
         }, timeout=660)
         if not isinstance((reply or {}).get("result"), dict):
@@ -627,11 +620,7 @@ def execute_mcp_call(
         **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
     }
     if name == "present_options":
-        if event_mode:
-            # Only the host can commit a card on the scoped event grant.
-            if ok and result_obj.get("delivered") is True:
-                return result_obj
-        elif ok and decision_card:
+        if ok and decision_card:
             result_obj = delivery.deliver(
                 turn.get("id"), decision_card, body_text,
                 write_event=lambda mid: _write_delivery_event(events_file, record, mid),
@@ -664,7 +653,7 @@ def _exposed_tools(ctx):
 
 def advertises_list_subtasks(ctx):
     return bool(ctx is not None and not ctx.get("unavailable") and "owner_tools" not in ctx
-                and "event_tools" not in ctx and "list_subtasks" in _exposed_tools(ctx))
+                and "list_subtasks" in _exposed_tools(ctx))
 
 
 def _wire_parameters(schema):
@@ -681,13 +670,6 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
     from backend.agent import tool_schemas
     if ctx.get("unavailable"):
         return []
-    if "event_tools" in ctx:
-        from backend.core.event_analysis import tool_schemas as event_tool_schemas
-
-        return [types.Tool(name=fn["name"], description=fn["description"],
-                           inputSchema=_wire_parameters(fn["parameters"]) if fn["name"] == "present_options" else fn["parameters"])
-                for schema in event_tool_schemas(tool_schemas.TOOLS)
-                if (fn := schema["function"])["name"] in ctx["event_tools"]]
     if (ctx.get("turn") or {}).get("_plugin_event"):
         return []
     if "owner_tools" in ctx:
@@ -738,13 +720,13 @@ class ReloadingContext:
                 secret_file = os.getenv("PA_SAFETY_SECRET_FILE")
                 key = _safety_secret()
                 if (os.getenv("NEKO_SUBTASK_ID") or (secret_file and not key)
-                        or key.startswith(("worker:", "owner:", "event:"))):
+                        or ":" in key):
                     raise ValueError
                 if raw == self.raw:
                     return self.state
                 ctx = json.loads(raw)
                 if (not isinstance(ctx, dict) or ctx.get("active") is not True
-                        or ctx.get("plugin_only") or "owner_tools" in ctx or "event_tools" in ctx or ctx.get("unavailable")):
+                        or ctx.get("plugin_only") or "owner_tools" in ctx or ctx.get("unavailable")):
                     raise ValueError
                 turn, nonce, seq = ctx["turn"], ctx["turn_nonce"], ctx["steer_seq"]
                 if (not isinstance(turn, dict) or turn.get("subtask_id") or not isinstance(nonce, str)
@@ -873,7 +855,7 @@ async def main() -> None:
     web = None
     web_names = frozenset()
     if (os.getenv("NEKO_APP_WEB_TOOLS") == "1" and not ctx.get("plugin_only")
-            and "owner_tools" not in ctx and "event_tools" not in ctx and not ctx.get("unavailable")):
+            and "owner_tools" not in ctx and not ctx.get("unavailable")):
         from backend.runtime import web_mcp
         from backend.runtime.web_tools import WEB_TOOLS
 

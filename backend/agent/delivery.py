@@ -21,7 +21,7 @@ def failure(reason):
             "instruction": "未确认交付。可重试一次；仍失败时请用正文说明并列出原选项，不要声称已发出。"}
 
 
-def deliver(mid, card, body, *, write_event=None, recovered=False):
+def deliver(mid, card, body, *, write_event=None, recovered=False, authorize=None):
     """Accept delivery only once the actual chat message is committed, not when queued.
 
     The optional MCP event is a stream optimization. If commit fails after the
@@ -38,6 +38,8 @@ def deliver(mid, card, body, *, write_event=None, recovered=False):
             ).fetchone()
             if row is None:
                 raise ValueError("找不到本轮回复消息")
+            if authorize is not None:
+                authorize(db, row["id"])
             if row["decision"]:
                 raise ValueError("本轮已有选项卡，请勿重复发卡")
             if card is not None and not valid_card(card):

@@ -357,7 +357,7 @@ def resolve_route(provider, model=None, prompt="", kind=None, effort="", *, allo
             order = ["agy", "codex", "ollama"]
             if config.USE_DEEPSEEK:
                 order.append("deepseek")
-            provider = next((p for p in order if p in available), "ollama")
+            provider = next((p for p in order if p in available), next(iter(available), "ollama"))
     choices = available.get(provider)
     if provider == "agy" and choices and model and model not in choices:
         # An explicit choice may have come from the catalog before a process restart.
@@ -559,6 +559,7 @@ def enqueue_for_message(
         if not project and (event_source or db.execute(
             "SELECT 1 FROM messages WHERE id=? AND context_kind='plugin_event'", (message_id,),
         ).fetchone()):
+            event_source = event_analysis.authorized_source(db, message_id)
             # Keep the origin on the task even after a silent reply, interruption or restart.
             _dispatch_key = f"event:{message_id}:{_dispatch_key or uuid4().hex}"
             if existing := main_dispatch(_dispatch_key, db):

@@ -186,6 +186,7 @@ MESSAGES = {
     "chat.event_limit": (
         "本批动态的派工额度已用完。", "The dispatch limit for this batch has been reached.",
     ),
+    "chat.event_dispatched": ("已派发只读任务 #{id}。", "Read-only task #{id} has been queued."),
     "chat.event_read_only": (
         "动态分析仅允许查询和明确指定的只读派工。", "Event analysis permits queries and explicit read-only dispatch only.",
     ),
