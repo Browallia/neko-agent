@@ -511,7 +511,8 @@ def test_builtin_vision_uses_catalog_precedence_and_invalidates_cache(monkeypatc
     replacement.write_text('{"models":[{"slug":"sample","input_modalities":["image"]}]}')
     replacement.replace(override)
     assert registry.supports_vision("codex", "sample") is True
-    override.write_text('{"models":[{"slug":"sample","input_modalities":["audio"]}]}')
+    # Keep the in-place rewrite detectable by size even when mtime/ctime do not advance.
+    override.write_text('{"models":[{"slug":"sample","input_modalities":["text","audio"]}]}')
     assert registry.supports_vision("codex", "sample") is False
     override.write_text('{"models":[{"slug":"sample","input_modalities":[null]}]}')
     assert registry.supports_vision("codex", "sample") is True
