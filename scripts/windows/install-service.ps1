@@ -5,7 +5,9 @@
 .DESCRIPTION
     Supports three unattended process hosts that survive Windows Update / power-loss reboots even
     when no desktop user has logged in:
-      - winsw        : Renders a WinSW 3 XML service definition. With -Apply, prompts at install.
+      - winsw        : Renders a WinSW 3 XML service definition. With -Apply, prompts at install
+                       for ordinary accounts. The service account must own AgentHome. Use an
+                       elevated WinSW refresh for later changes to SCM settings.
       - nssm         : Renders NSSM CLI registration commands.
       - startup-task : Registers (or prints) a Windows Scheduled Task triggered AtStartup (runs
                        whether user is logged on or not, with automatic restart-on-failure).
@@ -50,11 +52,14 @@ if ($Manager -eq 'winsw') {
     $service.SelectSingleNode('startarguments').InnerText = "-m backend.ops.server_runner --host $BindHost --port $Port"
     $service.SelectSingleNode('workingdirectory').InnerText = $RepoRoot
     $service.SelectSingleNode("env[@name='PERSONAL_AGENT_HOME']").SetAttribute('value', $AgentHome)
-    $service.SelectSingleNode('logpath').InnerText = Join-Path $AgentHome 'logs'
+    $logPath = Join-Path $AgentHome 'logs'
+    $service.SelectSingleNode('logpath').InnerText = $logPath
     $service.SelectSingleNode('serviceaccount/username').InnerText = $ServiceUser
-    $service.SelectSingleNode('securityDescriptor').InnerText = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCSWRPWP;;;$sid)"
+    $service.SelectSingleNode('securityDescriptor').InnerText = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWRPWPLORC;;;$sid)"
     if ($Apply) {
         if (-not $OutputPath) { throw 'WinSW -Apply requires a persistent -OutputPath.' }
+        # WinSW opens the wrapper log first as the installer, then as the service account.
+        [IO.Directory]::CreateDirectory($logPath) | Out-Null
         # WinSW 3 prompts only when the password element is absent, not empty.
         $account = $service.SelectSingleNode('serviceaccount')
         $account.RemoveChild($account.SelectSingleNode('password')) | Out-Null

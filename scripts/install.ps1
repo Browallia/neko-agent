@@ -307,7 +307,8 @@ def service_example(service: str, root: Path, user: str | None, sid: str | None)
             "startarguments": "-m backend.ops.server_runner --host 0.0.0.0 --port 8000",
             "stopexecutable": str(python), "stoparguments": "-m backend.ops.server_ctl service-stop",
             "workingdirectory": str(workdir),
-            "securityDescriptor": f"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCSWRPWP;;;{sid})",
+            "autoRefresh": "false",
+            "securityDescriptor": f"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWRPWPLORC;;;{sid})",
             "stoptimeout": "30 sec", "logpath": str(data / "logs"),
         }.items():
             ET.SubElement(xml, key).text = text

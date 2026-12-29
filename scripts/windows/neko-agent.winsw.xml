@@ -19,7 +19,8 @@
     <prompt>console</prompt>
     <allowservicelogon>true</allowservicelogon>
   </serviceaccount>
-  <securityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCSWRPWP;;;%NEKO_SERVICE_SID%)</securityDescriptor>
+  <autoRefresh>false</autoRefresh>
+  <securityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWRPWPLORC;;;%NEKO_SERVICE_SID%)</securityDescriptor>
   <startmode>Automatic</startmode>
   <stoptimeout>30 sec</stoptimeout>
   <onfailure action="restart" delay="3 sec" />

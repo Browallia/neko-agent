@@ -17,11 +17,23 @@ $data = Join-Path $folder 'data & logs'
 $config = Join-Path $folder 'service.xml'
 $winsw = Join-Path $folder 'winsw.exe'
 $user = 'NT AUTHORITY\LocalService'
+
+# The Windows venv launcher also needs the base interpreter and its DLLs.
+$venvConfig = Get-Content -LiteralPath (Join-Path $repo '.venv\pyvenv.cfg') -Raw
+if ($venvConfig -notmatch '(?m)^home\s*=\s*(.+)$') { throw 'Missing Python home in .venv\pyvenv.cfg.' }
+$pythonHome = $Matches[1].Trim()
+if (-not (Test-Path -LiteralPath (Join-Path $pythonHome 'python.exe') -PathType Leaf)) {
+    throw "Invalid base Python home: $pythonHome"
+}
 New-Item -ItemType Directory -Path $data | Out-Null
-& icacls.exe $repo /grant '*S-1-5-19:(OI)(CI)RX' | Out-Null
-if ($LASTEXITCODE) { throw 'Cannot grant the test service read access.' }
-& icacls.exe $data /grant '*S-1-5-19:(OI)(CI)M' | Out-Null
-if ($LASTEXITCODE) { throw 'Cannot prepare the test service data directory.' }
+foreach ($path in $repo, $folder, $pythonHome) {
+    & icacls.exe $path /grant '*S-1-5-19:(OI)(CI)RX' | Out-Null
+    if ($LASTEXITCODE) { throw "Cannot grant LocalService read/execute access to '$path' (icacls: $LASTEXITCODE)." }
+}
+& icacls.exe $data /grant '*S-1-5-19:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE) { throw "Cannot grant LocalService full control of '$data' (icacls: $LASTEXITCODE)." }
+& icacls.exe $data /setowner '*S-1-5-19' | Out-Null
+if ($LASTEXITCODE) { throw "Cannot set LocalService as owner of '$data' (icacls: $LASTEXITCODE)." }
 
 Invoke-WebRequest 'https://github.com/winsw/winsw/releases/download/v3.0.0-alpha.11/WinSW-net461.exe' -OutFile $winsw
 if ((Get-FileHash $winsw -Algorithm SHA256).Hash -ne '91BCE26B4FA3A7534E7967C1804D7417737B7169014435E5B3B31924BF19F3EE') {
@@ -61,6 +73,12 @@ function Wait-Healthy([int]$OldPid = 0) {
     throw 'Service health or verified replacement timed out.'
 }
 
+function Write-Diagnostic([scriptblock]$Probe) {
+    # A missing log or failed query must not hide the original error or skip later probes.
+    try { & $Probe | Out-Host }
+    catch { Write-Warning "Service diagnostic failed: $_" }
+}
+
 try {
     foreach ($attempt in 1..2) {
         & $installer -Manager startup-task @options -TaskName $taskName -Apply
@@ -82,6 +100,33 @@ try {
     if ((Get-Service 'neko-agent').Status -ne 'Stopped' -or (Get-Process -Id $new -ErrorAction SilentlyContinue)) {
         throw 'Stop-Service did not stop the replacement server.'
     }
+} catch {
+    for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) {
+        Write-Host "$($e.GetType().FullName): $($e.Message)"
+        if ($e.PSObject.Properties['NativeErrorCode']) { Write-Host "NativeErrorCode: $($e.NativeErrorCode)" }
+    }
+    Write-Diagnostic {
+        Get-CimInstance Win32_Service -Filter "Name='neko-agent'" |
+            Format-List Name, State, Status, ExitCode, ServiceSpecificExitCode, StartName, PathName
+    }
+    $logs = Join-Path $data 'logs'
+    Write-Diagnostic {
+        Get-ChildItem -LiteralPath $logs -File | ForEach-Object {
+            Write-Host "--- $($_.FullName) ---"
+            Get-Content -LiteralPath $_.FullName -Tail 200 -ErrorAction Continue
+        }
+    }
+    Write-Diagnostic {
+        Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; StartTime = (Get-Date).AddMinutes(-3) } |
+            Where-Object {
+                $_.ProviderName -in 'Service Control Manager', 'neko-agent' -or $_.Message -match 'neko[- ]agent|WinSW'
+            } |
+            Format-List TimeCreated, LogName, ProviderName, Id, LevelDisplayName, Message
+    }
+    foreach ($path in $winsw, $config, $data, $logs, $folder, $pythonHome, (Join-Path $repo '.venv\Scripts\python.exe')) {
+        Write-Diagnostic { & icacls.exe $path }
+    }
+    throw
 } finally {
     if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false

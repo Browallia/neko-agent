@@ -989,7 +989,8 @@ def test_powershell_winsw_and_task_definitions(tmp_path, monkeypatch):
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $root = $env:NEKO_TEST_ROOT
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$user = $identity.Name
 $installer = '.\scripts\windows\install-service.ps1'
 $params = @{RepoRoot=$root; AgentHome=(Join-Path $root 'data & logs'); ServiceUser=$user}
 foreach ($bad in @('', 'LocalSystem', 'NT AUTHORITY\SYSTEM')) {
@@ -1005,7 +1006,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Installer dry run failed' }
 [xml]$example = ($release -join "`n").Substring(($release -join "`n").IndexOf('<service>'))
 foreach ($config in @($service, $example)) {
     if ($config.service.serviceaccount.username -ne $user) { throw 'Wrong service account' }
-    $null = [Security.AccessControl.RawSecurityDescriptor]::new($config.service.securityDescriptor)
+    $acl = [Security.AccessControl.RawSecurityDescriptor]::new($config.service.securityDescriptor).DiscretionaryAcl
+    $aces = @($acl | Where-Object { $_.SecurityIdentifier -eq $identity.User })
+    # Exactly CC/LC/SW/RP/WP/LO/RC; no DC/SD/WD/WO or other service administration rights.
+    if ($aces.Count -ne 1 -or $aces[0].AceType -ne 'AccessAllowed' -or $aces[0].AccessMask -ne 0x200BD) {
+        throw "Unexpected service account permissions: $($config.service.securityDescriptor)"
+    }
 }
 @{service=$service.OuterXml; example=$example.OuterXml; task=$task.Task.OuterXml} | ConvertTo-Json -Compress
 """
@@ -1015,6 +1021,7 @@ foreach ($config in @($service, $example)) {
     for key in ("service", "example"):
         service = ET.fromstring(definitions[key])
         assert "A&amp;B" in definitions[key]
+        assert service.findtext("autoRefresh") == "false"
         assert service.findtext("serviceaccount/username")
         assert service.find("serviceaccount/password") is not None
         assert service.findtext("serviceaccount/allowservicelogon") == "true"
