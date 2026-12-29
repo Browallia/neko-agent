@@ -190,6 +190,7 @@ def schedule(source_message_id: int, body: Schedule | EventSchedule):
             db.execute("UPDATE subtasks SET plan_id=? WHERE id=? AND (plan_id IS NULL OR plan_id<0)", (pid, tid))
             db.execute("UPDATE plan_edges SET plan_id=? WHERE plan_id=?", (pid, -tid))
         budget_guard.join_continuation(db, root, rows)
+        storage.invalidate_continuation_status(db, plan)
         _evaluate(db, plan["id"])
         return _public(
             db.execute(
@@ -215,6 +216,7 @@ def cancel(plan_id: int):
             ).fetchone():
                 raise HTTPException(409, "只有待触发的延续计划可以取消")
             raise HTTPException(404, "延续计划不存在")
+        storage.invalidate_continuation_status(db, row)
         subtasks.release_deferred_callbacks(db, plan_task_ids(row))
     return _public(row)
 
@@ -514,6 +516,7 @@ def _trip_circuit_breaker(db, plan, rows, snapshot, progress, *, terminal_task_i
     if changed.rowcount != 1:
         return False
 
+    storage.invalidate_continuation_status(db, plan)
     root = plan["root_message_id"]
     chain = db.execute(
         "SELECT * FROM continuation_plans WHERE root_message_id=? ORDER BY id", (root,),
@@ -531,6 +534,7 @@ def _trip_circuit_breaker(db, plan, rows, snapshot, progress, *, terminal_task_i
                 (stamp, stamp, other["id"]),
             )
             if cancelled.rowcount == 1:
+                storage.invalidate_continuation_status(db, other)
                 ids.update(other_ids)
 
     # Include pipeline ancestors before releasing their claims, and include the
@@ -589,6 +593,7 @@ def _fail_pending(db, plan, error, *, progress=(0, None)):
         (error, stamp, stamp, *progress, plan["id"]),
     )
     if changed.rowcount:
+        storage.invalidate_continuation_status(db, plan)
         rows = subtasks.release_deferred_callbacks(db, plan_task_ids(plan), inline=True)
         summary = subtasks.dependency_digest(rows, include_error=True)
         _save_delivery_items(db, plan, rows)
@@ -687,7 +692,10 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
              WHERE id=? AND status='pending'""",
         (stamp, stamp, context, *progress, plan_id),
     )
-    return "triggered" if changed.rowcount == 1 else None
+    if changed.rowcount == 1:
+        storage.invalidate_continuation_status(db, plan)
+        return "triggered"
+    return None
 
 
 def on_terminal(db, subtask_id):
@@ -833,11 +841,14 @@ def _settle(db, plan_id, error=None, *, stopped=False):
         status, error = "cancelled", STOPPED_ERROR
     else:
         status = "failed" if error else "triggered"
-    db.execute(
+    plan = db.execute(
         """UPDATE continuation_plans SET status=?,error=?,completed_at=?,updated_at=?,budget_checkpoint=NULL
-           WHERE id=? AND status='triggered' AND completed_at IS NULL""",
+           WHERE id=? AND status='triggered' AND completed_at IS NULL
+           RETURNING source_message_id,message_id""",
         (status, error, stamp, stamp, plan_id),
-    )
+    ).fetchone()
+    if plan:
+        storage.invalidate_continuation_status(db, plan)
 
 
 def _settle_missing_turn(db, plan, mid, *, stopped=False):

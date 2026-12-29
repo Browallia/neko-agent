@@ -8,12 +8,10 @@ const tasks = ["done", "running"].map((status, i) => ({
   id: i + 1, depends_on: i ? [i] : [], message_id: 3, status, title: ["核对日期", "整理本周日程"][i], progress: i ? "读取日程中" : "",
   target_provider: "codex", target_model: "gpt-5", step_count: 3, attempt: 1, tokens: 0,
 }));
-const messages = ["done", "cancelled"].map((status, i) => ({
+const messages = ["done", "partial"].map((status, i) => ({
   id: i + 1, content: "", reply: ["日程清单已整理完成。", "已停止同步，保留本次执行记录。"][i],
-  continuation_meta: { plan_id: i + 1, status: i ? "cancelled" : "triggered", subtasks: [{
-    id: 368 + i, title: "同步日程", status, callback_status: i ? "partial" : "done",
-    callback_meta: { executor: "codex", elapsed_ms: i ? 42000 : 161000 }, report_path: "report.md",
-  }] },
+  callback_subtask_id: 368 + i, callback_status: status,
+  callback_meta: { executor: "codex", artifact_count: 1, elapsed_ms: i ? 42000 : 161000 }, subtask_report_path: "report.md",
 })).concat({ id: 3, content: "整理本周日程", reply: "我会先核对日期，再整理日程。", subtasks: tasks });
 
 const cy = box => box.y + box.height / 2;
@@ -54,8 +52,6 @@ for (const engine of [chromium, webkit]) {
           near((await bounds(rail.locator(".subtask-title"))).x, (await bounds(rail.locator(".subtask-meta"))).x, "text column");
         }
         for (const id of [1, 2]) {
-          const plan = page.locator(`#turn${id} .plan-chain > summary`);
-          await plan.click();
           const footer = page.locator(`#turn${id} .callback-delivery`);
           const summary = footer.locator("summary");
           // Read each row in one layout snapshot; expanding details can scroll the chat.
@@ -76,7 +72,6 @@ for (const engine of [chromium, webkit]) {
           assert.ok(await footer.evaluate(el => el.querySelector(".callback-execution").getBoundingClientRect().top
             >= el.querySelector("details").getBoundingClientRect().bottom));
           await summary.click();
-          await plan.click();
         }
         const banner = page.getByRole("region", { name: "界面更新" });
         const [notice, text, refresh] = await Promise.all([banner, banner.getByRole("status"), banner.getByRole("button")].map(bounds));

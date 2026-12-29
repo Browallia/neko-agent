@@ -29,3 +29,19 @@
 .relay-flow li[data-status="running"] :is(.relay-stage, .relay-stage span), .relay-flow li[data-status="running"]::before { color: var(--accent-primary); }
 .relay-flow li[data-status="failed"] .relay-stage span { color: var(--status-danger); }
 .relay-flow .resume-link { margin: .2rem .4rem; }
+.scheduled-continuation, .continuation-sources {
+  margin-block: .45rem;
+  color: var(--text-secondary);
+  font-size: .85rem;
+}
+.continuation-sources button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: .25rem .15rem;
+  text-decoration: underline;
+  text-underline-offset: .18em;
+  cursor: pointer;
+}
+.continuation-sources button:hover { color: var(--accent-primary); }

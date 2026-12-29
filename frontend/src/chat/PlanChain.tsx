@@ -88,7 +88,7 @@ export function aggregatePlans(turns: Turn[]) {
   for (const { last, nodes } of groups.values()) {
     timelines.set(last, [...nodes.values()].sort((a, b) => a.id - b.id));
   }
-  return { visible, covered, timelines };
+  return { visible, timelines };
 }
 
 export function drawerDeliveries(turn: Turn, nodes?: Node[]) {
@@ -121,22 +121,18 @@ function Timeline({ nodes, onDraft }: { nodes: Stage[]; onDraft?: (text: string)
   </>;
 }
 
-export function PlanChain({ turn, children, nodes, onDraft }: {
-  turn: Turn; children?: ReactNode; nodes?: Stage[]; onDraft?: (text: string) => void;
+export function PlanChain({ children, nodes, onDraft }: {
+  children?: ReactNode; nodes?: Stage[]; onDraft?: (text: string) => void;
 }) {
-  const plan = turn.continuation_meta;
-  if (!plan?.subtasks.length && !nodes?.length) return null;
-  const current = nodes?.find(node => matchesBoardFilter(node.status, "active"));
-  const phase = plan?.status === "failed" ? tr("未完成") : plan?.status === "cancelled" ? tr("已停止")
-    : plan?.completed_at ? tr("计划已完成") : tr("计划执行中");
-  return <details className="plan-chain" data-plan={plan?.plan_id}>
+  if (!nodes?.length) return null;
+  const current = nodes.find(node => matchesBoardFilter(node.status, "active"));
+  return <details className="plan-chain">
     <summary>
       <ChevronRight className="plan-chain-chevron" aria-hidden="true" />
-      <span>{plan ? tr("计划 #{0} · {1} · 查看 {2} 项执行详情", plan.plan_id, phase, nodes?.length ?? plan.subtasks.length)
-        : [tr("协作时间线 · {0} 步", nodes?.length ?? 0), current && `#${current.id} ${taskRole(current.task_mode)} · ${boardStatusLabels[current.status]}`].filter(Boolean).join(" · ")}</span>
+      <span>{[tr("协作时间线 · {0} 步", nodes.length), current && `#${current.id} ${taskRole(current.task_mode)} · ${boardStatusLabels[current.status]}`].filter(Boolean).join(" · ")}</span>
     </summary>
     <div className="plan-drawer">
-      {!!nodes?.length && <Timeline nodes={nodes} onDraft={onDraft} />}
+      <Timeline nodes={nodes} onDraft={onDraft} />
       {children}
     </div>
   </details>;

@@ -1628,6 +1628,26 @@ def _hydrate_callbacks(db, turns):
         )
 
 
+def invalidate_continuation_status(db, plan):
+    """Refresh the dispatch header and any receipt via the existing message SSE path."""
+    for mid in {plan["source_message_id"], plan["message_id"]} - {None}:
+        db.execute("INSERT INTO message_revisions(message_id) VALUES (?)", (mid,))
+        db.notify("message", mid)
+    db.execute("DELETE FROM message_revisions WHERE revision<=last_insert_rowid()-2048")
+
+
+def _hydrate_continuation_headers(db, turns):
+    by_message = {turn["id"]: turn for turn in turns}
+    for row in db.execute(
+        """SELECT id,source_message_id,status,completed_at FROM continuation_plans
+           WHERE source_message_id IN (SELECT value FROM json_each(?)) ORDER BY id""",
+        (json.dumps(list(by_message)),),
+    ):
+        by_message[row["source_message_id"]].setdefault("scheduled_continuations", []).append({
+            "plan_id": row["id"], "status": row["status"], "completed_at": row["completed_at"],
+        })
+
+
 def _hydrate_continuations(db, turns, placeholders, ids):
     plans = db.execute(
         f"""SELECT id,root_plan_id,message_id,wait_for_subtask_ids,trigger_mode,hop_count,max_hops,status,completed_at,
@@ -1694,6 +1714,7 @@ def hydrate_turns(db, rows):
     reply_media = media.by_message(db, ids)
     _hydrate_callbacks(db, turns)
     placeholders = ",".join("?" for _ in ids)
+    _hydrate_continuation_headers(db, turns)
     _hydrate_continuations(db, turns, placeholders, ids)
     pipeline.hydrate(db, turns)
     attachments_by_msg: dict[int, list[dict]] = {}

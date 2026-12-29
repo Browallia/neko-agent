@@ -582,6 +582,8 @@ def test_continuation_waits_for_chat_lock_and_can_be_stopped(source, monkeypatch
                     response = await client.post(f"/api/chat/{started['id']}/cancel")
                     assert response.status_code == 200, response.text
                     completed = await event()
+                    while completed["type"] == "message":  # Source/receipt status invalidations.
+                        completed = await event()
                     assert completed["type"] == "chat_done"
                     assert completed["turn"]["reply"].startswith("已停止回复。")
                     assert "停止后仍可见的交付" in completed["turn"]["reply"]
@@ -1649,3 +1651,40 @@ def test_relay_matches_concrete_not_default_alias(source, monkeypatch, previous)
         db.execute("UPDATE subtasks SET native_session_id='sid',runner_meta=? WHERE id=?",
                    (json.dumps({"resolved_model": previous}), parent))
     assert subtasks.claim()["native_session_id"] == ("sid" if previous == "a" else None)
+
+
+@pytest.mark.parametrize("outcome", ["completed", "cancelled", "failed"])
+def test_dispatch_plan_header_hydrates_and_invalidates_on_transition(source, outcome, monkeypatch):
+    notifications = []
+    monkeypatch.setattr(events, "publish", lambda *args: notifications.append(args))
+    tid = task(source)
+    plan = schedule(source, tid, trigger_mode="all_succeeded")
+    pid = plan["id"]
+
+    def header():
+        with storage.database() as db:
+            return storage.fetch_turn(db, source)["scheduled_continuations"][0]
+
+    assert header() == {"plan_id": pid, "status": "pending", "completed_at": None}
+    cursor, _ = event_api.replay(None)
+    notifications.clear()
+    if outcome == "cancelled":
+        continuations.cancel(pid)
+    elif outcome == "failed":
+        finish(tid, "failed", "", "Background work failed")
+    else:
+        finish(tid)
+        assert header() == {"plan_id": pid, "status": "triggered", "completed_at": None}
+        assert source in event_api.replay(cursor)[1]
+        assert ("message", source) in notifications
+        _, turn = continuations.next_turn()
+        with storage.database() as db:
+            db.execute("UPDATE messages SET reply='Summary' WHERE id=?", (turn["id"],))
+        cursor, _ = event_api.replay(None)
+        notifications.clear()
+        continuations.finish_delivery(pid, turn["id"])
+    assert source in event_api.replay(cursor)[1]
+    assert ("message", source) in notifications
+    state = header()
+    assert state["status"] == ("triggered" if outcome == "completed" else outcome)
+    assert bool(state["completed_at"]) is (outcome != "cancelled")

@@ -1,6 +1,8 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, test } from "vitest";
+import { ContinuationSources, ScheduledContinuation } from "../../src/chat/ContinuationSources";
+import { setLanguages } from "../../src/i18n/index.ts";
 import { DecisionList, useDecisionList } from "../../src/chat/DecisionList";
 import { PlanChain, aggregatePlans, drawerDeliveries, livePipelines } from "../../src/chat/PlanChain";
 import { OpenTask, PreviousConclusion } from "../../src/components/task-lineage";
@@ -39,9 +41,14 @@ test("one chain summary retains pending gates and hides historical callbacks", (
   expect(aggregatePlans([old,gate,turn]).visible).toEqual([gate,turn]);
   const container = document.createElement("div");
   const root = createRoot(container);
-  act(() => root.render(<PlanChain turn={turn}>details</PlanChain>));
-  expect(container.querySelectorAll("summary")).toHaveLength(1);
-  expect(container.querySelector("details")!.open).toBe(false);
+  const opened: number[] = [];
+  act(() => root.render(<OpenTask.Provider value={id => opened.push(id)}>
+    <ContinuationSources tasks={turn.continuation_meta!.subtasks} />
+  </OpenTask.Provider>));
+  expect(container.querySelector("details, .callback-delivery")).toBeNull();
+  expect(container.textContent).toBe("汇总自 #1");
+  act(() => container.querySelector("button")!.click());
+  expect(opened).toEqual([1]);
   act(() => root.unmount());
 });
 
@@ -59,7 +66,7 @@ test("relay groups plan hops once, keeps role sessions separate and drafts actio
   const drafts: string[] = [];
   const container = document.createElement("div");
   const root = createRoot(container);
-  act(() => root.render(<PlanChain turn={turns[1]} nodes={timelines.get(6)} onDraft={text => drafts.push(text)}>
+  act(() => root.render(<PlanChain nodes={timelines.get(6)} onDraft={text => drafts.push(text)}>
     details
   </PlanChain>));
   const items = [...container.querySelectorAll("li")].map(li => li.textContent);
@@ -103,7 +110,7 @@ test("live stages distinguish requested and confirmed sessions and open the prev
   const root = createRoot(host);
   const opened: number[] = [];
   act(() => root.render(<OpenTask.Provider value={id => opened.push(id)}>
-    <PlanChain turn={{ id: 42 } as Turn} nodes={group} />
+    <PlanChain nodes={group} />
     <PreviousConclusion task={{ ...group[1], resumed_from_summary: {
       id: 1, title: "初版结论", summary: "细节", status: "done", finished_at: null,
     } }} />
@@ -119,4 +126,27 @@ test("live stages distinguish requested and confirmed sessions and open the prev
   act(() => previous.querySelector("button")!.click());
   expect(opened).toEqual([1, 1]);
   act(() => root.unmount());
+});
+
+test("scheduled plan header reflects server status and source links are localized", async () => {
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  for (const [status, completed_at, label] of [
+    ["pending", null, "等待触发"], ["triggered", null, "计划执行中"],
+    ["triggered", "now", "已完成"], ["completed", null, "已完成"],
+    ["cancelled", null, "已停止"], ["failed", "now", "未完成"],
+  ] as const) {
+    act(() => root.render(<ScheduledContinuation plan={{ plan_id: 113, status, completed_at }} />));
+    expect(host.textContent).toBe(`自动续跑计划 #113 · ${label}`);
+  }
+  try {
+    await setLanguages({ ui_locale: "en", reply_language: "en" }, false);
+    act(() => root.render(<ContinuationSources tasks={[1000, 1001, 1000].map(id => ({
+      id, title: "Example", status: "done", callback_status: "done",
+    }))} />));
+    expect(host.textContent).toBe("Summarized from #1000, #1001");
+  } finally {
+    await setLanguages({ ui_locale: "zh-CN", reply_language: "zh-CN" }, false);
+    act(() => root.unmount());
+  }
 });

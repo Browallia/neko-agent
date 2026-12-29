@@ -1,4 +1,5 @@
 import { DecisionList, useDecisionList } from "./chat/DecisionList";
+import { ContinuationSources, ScheduledContinuation } from "./chat/ContinuationSources";
 import { aggregatePlans, drawerDeliveries, livePipelines, PlanChain } from "./chat/PlanChain";
 import { spaceLabel } from "./i18n/format.ts";
 import { SettingsSection, enabledText, revealSetting } from "./components/settings-section";
@@ -752,7 +753,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const active = useMemo(() => turns.filter((t) => !t.filed), [turns]);
   const takeovers = useMemo(() => continuationTakeovers(turns), [turns]);
   const decisions = useDecisionList();
-  const { visible: chainTurns, covered, timelines } = useMemo(() => aggregatePlans(active), [active]);
+  const { visible: chainTurns, timelines } = useMemo(() => aggregatePlans(active), [active]);
   const visible = chainTurns.slice(-limit);
   const [indexing, setIndexing] = useState(false);
   const [stoppingId, setStoppingId] = useState<number>();
@@ -3584,30 +3585,31 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     !t.content &&
                     !t.attachment;
                   const isContinuation = isContinuationTurn(t);
+                  const summarySources = t.continuation_meta?.subtasks;
+                  const isSummary = Boolean(summarySources?.length);
                   const turnDecision = decisionForTurn(t, takeovers);
-                  const anchored: Subtask[] = [];
+                  const turnSubtasks: Subtask[] = [];
                   const seenSub = new Set<number>();
                   for (const s of t.subtasks || []) {
                     const live = queue.tasks[s.id] || s;
                     if ((live.anchor_message_id || live.message_id) === t.id) {
-                      anchored.push(live);
+                      turnSubtasks.push(live);
                       seenSub.add(live.id);
                     }
                   }
                   for (const s of Object.values(queue.tasks)) {
                     if (s.anchor_message_id === t.id && !seenSub.has(s.id)) {
-                      anchored.push(s);
+                      turnSubtasks.push(s);
                       seenSub.add(s.id);
                     }
                   }
                   if (t.subtask_id && !seenSub.has(t.subtask_id)) {
                     const live = queue.tasks[t.subtask_id];
                     if (live && (live.anchor_message_id || live.message_id) === t.id) {
-                      anchored.push(live);
+                      turnSubtasks.push(live);
                       seenSub.add(live.id);
                     }
                   }
-                  const turnSubtasks = anchored.filter(s => !covered.has(s.id));
                   const subtaskRefs = new Map(
                     (t.subtask_refs || [])
                       .filter(ref => (queue.tasks[ref.id]?.anchor_message_id || ref.anchor_message_id) !== t.id)
@@ -3625,15 +3627,16 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     !t.tool_calls?.length;
                   const showControls =
                     !isStreaming && !(isInlineOnlySubtask && pending(turnSubtasks[0]));
-                  const toolsToShow = (t.tool_calls || []).filter(
+                  const toolsToShow = (isSummary && !isStreaming ? [] : t.tool_calls || []).filter(
                     (tc) =>
-                      !(
+                      !(tc.name === "schedule_continuation" && tc.ok !== false && !tc.pending &&
+                        t.scheduled_continuations?.length) && !(
                         tc.name === "present_options" &&
                         !tc.pending &&
                         tc.ok !== false
                       ),
                   );
-                  const reply = t.reply_preview || t.reply;
+                  const reply = isSummary ? t.reply : t.reply_preview || t.reply;
 
                   return (
                     <article
@@ -3646,7 +3649,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       }
                     >
                       {show && !t.attention_cards?.length && <time>{timestamp}</time>}
-                      {!t.continuation_meta?.subtasks.length && isContinuation && <ContinuationBanner turn={t} />}
+                      {!isSummary && isContinuation && <ContinuationBanner turn={t} />}
                       {t.attention_cards && <AttentionCards cards={t.attention_cards} timestamp={timestamp} />}
                       {!isContinuation && !isCallback && !isUiCardOnly && hasUserBubbleContent(t) && (
                         <div className="mine-row">
@@ -3667,9 +3670,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             <img className="reply-avatar" src={resolveThemeAsset("avatar")} alt={tr("助手")} />
                             <strong>Neko</strong><time dateTime={t.created_at} title={timestamp}>{timestamp.slice(-5)}</time>
                           </div>
-                          {isCallback && (
+                          {!isSummary && isCallback && (
                             <CallbackBanner status={t.callback_status} meta={t.callback_meta} quotedText={t.quoted_text} />
                           )}
+                          {t.scheduled_continuations?.map(plan => <ScheduledContinuation key={plan.plan_id} plan={plan} />)}
                           {toolsToShow.length > 0 && <ToolChips items={toolsToShow} openWiki={(id) => openWiki({ kind: "page", id })} />}
                           {isInlineOnlySubtask ? (
                             <>
@@ -3686,7 +3690,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
                                   {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                 </CatThinking>
-                              ) : !t.reply_preview && reply.length > 4000 && t.report_path ? (
+                              ) : !isSummary && !t.reply_preview && reply.length > 4000 && t.report_path ? (
                                 <details className="long-reply"><summary>{excerpt(reply, 160)} · {tr("展开全文")}</summary>
                                   <Markdown text={reply} /></details>
                               ) : reply ? (
@@ -3706,11 +3710,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             </>
                           )}
                           <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
-                          {!isStreaming && !!t.memory_refs?.length && <MemoryRefsCapsule refs={t.memory_refs} api={api}
+                          {!isSummary && !isStreaming && !!t.memory_refs?.length && <MemoryRefsCapsule refs={t.memory_refs} api={api}
                             signal={workbenchSession.current.signal} revision={memoryRevision} changed={memoryChanged} notify={setToast}
                             openConversation={(id) => go("主会话", id)}
                             openWiki={(id, asOf) => openWiki({ kind: "page", id, asOf })} />}
-                          {isCallback && t.callback_subtask_id && (
+                          {!isSummary && isCallback && t.callback_subtask_id && (
                             <CallbackDelivery id={t.callback_subtask_id} meta={t.callback_meta}
                               reportPath={t.subtask_report_path} reportChars={t.subtask_report_chars}
                               json={json} api={api} subscribe={subscribeEvents} blocked={changing}
@@ -3721,25 +3725,24 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               act={(action, body) => mutate(`subtasks/${t.callback_subtask_id}/${action}`, body ?? {}, "POST")}
                             />
                           )}
-                          <PlanChain turn={t} nodes={timelines.get(t.id)} onDraft={text => {
+                          {!isSummary && <PlanChain nodes={timelines.get(t.id)} onDraft={text => {
                             setDraft(prev => prev ? `${prev}\n${text}` : text);
                             input.current?.focus();
                           }}>
-                            <ContinuationBanner turn={t} />
-                          {drawerDeliveries(t, timelines.get(t.id)).map(task => (
-                            <CallbackDelivery key={task.id} id={task.id} meta={task.callback_meta}
-                              executionLabel={tr("查看 #{0} 执行轨迹", task.id)}
-                              reportPath={task.report_path} reportChars={task.report_chars}
-                              json={json} api={api} subscribe={subscribeEvents} blocked={changing}
-                              source={queue.tasks[task.id]} routes={allSubtaskRoutes}
-                              approvals={approvals.filter(a => a.subtask_id === task.id)}
-                              onResolveApproval={resolveApproval}
-                              act={(action, body) => mutate(`subtasks/${task.id}/${action}`, body ?? {}, "POST")}
-                            />
-                          ))}
-                          </PlanChain>
-                          {runningPipelines.get(t.id)?.map(group => (
-                            <PlanChain key={group[0].pipeline_key} turn={t} nodes={group} />
+                            {drawerDeliveries(t, timelines.get(t.id)).map(task => (
+                              <CallbackDelivery key={task.id} id={task.id} meta={task.callback_meta}
+                                executionLabel={tr("查看 #{0} 执行轨迹", task.id)}
+                                reportPath={task.report_path} reportChars={task.report_chars}
+                                json={json} api={api} subscribe={subscribeEvents} blocked={changing}
+                                source={queue.tasks[task.id]} routes={allSubtaskRoutes}
+                                approvals={approvals.filter(a => a.subtask_id === task.id)}
+                                onResolveApproval={resolveApproval}
+                                act={(action, body) => mutate(`subtasks/${task.id}/${action}`, body ?? {}, "POST")}
+                              />
+                            ))}
+                          </PlanChain>}
+                          {!isSummary && runningPipelines.get(t.id)?.map(group => (
+                            <PlanChain key={group[0].pipeline_key} nodes={group} />
                           ))}
                           {turnDecision && (
                             <DecisionList card={turnDecision} id={t.id} turns={turns} states={decisions.states}>
@@ -3758,7 +3761,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             />}
                             </DecisionList>
                           )}
-                          {!!t.ui_cards?.length && (
+                          {!isSummary && !!t.ui_cards?.length && (
                             <div className="pvc-ui-cards" aria-label={tr("插件看板")}>
                               {t.ui_cards.slice(0, 2).map((card) => (
                                 <PluginViewCard
@@ -3780,7 +3783,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {!isInlineOnlySubtask && turnSubtasks.length > 0 && (
                             <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
                           )}
-                          {!isCallback && t.report_path && (
+                          {!isSummary && !isCallback && t.report_path && (
                             <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
                               filename={t.report_path} chars={t.report_chars}
                               fallbackTitle={tr("完整回复报告")} json={json} />
@@ -3791,6 +3794,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               {tr("子任务 #")}{ref.id} {tr("已在新回复中继续 · 点击跳转")} <ArrowUpRight />
                             </button>
                           ))}
+                          {!isStreaming && summarySources && <ContinuationSources tasks={summarySources} />}
                           {showControls && controls(
                             t,
                             !isTransitionalReply(

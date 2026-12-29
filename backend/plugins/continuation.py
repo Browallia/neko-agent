@@ -62,6 +62,7 @@ class Signals:
             db.execute("""UPDATE continuation_plans SET status='triggered', triggered_at=?, updated_at=?,
                           hop_count=hop_count+1, dependency_context=? WHERE id=? AND status='pending'""",
                        (now, now, json.dumps(data, ensure_ascii=False), plan["id"]))
+            storage.invalidate_continuation_status(db, plan)
             return "accepted"
 
     def cancel(self, ref):
@@ -70,7 +71,9 @@ class Signals:
             key = self._ref(ref)
             if not key:
                 return False
-            db.execute("""UPDATE continuation_plans SET status='cancelled',updated_at=? WHERE wait_for_event=?
-                       AND status IN ('pending','triggered','paused_budget') AND message_id IS NULL""",
-                       (continuations._now(), key))
+            plan = db.execute("""UPDATE continuation_plans SET status='cancelled',updated_at=? WHERE wait_for_event=?
+                       AND status IN ('pending','triggered','paused_budget') AND message_id IS NULL
+                       RETURNING source_message_id,message_id""", (continuations._now(), key)).fetchone()
+            if plan:
+                storage.invalidate_continuation_status(db, plan)
             return True

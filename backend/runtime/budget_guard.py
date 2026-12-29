@@ -489,6 +489,8 @@ def pause_task(db, task, hit, *, retry_context=None):
 
 
 def pause_plan(db, plan, hit, *, context=None, progress=None):
+    from backend.core import storage
+
     changed = db.execute(
         """UPDATE continuation_plans SET status='paused_budget',updated_at=?,
            dependency_context=coalesce(?,dependency_context),
@@ -497,6 +499,7 @@ def pause_plan(db, plan, hit, *, context=None, progress=None):
         (_now().isoformat(timespec="seconds"), context, *(progress or (None, None)), plan["id"], plan["status"]),
     )
     if changed.rowcount:
+        storage.invalidate_continuation_status(db, plan)
         _publish_pause(db, hit, "plan", plan["id"])
 
 
@@ -553,17 +556,19 @@ def resolve_budget_pause(db, mid, card, choice):
         if choice == "grant_once":
             # A pause at evaluation has not consumed a hop. A pause just before
             # delivery has already been triggered.
-            db.execute(
+            changed = db.execute(
                 """UPDATE continuation_plans SET status='triggered',updated_at=?,
                    hop_count=hop_count+(triggered_at IS NULL),triggered_at=coalesce(triggered_at,?)
                    WHERE id=? AND status='paused_budget'""", (stamp, stamp, plan_id),
             )
         else:
-            db.execute(
+            changed = db.execute(
                 """UPDATE continuation_plans SET status='cancelled',updated_at=?,completed_at=?
                    WHERE id=? AND status IN ('paused_budget','pending','triggered')""", (stamp, stamp, plan_id),
             )
             deps.update(continuations.plan_task_ids(plan))
+        if changed.rowcount:
+            storage.invalidate_continuation_status(db, plan)
     for tid in task_ids:
         if choice == "grant_once":
             row = db.execute(

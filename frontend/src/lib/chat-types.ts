@@ -238,15 +238,18 @@ export type CallbackMeta = {
   pending_wrapup?: boolean;
 };
 
-export type ContinuationMeta = {
+export type ContinuationHeader = {
+  plan_id: number;
+  status: "pending" | "triggered" | "paused_budget" | "failed" | "cancelled" | "completed";
+  completed_at?: string | null;
+};
+
+export type ContinuationMeta = ContinuationHeader & {
   root_plan_id?: number;
   event_summary?: string;
-  plan_id: number;
   trigger_mode: "all_done" | "all_succeeded";
   hop_count: number;
   max_hops: number;
-  status: "pending" | "triggered" | "paused_budget" | "failed" | "cancelled";
-  completed_at?: string | null;
   no_progress_streak?: number;
   halt_reason?:
     | "zero_progress_circuit_break" | "repeated_human_gate" | "repeated_env_sandbox" | "chain_circuit_broken"
@@ -391,6 +394,7 @@ export type Turn = {
   merged_into_id?: number | null;
   pipeline_nodes?: Record<number, ContinuationMeta["subtasks"][number]>;
   continuation_meta?: ContinuationMeta | null;
+  scheduled_continuations?: ContinuationHeader[];
   morning_briefing?: MorningBriefing | null;
   delivery_event?: WatchNotice | null;
   ui_cards?: PluginViewCardData[];
