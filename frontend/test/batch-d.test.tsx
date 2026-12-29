@@ -1,7 +1,6 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ChatCoalescingSettings } from "../src/components/chat-coalescing";
 import { MorningBriefingCard } from "../src/components/morning-briefing-card";
 import type { LooseEnd } from "../src/lib/batch-d";
 import { updateLooseEndInBriefings } from "../src/lib/message-update";
@@ -31,25 +30,6 @@ function button(text: string) {
   expect(found, text).toBeTruthy();
   return found!;
 }
-
-describe("连发消息", () => {
-  it("exposes the three allowed numeric settings and keeps the previous selection on failure", async () => {
-    const save = vi.fn(async () => false);
-    act(() => root.render(<ChatCoalescingSettings value={0} busy={false} save={save} />));
-    expect(button("关闭发完立刻回").getAttribute("aria-pressed")).toBe("true");
-    await act(async () => { button("2.5 秒推荐").click(); });
-    expect(save).toHaveBeenCalledWith(2500);
-    expect(container.querySelector('[role="alert"]')).toBeTruthy();
-    expect(button("关闭发完立刻回").getAttribute("aria-pressed")).toBe("true");
-    await act(async () => { button("4 秒从容补充").click(); });
-    expect(save).toHaveBeenLastCalledWith(4000);
-    act(() => root.render(<ChatCoalescingSettings value={4000} busy={false} save={save} />));
-    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    await act(async () => { toggle.click(); });
-    expect(save).toHaveBeenLastCalledWith(0);
-  });
-});
 
 describe("晨报", () => {
   const props = { scheduledAt: null, editSchedule: noop, finishTodo: async () => true, openSpace: noop,

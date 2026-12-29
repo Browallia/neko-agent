@@ -793,6 +793,18 @@ def validate_webhooks(webhooks, capabilities, permissions, fields):
         endpoints.add(endpoint)
 
 
+AUX_HINTS = {"aux_priority", "aux_timeout_sec", "cost_class", "latency_class"}
+
+
+def valid_auxiliary(spec):
+    timeout = spec.get("aux_timeout_sec", 10)
+    return (type(spec.get("supports_auxiliary", False)) is bool
+            and type(spec.get("aux_priority", 0)) is int
+            and type(timeout) in (float, int) and 0 < timeout <= 120
+            and all(isinstance(spec.get(k, ""), str) and len(spec.get(k, "")) <= 32
+                    for k in ("cost_class", "latency_class")))
+
+
 def load_manifest(package: Path):
     path = package / "plugin.json"
     require(
@@ -884,11 +896,13 @@ def load_manifest(package: Path):
         )
         return manifest
     require(
-        isinstance(runtime, dict) and runtime.get("type") == "python_inproc",
-        "当前宿主仅支持 python_inproc",
+        isinstance(runtime, dict) and runtime.get("type") in ("python_inproc", "python_process"),
+        "invalid Python runtime",
     )
     entry = runtime.get("entry", "")
     require(isinstance(entry, str) and ENTRY.fullmatch(entry), "无效的 Python 入口")
+    concurrency = runtime.get("max_concurrency", 4)
+    require(type(concurrency) is int and 1 <= concurrency <= 16, "invalid max_concurrency")
     timeout = runtime.get("timeout_sec", 15)
     require(
         type(timeout) in (int, float) and 1 <= timeout <= 120, "插件超时须为 1–120 秒"
@@ -914,6 +928,9 @@ def load_manifest(package: Path):
         "service", "briefing", "digest", "runtime_provider", "api", "attention",
     }
     require(set(capabilities) <= known_capabilities, "未知的插件能力")
+    if runtime["type"] == "python_process":
+        require(set(capabilities) <= {"tools", "hooks", "runtime_provider", "ui_slots"},
+                "unsupported process RPC capability")
     optional = manifest.get("optional_capabilities", [])
     require(isinstance(optional, list) and all(isinstance(cap, str) for cap in optional)
             and len(set(optional)) == len(optional) and set(optional) <= known_capabilities
@@ -948,7 +965,8 @@ def load_manifest(package: Path):
         require("runtime_provider" in capabilities and "runtime:provider" in permissions
                 and version_key(manifest["min_pa_version"]) >= version_key("1.1.0"),
                 "runtime_provider requires runtime:provider and host 1.1.0")
-        require(isinstance(spec, dict) and spec.keys() <= {"mode", "max_instances", "supports_codex_profile"}
+        require(isinstance(spec, dict) and valid_auxiliary(spec)
+                and spec.keys() <= AUX_HINTS | {"mode", "max_instances", "supports_codex_profile", "supports_auxiliary"}
                 and spec.get("mode", "dynamic") in ("static", "dynamic")
                 and type(spec.get("max_instances", 16)) is int and 1 <= spec.get("max_instances", 16) <= 32
                 and type(spec.get("supports_codex_profile", False)) is bool
@@ -1232,3 +1250,31 @@ def load_manifest(package: Path):
                 require(action["id"] not in action_ids, "插件动作 ID 重复")
                 action_ids.add(action["id"])
     return manifest
+
+
+def permission_surface(manifest):
+    """Use only the verified snapshot, never registry preview labels."""
+    grants = set(manifest.get("permissions", ()))
+    grants.update(f"capability:{name}" for name in manifest.get("capabilities", ()))
+    for tool in manifest.get("tools", ()):
+        grants.add(f"tool:{tool['name']}:{tool.get('risk_level', '')}:{tool.get('side_effect', '')}")
+    grants.update(f"hook:{hook['event']}" for hook in manifest.get("hooks", ()))
+    grants.update(f"webhook:{hook['endpoint']}" for hook in manifest.get("webhooks", ()))
+    if runtime := manifest.get("runtime"):
+        grants.add(f"runtime:{runtime['type']}")
+    return sorted(grants)
+
+
+def permission_diff(approved, manifest):
+    def covers(old, new):
+        domain, target = outbound_pattern(old), outbound_pattern(new)
+        if domain and target:
+            return (domain == "*" or domain == target or
+                    domain.startswith("*.") and target.endswith(domain[1:]))
+        prefix = "events:subscribe:"
+        if old.startswith(prefix) and new.startswith(prefix):
+            return old == prefix + "*" or old.endswith(".*") and new.startswith(old[:-1])
+        return False
+
+    return sorted(grant for grant in set(permission_surface(manifest)) - set(approved)
+                  if not any(covers(old, grant) for old in approved))

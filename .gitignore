@@ -100,12 +100,18 @@ Thumbs.db
 
 # Keep private local tests ignored.
 tests/*
+!tests/test_phase_b.py
 !tests/orchestration/
+!tests/safety/
+!tests/safety/*.py
+!tests/plugins/
+!tests/plugins/*.py
 !tests/orchestration/*.py
 !tests/conftest.py
 !tests/test_r1_r7.py
 !tests/test_v2_harness_wiki.py
 !tests/test_chat_workflow.py
+!tests/test_chat_scheduler.py
 !tests/test_midloop_steer.py
 !tests/test_agent_evals.py
 !tests/test_subtask_phase2_phase3.py
@@ -137,7 +143,9 @@ tests/*
 !tests/test_agy_catalog.py
 !tests/test_codex_channels.py
 !tests/test_codex_resident.py
+!tests/test_claude_resident.py
 !tests/test_agy_adapter.py
+!tests/test_agy_resident.py
 !tests/test_plugin_platform_p1.py
 
 !tests/test_plugin_platform_p2.py
@@ -178,3 +186,6 @@ tests/*
 !tests/test_project_context.py
 !tests/test_strict_task_workdir.py
 !tests/test_task_workspace.py
+!tests/test_aux_llm_routes.py
+!tests/test_context_precompute_backoff.py
+!tests/test_scheduler_busy.py

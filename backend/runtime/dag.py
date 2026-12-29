@@ -1,0 +1,169 @@
+"""Common task/wake node identities and transactional callback outbox."""
+
+import json
+import re
+from hashlib import sha256
+from pathlib import Path
+
+from backend.agent import decisions
+from backend.runtime import resource_locks, task_workspace
+
+BASE_CHANGED = "基线变化，是否重新规划？"
+
+
+def chain_key(root, body, rows, event):
+    # Structured action wins; legacy free text retains distinct numbered plans.
+    action = body.normalized_action or ("wake" if body.resource_key else None)
+    if not action:
+        action = re.sub(
+            r"[\s，。！、,.!]|请|继续|然后|完成后", "", body.instruction.casefold()
+        )
+        for pattern, canonical in [
+            (r"汇总|总结|汇报|报告|summary|summari[sz]e", "report"),
+            (r"核查|核验|验证|检查|verify", "verify"),
+        ]:
+            action = re.sub(pattern, canonical, action)
+    resources = {r["resource_key"] for r in rows if r["resource_key"]}
+    key = body.resource_key or (next(iter(resources)) if len(resources) == 1 else None)
+    bases = {r["base_sha"] for r in rows if r["base_sha"]}
+    base = body.desired_base_sha or (next(iter(bases)) if len(bases) == 1 else None)
+    scope = event or (
+        None
+        if body.normalized_action or body.resource_key
+        else [(r["id"], r["attempt"]) for r in rows]
+    )
+    digest = sha256(
+        json.dumps([root, action, key, base, scope, body.trigger_mode]).encode()
+    ).hexdigest()
+    return digest, key, base
+
+
+def edges(db, plan_id, downstream, ids, policy):
+    db.executemany(
+        "INSERT OR IGNORE INTO plan_edges VALUES (?,?,?,?)",
+        [(plan_id, f"task:{tid}", downstream, policy) for tid in ids],
+    )
+
+
+def bind_task(db, row, workspace, ids=()):
+    tid = row["id"]
+    plan = db.execute(
+        "SELECT id FROM continuation_plans WHERE message_id=?", (row["message_id"],)
+    ).fetchone()
+    # Standalone task roots use a disjoint namespace until joined to a wake node.
+    pid = plan[0] if plan else -tid
+    node = f"task:{tid}"
+    key = resource_locks.repo_key(*workspace[:2]) if workspace else None
+    db.execute(
+        "UPDATE subtasks SET plan_id=?,node_key=?,resource_key=?,base_sha=? WHERE id=?",
+        (pid, node, key, workspace[2] if workspace else None, tid),
+    )
+    edges(
+        db,
+        pid,
+        node,
+        ids,
+        "all_done" if row["on_dep_fail"] == "continue" else "all_succeeded",
+    )
+
+
+def claim_node(db, owner, *resources):
+    """Apply the same readiness fence to worker and main-chat nodes.
+
+    Legacy JSON still supplies failure handling and delivery semantics; v5
+    edges also catch dependencies retried after the plan became ready.
+    """
+    waiting = db.execute(
+        """SELECT 1 FROM plan_edges e JOIN subtasks t
+        ON t.id=CAST(substr(e.upstream_node_id,6) AS INTEGER)
+        WHERE e.downstream_node_id=? AND t.status IN
+        ('running','queued','waiting_approval','paused_budget') LIMIT 1""",
+        (owner,),
+    ).fetchone()
+    if waiting:
+        return "waiting_deps"
+    if resource_locks.acquire(db, owner, *resources):
+        return "waiting_resource"
+    return "running"
+
+
+def recovery_mode(row):
+    from backend.runtime.adapters.base import READ_ONLY_TASK_MODES
+
+    if row["native_session_id"]:
+        return "resume"
+    if (
+        row["recovery_mode"] == "claimed"
+        or row["local_analysis"]
+        or row["task_mode"] in READ_ONLY_TASK_MODES
+        or row["task_mode"] == "research"
+    ):
+        return "safe_replay"
+    return "unknown"
+
+
+def current_base(task):
+    from backend.core import storage
+
+    if not task.get("base_sha"):
+        return True
+    with storage.database() as db:
+        spec = db.execute(
+            "SELECT repo,base_ref,base_sha FROM subtask_workspaces WHERE subtask_id=?",
+            (task["id"],),
+        ).fetchone()
+    if spec is None:
+        # activate() owns the missing-binding error, before any runner starts.
+        return None
+    try:
+        return bool(
+            spec["base_sha"] == task["base_sha"]
+            and task_workspace.resolve_base(Path(spec["repo"]), spec["base_ref"])
+            == tuple(spec)
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def wake_base_current(plan):
+    from backend.core import storage
+
+    if not plan["desired_base_sha"]:
+        return True
+    with storage.database() as db:
+        tasks = db.execute(
+            """SELECT id,base_sha FROM subtasks WHERE id IN
+            (SELECT value FROM json_each(?)) AND base_sha IS NOT NULL
+            AND (? IS NULL OR resource_key=?)""",
+            (plan["wait_for_subtask_ids"], plan["resource_key"], plan["resource_key"]),
+        ).fetchall()
+    return bool(tasks) and all(
+        t["base_sha"] == plan["desired_base_sha"] and current_base(dict(t))
+        for t in tasks
+    )
+
+
+def replan_card(key):
+    return decisions.normalize_decision(
+        {
+            "intent": "replan",
+            "question": BASE_CHANGED,
+            **({"resource_key": key} if key else {}),
+            "options": [
+                {"label": "重新规划", "action_id": "replan"},
+                {"label": "取消", "action_id": "cancel"},
+            ],
+        }
+    )[0]
+
+
+def reserve_callback(db, row, stamp):
+    key = f"callback:{row['id']}:{row['attempt']}"
+    db.execute(
+        """INSERT INTO delivery_outbox(task_id,attempt,terminal_revision,kind,dedupe_key,created_at)
+        VALUES(?,?,1,'callback',?,?) ON CONFLICT(dedupe_key) DO NOTHING""",
+        (row["id"], row["attempt"], key, stamp),
+    )
+    return db.execute(
+        "SELECT id,message_id FROM delivery_outbox WHERE dedupe_key=?", (key,)
+    ).fetchone()

@@ -24,6 +24,10 @@ class RuntimeFailure(ValueError):
     """Raised when a runtime adapter fails to complete a turn."""
 
 
+class RuntimeIndeterminateTurn(RuntimeFailure):
+    """The turn may have executed; callers must not automatically replay it."""
+
+
 class RuntimeIdleTimeout(RuntimeFailure):
     """Raised when the native runtime stops emitting stdout frames."""
 
@@ -114,6 +118,7 @@ class RuntimeTurn:
     json_mode: bool = False
     allow_native_tools: bool = False
     auxiliary: bool = False
+    isolated_auxiliary: bool = False  # Dedicated scratch cwd, not a tool-disabled chat turn.
     main_session: bool = False
     networked_read_only_shell: bool = False
     web_backend: str = ""
@@ -129,6 +134,7 @@ class RuntimeTurn:
     app_mcp_list_subtasks: bool = False  # Main chat only; eligible for the Codex fast path.
     safety_hook_url: str = ""
     safety_secret_file: str = ""
+    on_native_session: Callable[[str, bool], Awaitable[None]] | None = field(default=None, repr=False)
     require_session: bool = False
     stream_response: bool = True
     max_output_tokens: int | None = None
@@ -149,9 +155,12 @@ class RuntimeTurn:
 
     @property
     def shell_network_enabled(self) -> bool:
-        return (self.networked_read_only_shell and self.web_backend in ("native", "builtin", "hybrid")
-                and self.allow_native_tools and self.sandbox == "read-only"
-                and not self.auxiliary and not self.owner_tools and self.subtask_id is None)
+        if not self.allow_native_tools or self.sandbox != "read-only" or self.auxiliary or self.owner_tools:
+            return False
+        # Workers use the host sandbox policy. Only a chat turn needs verified direct input.
+        if self.subtask_id is not None:
+            return True
+        return self.networked_read_only_shell and self.web_backend in ("native", "builtin", "hybrid")
 
     @property
     def encoded_images(self) -> list[tuple[str, str]]:

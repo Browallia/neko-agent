@@ -134,7 +134,7 @@ def test_native_command_protocol(repo, monkeypatch):
     cli = repo.parent / "fake-codex"
     cli.write_text("""#!/usr/bin/env python3
 import json, os, sys
-assert 'sandbox_workspace_write.network_access=true' not in sys.argv
+assert 'sandbox_workspace_write.network_access=true' in sys.argv
 assert os.environ['NEKO_SUBTASK_ID'] == '7'
 assert 'GH_TOKEN' not in os.environ
 for line in sys.stdin:
@@ -337,3 +337,38 @@ def test_explicit_worker_sandbox_respects_existing_checkout_policy(repo, monkeyp
             assert runners.subtask_sandbox(task) == mode
             expected = "read-only" if mode == "read-only" else "workspace-write"
             assert runners.subtask_sandbox(dict(task, _isolated_checkout=True)) == expected
+
+
+def test_linked_git_commit_isolated(repo, request):
+    from pathlib import Path
+
+    from backend.runtime import task_workspace
+
+    if sys.platform != "darwin":
+        request.getfixturevalue("require_bwrap")
+    binding = task_workspace.prepare(str(repo.resolve()), 407)
+    admin = Path(binding["git_dir"])
+    tools = LocalTools(binding["path"], {"PATH": "/usr/bin:/bin"}, development=True, git_dir=admin)
+    with pytest.raises(PermissionError):
+        tools.write_file(".git", "invalid")
+    config_file = repo / ".git/config"
+    original = config_file.read_bytes()
+    for command in (
+        'echo content > note && git add note && git diff --cached --name-only | grep -x note',
+        'git -c user.name=Test -c user.email=test@example.org commit -m test && git status && git diff',
+        f'touch "{repo}/outside" || true; ! cat "{config_file}" && ! cat "{admin}/neko-task.json"',
+    ):
+        code, output = asyncio.run(tools.run_command_result(command))
+        assert code == 0, output
+    assert not (admin / "index.lock").exists() and not (repo / "outside").exists()
+    assert config_file.read_bytes() == original
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).decode().strip() == binding["base_sha"]
+    assert subprocess.check_output(["git", "show", "HEAD:note"], cwd=tools.base) == b"content\n"
+    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=tools.base)
+    # A failed command cannot leave a host-side lock, and a pre-existing lock is never stolen.
+    assert asyncio.run(tools.run_command_result("touch $GIT_DIR/index.lock; false"))[0] != 0
+    assert not (admin / "index.lock").exists()
+    (admin / "index.lock").write_text("held")
+    with pytest.raises(FileExistsError):
+        asyncio.run(tools.run_command_result("echo more >> note && git add note"))
+    assert (admin / "index.lock").read_text() == "held"

@@ -16,6 +16,8 @@ export const boardStatusLabels: Record<BoardStatus, string> = {
 };
 
 type BoardTask = TaskDependencies & {
+  pipeline_key?: string | null;
+  owner?: string;
   dependency_mode?: string | null;
   status: BoardStatus;
 };
@@ -29,15 +31,15 @@ export type BoardGroup<T> = {
 };
 
 export function groupBoardTasks<T extends BoardTask>(tasks: readonly T[]): BoardGroup<T>[] {
-  return groupSubtaskDependencies(tasks)
+  return groupSubtaskDependencies(tasks, task => task.pipeline_key && `${task.owner ?? "main"}:${task.pipeline_key}`)
     .sort((a, b) => b.newestId - a.newestId)
     .map(({ id, rows }) => {
       const roots = rows.filter(row => row.isRoot);
       const downstream = rows.filter(row => !row.isRoot);
       const kind = rows.length === 1 ? "single"
-        : downstream.some(({ task }) => task.dependency_mode === "pipeline") ? "pipeline" : "dependency";
+        : !downstream.length || downstream.some(({ task }) => task.dependency_mode === "pipeline") ? "pipeline" : "dependency";
       // A flow with several starting tasks takes its title from the newest downstream task.
-      const titleTask = roots.length > 1
+      const titleTask = roots.length > 1 && downstream.length
         ? downstream.reduce((latest, row) => row.task.id > latest.task.id ? row : latest).task
         : (roots[0] ?? rows[0]).task;
       return { id, kind, tasks: rows, rootCount: roots.length, titleTask };

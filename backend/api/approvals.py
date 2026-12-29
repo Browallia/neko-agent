@@ -112,17 +112,28 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
         adapter=body.adapter,
     )
 
+    if ctx.scope_type == "subtask":
+        from backend.core.storage import database
+
+        with database() as db:
+            row = db.execute("""SELECT workdir,task_mode FROM subtasks WHERE id=? AND attempt=?
+                                 AND status IN ('running','waiting_approval')""",
+                             (ctx.subtask_id, ctx.subtask_attempt)).fetchone()
+        if not row:
+            return {"decision": "deny", "risk_level": "L3", "reason": "任务已失效"}
+        ctx.workdir, ctx.task_mode = row["workdir"], row["task_mode"]
+        ctx.session_key = f"subtask:{ctx.subtask_id}"
     with safety_context(ctx):
         decision = policy.evaluate(
             tool_name,
             body.tool_input,
             cwd=body.cwd,
-            session_key=body.session_key,
+            session_key=ctx.session_key,
             adapter=body.adapter,
             source=source,
         )
 
-    if decision.level in ("L0", "L1"):
+    if decision.level == "L0":
         return {
             "decision": "allow",
             "risk_level": decision.level,
@@ -168,17 +179,23 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
     if not grant.approved:
         return {
             "decision": "deny",
-            "risk_level": "L2",
+            "risk_level": decision.level,
             "rule_id": decision.rule_id,
             "approval_id": grant.approval_id,
             "status": grant.status,
             "reason": grant.reason or "用户拒绝执行该操作",
         }
 
-    if not broker.verify_and_consume_token(grant.token, decision.fingerprint):
+    with safety_context(ctx):
+        current = policy.evaluate(tool_name, body.tool_input, cwd=body.cwd, session_key=ctx.session_key,
+                                  adapter=ctx.adapter, source=source)
+    if current.level == "L3" or not broker.verify_and_consume_token(
+        grant.token, current.fingerprint, action=tool_name, payload=body.tool_input,
+        resource=current.canonical_resource, attempt=ctx.subtask_attempt,
+    ):
         return {
             "decision": "deny",
-            "risk_level": "L2",
+            "risk_level": decision.level,
             "rule_id": decision.rule_id,
             "approval_id": grant.approval_id,
             "reason": "审批一次性令牌校验失败或已被消费",
@@ -186,7 +203,7 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
 
     return {
         "decision": "allow",
-        "risk_level": "L2",
+        "risk_level": decision.level,
         "rule_id": decision.rule_id,
         "approval_id": grant.approval_id,
         "decision_scope": grant.decision_scope,

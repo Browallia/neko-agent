@@ -190,7 +190,6 @@ MESSAGES = {
         "Couldn't continue automatically. {error}",
     ),
     "chat.stopped": ("已停止回复。", "Reply stopped."),
-    "chat.cancelled": ("已取消发送。", "Message cancelled."),
     "chat.interrupted": (
         "服务重启，回复已中断。",
         "Reply interrupted by a service restart.",

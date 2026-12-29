@@ -10,11 +10,18 @@ import pytest
 from fastapi import HTTPException
 
 from backend import app as web
+from backend.agent import harness, tool_schemas, tools
 from backend.api import events as event_api
 from backend.api import messages
 from backend.core import config, events, storage
 from backend.knowledge import organizer
-from backend.runtime import app_mcp, continuations, subtask_review, subtasks
+from backend.runtime import (
+    app_mcp,
+    budget_guard,
+    continuations,
+    subtask_review,
+    subtasks,
+)
 from backend.runtime.adapters.process import get_current_cancel_token
 
 
@@ -674,15 +681,42 @@ def test_single_dependency_has_one_owner_and_no_review(source, monkeypatch):
     assert len(callbacks(standalone)) == 1 and reviews == [standalone]
 
 
-def test_pending_cancel_releases_only_after_last_plan(source):
+def _record_released_reviews(monkeypatch):
+    reviews = []
+
+    def submit(tid, mid, *, delivery):
+        # Independent connection: the callback and its task link must already be committed.
+        with storage.database() as db:
+            turn = storage.fetch_turn(db, mid)
+        assert turn["callback_subtask_id"] == tid
+        detail = subtasks.detail(tid)
+        assert detail["result_message_id"] == mid
+        assert delivery["attempt"] == detail["attempt"]
+        assert delivery["callback_revision"] == turn["callback_revision"] == 0
+        assert delivery["delivery_status"] == turn["callback_status"]
+        reviews.append((tid, mid))
+        subtask_review.review_subtask(tid, mid, delivery=delivery, use_llm=False)
+
+    monkeypatch.setattr(subtask_review, "submit", submit)
+    return reviews
+
+
+def test_cancel_continuation_releases_deferred_callback_and_submits_review(source, monkeypatch):
+    reviews = _record_released_reviews(monkeypatch)
     first, second = task(source), task(source)
     plans = [schedule(source, first, second, instruction=label) for label in ("汇报", "核查")]
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET task_mode='design' WHERE id=?", (first,))
     finish(first, result="独立前置交付")
     continuations.cancel(plans[0]["id"])
-    assert callbacks(first) == []
+    assert not callbacks(first) and not reviews
     continuations.cancel(plans[1]["id"])
+    [callback] = callbacks(first)
+    assert callback["reply"] == "独立前置交付"
+    assert reviews == [(first, callback["id"])]
+    assert "按推荐方案派发实现" in callback["decision"]
     continuations.recover()
-    assert [callback["reply"] for callback in callbacks(first)] == ["独立前置交付"]
+    assert callbacks(first) == [callback] and reviews == [(first, callback["id"])]
 
 
 def test_waiting_auth_is_visible_even_when_the_plan_triggers(source, monkeypatch):
@@ -720,20 +754,28 @@ def test_failed_plan_folds_earlier_deliveries_into_notice(source, block):
     assert len(callbacks(second)) == 1
 
 
-@pytest.mark.parametrize("outcome", ["error", "stop", "missing"])
-def test_triggered_delivery_fallback_survives_retries(source, outcome):
+@pytest.mark.parametrize("outcome", ["error", "stop", "next_turn", "finish_delivery"])
+def test_triggered_delivery_fallback_survives_retries(source, monkeypatch, outcome):
+    reviews = _record_released_reviews(monkeypatch)
     tid = task(source)
     plan = schedule(source, tid)
-    finish(tid, result="必须看到的子任务结果")
+    finish(tid, result=(
+        "<closeout>\nstatus: partial\nanswer: 必须看到的子任务结果\nnext: 开发常驻适配器\n</closeout>"
+    ))
     _, turn = continuations.next_turn()
     mid = turn["id"]
-    if outcome == "missing":
+    if outcome in ("next_turn", "finish_delivery"):
         with storage.database() as db:
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("DELETE FROM messages WHERE id=?", (mid,))
-        continuations.recover()
-        assert len(callbacks(tid)) == 1
-        assert "必须看到的子任务结果" in callbacks(tid)[0]["reply"]
+        if outcome == "next_turn":
+            assert continuations.next_turn() is None
+        else:
+            assert continuations.finish_delivery(plan["id"], mid) is None
+        [callback] = callbacks(tid)
+        assert "必须看到的子任务结果" in callback["reply"]
+        assert "开发常驻适配器" in callback["decision"]
+        assert reviews == [(tid, callback["id"])]
     else:
         reply = continuations.finish_delivery(
             plan["id"], mid, "模型断线" if outcome == "error" else None, stopped=outcome == "stop",
@@ -741,9 +783,11 @@ def test_triggered_delivery_fallback_survives_retries(source, outcome):
         assert "必须看到的子任务结果" in reply
         assert ("模型断线" if outcome == "error" else "已停止回复") in reply
         assert continuations.finish_delivery(plan["id"], mid)["reply"] == reply
-        assert not callbacks(tid)
+        assert not callbacks(tid) and not reviews
+    before_recovery = reviews[:]
     continuations.recover()
     assert not continuations.has_ready()
+    assert reviews == before_recovery
 
 
 @pytest.mark.parametrize(("stopped", "expected"), [
@@ -774,7 +818,8 @@ def test_successful_plan_clears_deferred_debt_before_another_plan_cancels(source
 
 
 @pytest.mark.parametrize("outcome", ["success", "cancel", "failed_dep", "skipped_dep", "restart"])
-def test_depends_on_chain_releases_or_delivers_upstream(source, outcome):
+def test_depends_on_chain_releases_or_delivers_upstream(source, monkeypatch, outcome):
+    reviews = _record_released_reviews(monkeypatch)
     first = task(source)
     middle = task(source, depends_on=[first], status="queued", dependency_mode="pipeline")
     other_deps = []
@@ -787,7 +832,7 @@ def test_depends_on_chain_releases_or_delivers_upstream(source, outcome):
     finish(first, result="第一阶段结论")
     assert subtasks.claim()["id"] == middle
     finish(middle, result="第二阶段结论")
-    assert not callbacks(first) and not callbacks(middle)
+    assert not callbacks(first) and not callbacks(middle) and not reviews
     if outcome == "success":
         claimed = subtasks.claim()
         assert claimed["id"] == last
@@ -806,23 +851,177 @@ def test_depends_on_chain_releases_or_delivers_upstream(source, outcome):
         assert "服务重启" in callbacks(last)[0]["reply"]
     else:
         assert subtasks.claim() is None
-    continuations.recover()
     if outcome == "success":
         assert not callbacks(first) and not callbacks(middle)
+        assert reviews == [(last, callbacks(last)[0]["id"])]
     else:
-        assert [item["reply"] for item in callbacks(first)] == ["第一阶段结论"]
-        assert [item["reply"] for item in callbacks(middle)] == ["第二阶段结论"]
+        [first_callback], [middle_callback] = callbacks(first), callbacks(middle)
+        assert first_callback["reply"] == "第一阶段结论"
+        assert middle_callback["reply"] == "第二阶段结论"
+        assert reviews == [(middle, middle_callback["id"]), (first, first_callback["id"])]
+    before_recovery = reviews[:]
+    continuations.recover()
+    assert reviews == before_recovery
 
 
-def test_restart_releases_an_orphaned_persisted_claim(source):
+@pytest.mark.parametrize("orphan", ["persisted_claim", "missing_turn"])
+def test_restart_releases_an_orphaned_persisted_claim(source, monkeypatch, orphan):
+    reviews = _record_released_reviews(monkeypatch)
+    first = task(source)
+    deps = (first, task(source)) if orphan == "persisted_claim" else (first,)
+    plan = schedule(source, *deps)
+    finish(first, result=(
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nnext: 开发常驻适配器\n</closeout>"
+    ))
+    assert not callbacks(first) and not reviews
+    if orphan == "persisted_claim":
+        with storage.database() as db:
+            db.execute("UPDATE continuation_plans SET status='failed' WHERE id=?", (plan["id"],))
+    else:
+        _, turn = continuations.next_turn()
+        with storage.database() as db:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("DELETE FROM messages WHERE id=?", (turn["id"],))
+    for _ in range(2):
+        continuations.recover()
+    [callback] = callbacks(first)
+    assert reviews == [(first, callback["id"])]
+    assert "开发常驻适配器" in callback["decision"]
+
+
+def test_followup_flushes_deferred_callback_without_review(source, monkeypatch):
+    reviews = _record_released_reviews(monkeypatch)
     first, second = task(source), task(source)
     plan = schedule(source, first, second)
     finish(first)
+    assert not callbacks(first)
+    subtasks.send_message(first, "追加核查")
+    continuations.cancel(plan["id"])
+    [callback] = callbacks(first)
+    assert callback["decision"] is None
+    assert not reviews
+
+
+@pytest.mark.parametrize("use_snapshot", [False, True])
+@pytest.mark.parametrize("followup_at", ["queued", "running", "done_in_drawer", "during_polish"])
+def test_cancel_then_followup_drops_stale_review(source, monkeypatch, use_snapshot, followup_at):
+    pending = []
+    monkeypatch.setattr(subtask_review, "submit", lambda tid, mid, *, delivery: pending.append((tid, mid, delivery)))
+    first, second = task(source), task(source)
+    plan = schedule(source, first, second)
+    finish(first, result=(
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nnext: 开发常驻适配器\n</closeout>"
+    ))
+    continuations.cancel(plan["id"])
+    [(tid, mid, delivery)] = pending
+    assert tid == first
     with storage.database() as db:
-        db.execute("UPDATE continuation_plans SET status='failed' WHERE id=?", (plan["id"],))
-    for _ in range(2):
-        continuations.recover()
-    assert len(callbacks(first)) == 1
+        initial = storage.fetch_turn(db, mid)
+    assert initial["callback_status"] == "done" and initial["decision"] is None
+
+    def follow_up():
+        receipt = subtasks.send_message(first, "追加核查", source="drawer")
+        assert receipt["subtask"]["status"] == "queued"
+        if followup_at in ("running", "done_in_drawer"):
+            assert subtasks.claim()["id"] == first
+        if followup_at == "done_in_drawer":
+            with storage.database() as db:
+                db.execute(
+                    "UPDATE subtask_messages SET status='processing',attempt=2 WHERE subtask_id=? AND status='pending'",
+                    (first,),
+                )
+            subtasks.finish(first, 2, "done", "抽屉追问已完成")
+        assert subtasks.detail(first)["result_message_id"] == mid
+
+    if followup_at == "during_polish":
+        monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: ["test"])
+
+        def polish(*_, **__):
+            follow_up()
+            return {"reply": "冒烟验证全部通过，接下来可以开发常驻适配器。"}
+
+        monkeypatch.setattr(subtask_review.aux_llm, "complete", polish)
+    else:
+        follow_up()
+        monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: pytest.fail("过期回执不应请求润色"))
+
+    assert subtask_review.review_subtask(tid, mid, delivery=delivery if use_snapshot else None) is None
+    detail = subtasks.detail(first)
+    assert detail["attempt"] == 2
+    assert detail["status"] == {"done_in_drawer": "done", "during_polish": "queued"}.get(followup_at, followup_at)
+    with storage.database() as db:
+        persisted = storage.fetch_turn(db, mid)
+    assert persisted == initial
+
+
+@pytest.mark.parametrize("changed_during_polish", [False, True])
+def test_released_review_does_not_overwrite_new_callback_revision(source, monkeypatch, changed_during_polish):
+    pending = []
+    monkeypatch.setattr(subtask_review, "submit", lambda tid, mid, *, delivery: pending.append((tid, mid, delivery)))
+    first, second = task(source), task(source)
+    plan = schedule(source, first, second)
+    finish(first, result=(
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nnext: 开发常驻适配器\n</closeout>"
+    ))
+    continuations.cancel(plan["id"])
+    [(tid, mid, delivery)] = pending
+    assert delivery["callback_revision"] == 0
+    newer_reply = "新版回执：全部冒烟用例通过。"
+
+    def update_callback():
+        with storage.database() as db:
+            db.execute("UPDATE messages SET reply=? WHERE id=?", (newer_reply, mid))
+
+    if changed_during_polish:
+        monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: ["test"])
+
+        def polish(*_, **__):
+            update_callback()
+            return {"reply": "冒烟验证全部通过，接下来可以开发常驻适配器。"}
+
+        monkeypatch.setattr(subtask_review.aux_llm, "complete", polish)
+    else:
+        update_callback()
+        monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: pytest.fail("过期回执不应请求润色"))
+
+    assert subtask_review.review_subtask(tid, mid, delivery=delivery) is None
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, mid)
+    assert turn["reply"] == newer_reply
+    assert turn["callback_revision"] == 1 and turn["decision"] is None
+
+
+def test_budget_stop_reviews_released_callbacks_only_after_commit(source, monkeypatch):
+    reviews = _record_released_reviews(monkeypatch)
+    tid = task(source)
+    plan = schedule(source, tid)
+    finish(tid, result=(
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nnext: 开发常驻适配器\n</closeout>"
+    ))
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM continuation_plans WHERE id=?", (plan["id"],)).fetchone()
+        budget_guard.pause_plan(db, row, budget_guard.LimitHit("pipeline", f"chain:{source}", "tokens", 100, 100))
+        mid = db.execute("SELECT message_id FROM budget_pauses").fetchone()[0]
+    assert not callbacks(tid) and not reviews
+
+    def stop(db):
+        db.execute("BEGIN IMMEDIATE")
+        card = storage.fetch_turn(db, mid)["decision"]
+        card["resolution"] = {}
+        budget_guard.resolve_budget_pause(db, mid, card, "stop")
+        assert not reviews
+
+    with pytest.raises(RuntimeError, match="rollback"), storage.database() as db:
+        stop(db)
+        raise RuntimeError("rollback")
+    assert not callbacks(tid) and not reviews
+    with storage.database() as db:
+        stop(db)
+    [callback] = callbacks(tid)
+    assert reviews == [(tid, callback["id"])]
+    assert "开发常驻适配器" in callback["decision"]
+    continuations.recover()
+    assert reviews == [(tid, callback["id"])]
 
 
 @pytest.mark.parametrize("outcome", ["success", "cancel", "orphan"])
@@ -1255,3 +1454,198 @@ def test_dependency_root_legacy_cycle_is_bounded(source):
                            (json.dumps([second]), first)).fetchone()
         root = subtasks._resolve_dependency_root(db, start, first, "failed")
     assert root["root_subtask_id"] == second
+
+
+def test_pipeline_role_relay_with_shared_checkout(source, tmp_path, monkeypatch):
+    import subprocess
+
+    from backend.runtime import subtask_workspaces
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "base", "--allow-empty"], cwd=repo, check=True)
+    monkeypatch.setattr(subtasks, "resolve_route", lambda provider, model, *_: (provider, model, None))
+    monkeypatch.setattr(subtasks.codex_catalog, "resolve_effort", lambda *_a, **_kw: "")
+    ids = []
+    for mode, model in [("execute", "a"), ("review", "b")] * 2:
+        node = subtasks.enqueue_for_message(
+            source, "work", "handoff", target_provider="codex", target_model=model,
+            task_kind="code", task_mode=mode, workdir=(str(repo) + "/." if mode == "review" else None if ids else str(repo)),
+            dependency_mode="pipeline", depends_on=ids[-1:],
+        )
+        ids.append(node["id"])
+    paths = set()
+    for index, tid in enumerate(ids):
+        node = subtasks.claim()
+        assert node["id"] == tid
+        binding = subtask_workspaces.activate(node, subtasks.event)
+        paths.add(node["workdir"])
+        assert binding["task_id"] == ids[0]
+        sid = f"session-{index % 2}"
+        assert node["native_session_id"] == (sid if index >= 2 else None)
+        assert node["resume_from_subtask_id"] == (ids[index-2] if index >= 2 else None)
+        if index:
+            with storage.database() as db:
+                subtasks.task_messages(db, node)
+            assert f"report-{index-1}" in node["_dependency_digest"]
+        subtasks.save_native_session(tid, 1, sid)
+        assert subtasks.detail(tid)["resumed_from_subtask_id"] == (ids[index-2] if index >= 2 else None)
+        with storage.database() as db:
+            db.execute("UPDATE subtask_messages SET status='done' WHERE subtask_id=?", (tid,))
+        finish(tid, result=f"report-{index}")
+    assert len(paths) == 1 and str(repo) not in paths
+    with storage.database() as db:
+        turn = {"callback_subtask_id": ids[-1]}
+        subtasks.relay.hydrate(db, [turn])
+    assert list(turn["pipeline_nodes"]) == ids
+    last = turn["pipeline_nodes"][ids[-1]]
+    assert last["resume_from_subtask_id"] is None
+    assert last["resumed_from_subtask_id"] == ids[1]
+    assert last["pipeline_key"] == turn["pipeline_nodes"][ids[0]]["pipeline_key"]
+    for item in (subtasks.detail(ids[-1]), subtasks.execution(ids[-1])):
+        assert item["resumed_from_subtask_id"] == ids[1]
+        assert item["resumed_from_summary"]["summary"] == "report-1"
+        assert item["resumed_from_summary"]["status"] == "done"
+    assert subtasks.listing(before=None, limit=50)["items"][0]["resumed_from_subtask_id"] == ids[1]
+    assert "session-1" not in json.dumps(turn)
+
+
+@pytest.mark.parametrize("change", ["model", "provider", "mode", "workdir", "fresh", "invalid", "expired", "unrelated"])
+def test_relay_boundaries_and_cold_fallback(source, change):
+    parent = task(source)
+    subtasks.save_native_session(parent, 1, "invalid session" if change == "invalid" else "old")
+    finish(parent)
+    tid = task(source, status="queued", depends_on=[] if change == "unrelated" else [parent])
+    with storage.database() as db:
+        db.execute("""UPDATE subtasks SET target_model=?,target_provider=?,task_mode=?,workdir=?,fresh_session=?
+                      WHERE id=?""", ("other" if change == "model" else "test",
+                                       "other" if change == "provider" else "codex",
+                                       "review" if change == "mode" else "execute",
+                                       str(config.ROOT) if change == "workdir" else None, change == "fresh", tid))
+    node = subtasks.claim()
+    if change == "expired":
+        assert node["resume_from_subtask_id"] == parent
+        # Adapter rejected the expired session before input and started cold.
+        subtasks.save_native_session(tid, 1, "replacement")
+        with storage.database() as db:
+            node = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        assert node["native_session_id"] == "replacement"
+        assert subtasks.detail(tid)["resumed_from_subtask_id"] is None
+    else:
+        assert node["native_session_id"] is None
+    assert node["resume_from_subtask_id"] is None
+
+
+def test_dispatch_prompt_explains_same_role_continuation():
+    schema = next(item["function"] for item in tool_schemas.TOOLS if item["function"]["name"] == "dispatch_subtask")
+    fields = schema["parameters"]["properties"]
+    assert "full_access" in harness.CORE_RULES and "temporary files" in harness.CORE_RULES
+    assert "depends_on" in harness.CORE_RULES and "Omit `fresh_session`" in harness.CORE_RULES
+    assert "browser use" in fields["task_mode"]["description"]
+    assert "omit if it was omitted" in fields["workdir"]["description"]
+    assert "Omit for same-role continuations" in fields["fresh_session"]["description"]
+
+
+@pytest.mark.parametrize("change", [None, "mode", "fresh", "explicit-default"])
+def test_dispatch_research_continuation_preserves_native_session(source, tmp_path, monkeypatch, change):
+    monkeypatch.setattr(config, "SUBTASK_WORKDIR", str(tmp_path))
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **k: ("codex", "test", None))
+    monkeypatch.setattr(subtasks, "is_runner_quota_exhausted", lambda _: False)
+    parent = task(source)
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET task_mode='research' WHERE id=?", (parent,))
+    subtasks.save_native_session(parent, 1, "research-session")
+    finish(parent)
+    args = {"prompt": "Continue the interface research.", "target_provider": "codex",
+            "target_model": "test", "task_mode": "research", "depends_on": [parent]}
+    if change == "mode":
+        args["task_mode"] = "execute"
+    elif change == "fresh":
+        args["fresh_session"] = True
+    elif change == "explicit-default":
+        args["workdir"] = str(tmp_path)
+    ok, payload, _, _ = tools.execute_tool("dispatch_subtask", args, {"id": new_source()})
+    assert ok, payload
+    node = subtasks.claim()
+    assert node["id"] == payload["subtask_id"]
+    assert node["task_mode"] == args["task_mode"]
+    assert node["workdir"] == args.get("workdir")
+    assert node["resume_from_subtask_id"] == (parent if change is None else None)
+    assert node["native_session_id"] == ("research-session" if change is None else None)
+
+
+def test_relay_through_continuation_wake(source, monkeypatch):
+    parent = task(source)
+    subtasks.save_native_session(parent, 1, "session-a")
+    schedule(source, parent)
+    finish(parent, result="first delivery")
+    pid, turn = continuations.next_turn()
+    assert turn["continuation_meta"]["root_plan_id"] == pid
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *_: ("codex", "test", None))
+    monkeypatch.setattr(subtasks.codex_catalog, "resolve_effort", lambda *_a, **_kw: "")
+    subtasks.enqueue_for_message(turn["id"], "work", "continue")
+    node = subtasks.claim()
+    assert node["resume_from_subtask_id"] == parent
+    with storage.database() as db:
+        subtasks.task_messages(db, node)
+    assert "first delivery" in node["_dependency_digest"]
+    with storage.database() as db:
+        db.execute("UPDATE subtask_messages SET status='done' WHERE subtask_id=?", (node["id"],))
+    finish(node["id"], result="second delivery")
+    subtasks.enqueue_for_message(turn["id"], "work", "continue again")
+    assert subtasks.claim()["resume_from_subtask_id"] == node["id"]
+
+
+def test_relay_fanout_never_borrows_active_session(source):
+    parent = task(source)
+    subtasks.save_native_session(parent, 1, "original")
+    finish(parent)
+    for _ in range(2):
+        task(source, status="queued", depends_on=[parent])
+    assert subtasks.claim()["native_session_id"] == "original"
+    assert subtasks.claim()["native_session_id"] is None
+
+
+@pytest.mark.parametrize("resumed", [True, False])
+def test_relay_adapter_confirms_or_replaces_session(source, monkeypatch, resumed):
+    from backend.runtime.adapters import RuntimeEvent
+
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *_a, **_kw: ("codex", "test", None))
+    monkeypatch.setattr(config, "CODEX_BIN", "codex")
+    sessions = []
+
+    class Adapter:
+        async def stream(self, turn, cancel_event):
+            sessions.append(turn.session_id)
+            assert not turn.require_session
+            assert "prior review" in turn.user_text
+            yield RuntimeEvent("session", turn.session_id if resumed else "replacement", {"resumed": resumed})
+            yield RuntimeEvent("delta", "done")
+            yield RuntimeEvent("done")
+
+    monkeypatch.setattr("backend.runtime.adapters.get_adapter", lambda name: Adapter())
+    parent = task(source)
+    subtasks.save_native_session(parent, 1, "expired")
+    finish(parent, result="prior review")
+    tid = task(source, status="queued", depends_on=[parent])
+    asyncio.run(subtasks.execute(subtasks.claim()))
+    assert sessions == ["expired"], subtasks.detail(tid)["error"]
+    result = subtasks.detail(tid)
+    assert result["status"] == "done"
+    assert result["native_session_id"] == ("expired" if resumed else "replacement")
+    assert result["resumed_from_subtask_id"] == (parent if resumed else None)
+    assert result["resume_from_subtask_id"] is None
+
+
+@pytest.mark.parametrize("previous", ["a", "b", None])
+def test_relay_matches_concrete_not_default_alias(source, monkeypatch, previous):
+    monkeypatch.setattr(subtasks.codex_catalog, "resolve_default", lambda _: "a")
+    parent = task(source, status="done")
+    child = task(source, status="queued", depends_on=[parent])
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET target_model='default' WHERE id IN (?,?)", (parent, child))
+        db.execute("UPDATE subtasks SET native_session_id='sid',runner_meta=? WHERE id=?",
+                   (json.dumps({"resolved_model": previous}), parent))
+    assert subtasks.claim()["native_session_id"] == ("sid" if previous == "a" else None)

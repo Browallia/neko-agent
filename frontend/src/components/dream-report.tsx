@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { tr } from "../i18n/index.ts";
 import { ArrowUpRight, BookOpen, ChevronDown, Download, History, ListTodo, LockKeyhole, MoonStar, NotebookPen, ShieldCheck, Sparkles } from "lucide-react";
 import { digestSensitivityLabels, dreamDetailsAvailable, dreamMetrics, filterDreamReport, proposalLabels, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type DreamReport, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
@@ -64,11 +65,24 @@ export function DreamReportView({
   resolving: ProposalResolution | null;
   updateTopic: UpdateTopic; dismissTopicAction: DismissTopicAction;
 }) {
+  const [expandedDay, setExpandedDay] = useState("");
   const entry = entries.find((item) => item.day === day) || entries[0];
   if (!entry) return null;
   const report = entry.report?.version === 2 ? filterDreamReport(entry.report, space) : null;
   const pending = report?.proposals.filter((item) => item.status === "pending") ?? [];
-  const review = report?.proposals.filter((item) => item.status === "review") ?? [];
+  const showAll = expandedDay === entry.day;
+  // One allowance across both columns. Always leave conflicts visible.
+  let actionCount = report?.conflicts_text ? 1 : 0;
+  function visible<T>(items: T[]) {
+    const remaining = Math.max(0, 5 - actionCount);
+    actionCount += items.length;
+    return showAll ? items : items.slice(0, remaining);
+  }
+  const visiblePending = visible(pending);
+  const visibleTodos = visible(report?.todos ?? []);
+  const followups = new Map(report?.topics.map(topic => [topic.topic_id, visible(topicFollowupTexts(topic))]));
+  const review = visible(report?.proposals.filter((item) => item.status === "review") ?? []);
+  const hidden = actionCount - 5;
   const history = report?.proposals.filter((item) => item.status !== "pending" && item.status !== "review") ?? [];
   const hasDetails = report ? dreamDetailsAvailable(report) : !space && Boolean(entry.memory.trim());
   const emptySpace = Boolean(space) && !hasDetails;
@@ -114,9 +128,13 @@ export function DreamReportView({
           {hasDetails && (!report ? <div className="dream-section"><Markdown text={entry.memory} /></div> : <div className="dream-columns">
             <div>
               <CrossDomainSignals report={report} />
-              {report.todos.length > 0 && <section className="dream-section">
+              {hidden > 0 && <button type="button" className="pill" aria-expanded={showAll}
+                onClick={() => setExpandedDay(showAll ? "" : entry.day)}>
+                {showAll ? tr("收起") : tr("展开其余 {0} 条", hidden)} <ChevronDown aria-hidden="true" />
+              </button>}
+              {visibleTodos.length > 0 && <section className="dream-section">
                 <h3><ListTodo aria-hidden="true" />{tr("待办与提醒")}</h3>
-                {report.todos.map((item) => <TopicTodoRow key={item.message_id} item={item}
+                {visibleTodos.map((item) => <TopicTodoRow key={item.message_id} item={item}
                   done={item.archived || (todoStates.get(item.message_id) ?? (item.status === "done"))} toggle={toggle}
                   context={[item.space_name, item.topic_title].filter(Boolean).join(" · ")} />)}
               </section>}
@@ -130,7 +148,7 @@ export function DreamReportView({
                   {topic.summary && !topic.key_conclusions.includes(topic.summary) && <p>{topic.summary}</p>}
                   {topic.key_conclusions.length > 0 && <ul>{topic.key_conclusions.map((text) => <li key={text}>{text}</li>)}</ul>}
                   <TopicWait wait_state={topic.wait_state} wait_note={topic.wait_note} />
-                  <TopicFollowups id={topic.topic_id} status={topic.status} actions={topicFollowupTexts(topic)}
+                  <TopicFollowups id={topic.topic_id} status={topic.status} actions={followups.get(topic.topic_id) ?? []}
                     update={updateTopic} dismiss={dismissTopicAction} />
                   <div className="topic-actions">
                     {topic.latest_message_id != null && <button type="button" onClick={() => locate(topic.latest_message_id!)}>{tr("定位原文")} <ArrowUpRight /></button>}
@@ -146,7 +164,7 @@ export function DreamReportView({
             <div>
               {pending.length > 0 && <section className="dream-section">
                 <h3><Sparkles aria-hidden="true" />{tr("待确认提案")}</h3>
-                <ul className="dream-proposals">{pending.map((item) => <li key={item.id}>
+                <ul className="dream-proposals">{visiblePending.map((item) => <li key={item.id}>
                   {item.kind === "skill" ? <SkillProposalCard skill={item.skill} text={item.text}
                     id={item.id} resolving={resolving} locate={locate}
                     onResolve={(action) => void resolveProposal(item.id, action)} /> : <>

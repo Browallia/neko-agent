@@ -22,7 +22,9 @@ from backend.core import config
 from backend.knowledge.router import SECRET
 from backend.runtime.step_summary import redact_sensitive
 
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENT_MIB = 30
+MAX_ATTACHMENT_BYTES = MAX_ATTACHMENT_MIB * 1024 * 1024
+MAX_IMAGE_BYTES = MAX_ATTACHMENT_BYTES
 MAX_IMAGES = 4
 DEFAULT_STORE_BYTES = 1024**3
 EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
@@ -340,10 +342,10 @@ def stage_image(source_path, *, allowed_roots, workdir, caption="", fresh_since=
         if fresh_since is not None and info.st_mtime < fresh_since:
             raise MediaError("图片文件早于本次任务")
         if info.st_size > MAX_IMAGE_BYTES:
-            raise MediaError("图片大小超过 10 MiB")
+            raise MediaError(f"图片大小超过 {MAX_ATTACHMENT_MIB} MiB")
         data = file.read(MAX_IMAGE_BYTES + 1)
     if len(data) > MAX_IMAGE_BYTES:
-        raise MediaError("图片大小超过 10 MiB")
+        raise MediaError(f"图片大小超过 {MAX_ATTACHMENT_MIB} MiB")
     mime, width, height = bitmap_info(data)
     size = len(data)
     digest = hashlib.sha256(data).hexdigest()

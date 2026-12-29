@@ -13,7 +13,7 @@ test("the main chat sends during generation and two tabs converge with a refresh
   const browser = await chromium.launch();
   try {
     const { port } = server.httpServer.address();
-    const context = await browser.newContext();
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const requests = [];
     const clients = new Set();
     const state = {
@@ -82,12 +82,13 @@ test("the main chat sends during generation and two tabs converge with a refresh
     }
     await Promise.all(pages.map((page) => page.goto(`http://127.0.0.1:${port}`)));
     try {
-      await Promise.all(pages.map((page) => page.waitForFunction(() => document.querySelector("#turn10 .reply")?.textContent.includes("已有前缀"))));
+      await Promise.all(pages.map((page) => page.locator("#turn10 .cat-thinking").waitFor()));
       const [sender, other] = pages;
       publish({ type: "chat_delta", id: 10, seq: 2, delta: "过时文本" });
-      publish({ type: "chat_delta", id: 10, seq: 4, delta: "继续" });
-      await other.waitForFunction(() => document.querySelector("#turn10 .reply")?.textContent.includes("已有前缀继续"));
-      assert.doesNotMatch(await other.locator("#turn10 .reply").textContent(), /过时文本/);
+      publish({ type: "chat_delta", id: 10, seq: 4, delta: "新增草稿" });
+      publish({ type: "chat_status", id: 10, status: "正在联网检索…" });
+      await other.locator("#turn10 .cat-thinking").getByRole("button", { name: /正在联网检索/ }).waitFor();
+      assert.doesNotMatch(await other.locator("#turn10 .reply").textContent(), /已有前缀|过时文本|新增草稿/);
       const reads = requests.length;
       const input = sender.getByRole("textbox", { name: "消息", exact: true });
       await input.fill("追加消息");
@@ -103,9 +104,11 @@ test("the main chat sends during generation and two tabs converge with a refresh
       state.messages[0] = { ...state.messages[0], steer_status: "merged", merged_into_id: 11 };
       const running = { ...state.messages[1], steer_status: "running" };
       publish({ type: "chat_steered", id: 11, from_id: 10, to_id: 11, claimed_ids: [11], turn: running });
-      publish({ type: "chat_delta", id: 11, seq: 1, delta: "最终回复" });
-      await other.locator("#turn11 .reply").getByText("最终回复").waitFor();
-      const done = { ...running, steer_status: "done", reply: "最终回复" };
+      publish({ type: "chat_delta", id: 11, seq: 1, delta: "草稿不应显示" });
+      await other.locator("#turn11 .cat-thinking").waitFor();
+      assert.doesNotMatch(await other.locator("#turn11 .reply").textContent(), /草稿不应显示/);
+      const done = { ...running, steer_status: "done", reply: "长报告正文", reply_preview: "最终回复",
+        report_path: "message-11-report.md", report_chars: 700 };
       state.messages[1] = done;
       state.generating_message_id = null;
       publish({ type: "chat_done", id: 11, turn: done });
@@ -120,6 +123,7 @@ test("the main chat sends during generation and two tabs converge with a refresh
       );
       for (const page of pages) {
         await page.locator("#turn11 .reply").getByText("最终回复").waitFor();
+        assert.doesNotMatch(await page.locator("#turn11 .reply").textContent(), /长报告正文/);
         await page.waitForFunction(() => !document.querySelector(".stop-reply-btn"));
         assert.equal(await page.locator("#turn10 .reply").count(), 0);
       }

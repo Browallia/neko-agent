@@ -11,7 +11,7 @@ test("a new watch uses the minimal declared page and interval, with a quiet firs
     name: "新书到馆", instruction: "有新书时告诉我", schedule_mode: "interval", interval_minutes: 120, weekdays: null,
     gate_type: "web_hash", gate_config: { url: "https://example.com/books" },
     notify_policy: "auto", notify_on_init: false, active_window_start: null, active_window_end: null,
-    target_space: null, target_topic_id: null, max_llm_runs_per_day: 6,
+    target_space: null, target_topic_id: null, max_llm_runs_per_day: 18,
   } });
 });
 
@@ -30,13 +30,14 @@ test("weekly times and limits are validated with overnight ranges", () => {
 
 test("editing retains existing filters and routing, but does not send read-only backend fields", () => {
   const job: WatchJob = { id: 2, kind: "custom_watch", at: "00:00", enabled: 0, last_run: null, result: "",
-    watch: { ...watchPayload(draft).watch, next_run_at: null, notify_on_init: 0,
+    watch: { ...watchPayload(draft).watch, max_llm_runs_per_day: 6, next_run_at: null, notify_on_init: 0,
       gate_type: "json_field", gate_config: { url: draft.url, json_path: "$.inventory", match_op: "gt", match_value: 0 },
       target_space: "life", target_topic_id: 43, notify_policy: "push_now",
     },
   };
   const values = watchDraft(job);
   const saved = watchPayload({ ...values, name: "补货提醒" }, job);
+  assert.equal(saved.watch.max_llm_runs_per_day, 6);
   assert.equal(saved.watch.name, "补货提醒");
   assert.equal(saved.watch.notify_on_init, false);
   assert.equal(saved.watch.notify_policy, "push_now");
@@ -62,6 +63,7 @@ test("watch history and errors never expose internal status or unsafe links", ()
 
 test("delivery settings send only changed keys and convert strings to API booleans/numbers", () => {
   const settings = deliveryValues({});
+  assert.equal(settings.delivery_urgent_reserve, "9");
   assert.deepEqual(deliveryPatch(settings, {}), {});
   assert.deepEqual(deliveryPatch(settings, { delivery_daily_preset: "strict", delivery_gate_enabled: "false", delivery_dedup_hours: "0" }), {
     delivery_daily_preset: "strict", delivery_gate_enabled: false, delivery_dedup_hours: 0,
@@ -69,7 +71,7 @@ test("delivery settings send only changed keys and convert strings to API boolea
   assert.deepEqual(deliveryPatch(settings, { delivery_daily_preset: "custom", delivery_daily_limit: "12", delivery_urgent_reserve: "2" }), {
     delivery_daily_preset: "custom", delivery_daily_limit: 12, delivery_urgent_reserve: 2,
   });
-  assert.deepEqual(deliveryPatch(settings, { delivery_daily_preset: "custom" }), { delivery_daily_preset: "custom", delivery_daily_limit: 10 });
+  assert.deepEqual(deliveryPatch(settings, { delivery_daily_preset: "custom" }), { delivery_daily_preset: "custom", delivery_daily_limit: 30 });
   assert.deepEqual(deliveryPatch(settings, { delivery_quiet_start: "22:30", delivery_quiet_end: "07:00" }), {
     delivery_quiet_start: "22:30", delivery_quiet_end: "07:00",
   });

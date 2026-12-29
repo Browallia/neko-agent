@@ -623,3 +623,36 @@ print(json.dumps({{"event": "result", "result": {{"response": "agy-done", "usage
         s["item_id"] == "s1" and s["kind"] == "command" and s["status"] == "done" and "5 passed" in (s["output_preview"] or "")
         for s in seen_steps
     )
+
+
+def test_main_dispatch_race(batch_a_home, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(subtasks, "routes", lambda: {"ollama": ["model"]})
+    with storage.database() as db:
+        mid = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES('test','','now',0)").lastrowid
+
+    def dispatch(key):
+        return subtasks.enqueue_for_message(mid, None, "test", target_provider="ollama",
+                                            _dispatch_key=f"main:{mid}:{key}")["id"]
+
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(dispatch, ["one", "one"])
+    assert a == b != dispatch("two")
+
+
+def test_http_dispatch_key_owns_one_receipt(batch_a_client, monkeypatch):
+    monkeypatch.setattr(subtasks, "routes", lambda: {"ollama": ["model"]})
+
+    async def check():
+        async with batch_a_client() as client:
+            replies = [await client.post("/api/subtasks", headers={"Idempotency-Key": key},
+                                         json={"target_provider": "ollama", "prompt": "test"})
+                       for key in ("first", "first", "again")]
+            assert all(reply.status_code == 201 for reply in replies)
+            a, b, c = (reply.json()["id"] for reply in replies)
+            assert a == b != c
+        with storage.database() as db:
+            assert db.execute("SELECT count(*) FROM messages WHERE context_kind='subtask_receipt'").fetchone()[0] == 2
+
+    asyncio.run(check())

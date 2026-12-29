@@ -19,7 +19,7 @@ from pydantic import TypeAdapter
 from backend.core import storage
 from backend.knowledge.router import SECRET
 from backend.plugins.manifest import PLUGIN_ID
-from backend.runtime import continuations, subtask_workspaces, subtasks
+from backend.runtime import budget_guard, continuations, subtask_workspaces, subtasks
 
 logger = logging.getLogger(__name__)
 _OWNER = re.compile(PLUGIN_ID.pattern + r"/[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}")
@@ -28,7 +28,7 @@ _IDS = TypeAdapter(list[continuations.TaskId])
 _FINAL = continuations.TERMINAL | {"paused_budget"}
 _LABELS = {
     "done": "已完成", "partial": "部分完成", "blocked": "遇到阻碍",
-    "waiting_auth": "等待授权", "paused_budget": "已达到运行上限",
+    "waiting_auth": "等待授权", "paused_budget": budget_guard.LIMIT_NOTICE,
     "failed": "未完成", "cancelled": "已取消",
 }
 _POLL = 2
@@ -110,7 +110,7 @@ def _task_card(row):
     if status == "waiting_approval":
         progress = "等待安全确认"
     elif status == "paused_budget":
-        progress = "已达到后台运行上限"
+        progress = budget_guard.LIMIT_NOTICE
     elif status in ("queued", "running") and row["progress"]:
         progress = subtasks.safe_detail(row["progress"], row["workdir"])[:200]
     return {

@@ -12,6 +12,7 @@ import socket
 import stat
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -40,6 +41,7 @@ PLUGIN_BRIDGE_PATH = "/internal/plugins/mcp"
 # Native workers never receive the host-wide hook secret. These grants only
 # exist in the web process, for the lifetime of the subprocess that needs one.
 _grants = {}
+_DISPATCH_PROCESS = uuid.uuid4().hex
 
 
 @contextmanager
@@ -231,7 +233,7 @@ def _remote_safety_check(tool_name: str, tool_input: dict[str, Any], turn: dict[
         {
             "tool_name": f"mcp_{APP_MCP_NAME}_{tool_name}",
             "tool_input": tool_input,
-            "cwd": str(config.router_workspace()),
+            "cwd": str(config.router_workspace().resolve()),
             "adapter": APP_MCP_ADAPTER,
             "scope_type": "main_chat",
             "message_id": turn.get("id"),
@@ -395,7 +397,8 @@ def _search_secondary_tools(
             matches.append((score, fn))
     matches.sort(key=lambda item: (-item[0], item[1]["name"]))
     found = []
-    for _, fn in matches[:10]:
+    limit = 10 if plugin_only else 5
+    for _, fn in matches[:limit]:
         summary = _compact_tool(fn)
         if _json_size([*found, summary]) > _SEARCH_RESULT_BYTES:
             break
@@ -432,6 +435,7 @@ def execute_mcp_call(
     from backend.plugins import manager as plugins
     from backend.runtime.provider_registry import registry
 
+    started = time.monotonic()
     args = arguments if isinstance(arguments, dict) else {}
     if ctx.get("unavailable"):
         return {"ok": False, "error": "当前工具授权不可用"}
@@ -451,7 +455,9 @@ def execute_mcp_call(
     plugin_only = ctx.get("plugin_only") is True
     memory_retry = bool(ctx.get("memory_delivery_retry"))
     events_file = str(ctx.get("events_file") or "")
-    call_id = f"mcp_{uuid.uuid4().hex[:10]}"
+    # Request IDs are unique only within one MCP connection.
+    epoch = ctx.setdefault("_dispatch_epoch", uuid.uuid4().hex)
+    call_id = str(request_id) if request_id is not None else uuid.uuid4().hex
 
     # Accept legacy calls without advertising a second option-card tool.
     if name == "reply_user" and not plugin_only and not memory_retry:
@@ -509,6 +515,7 @@ def execute_mcp_call(
                 "id": call_id,
                 "kind": "tool",
                 "name": "search_tools",
+                "duration_ms": int((time.monotonic() - started) * 1000),
                 "arguments": args,
                 "ok": True,
                 "summary": f"找到 {len(found)} 项工具",
@@ -556,6 +563,7 @@ def execute_mcp_call(
         # Never fall back to local execution if the host rejected the request.
         reply = _plugin_rpc({
             "operation": "main_task", "name": name, "arguments": args,
+            "call_id": call_id,
             "message_id": turn.get("id"), "known_tasks": sorted(turn.get("_known_tasks", ())),
         }, timeout=660)
         if not isinstance(reply.get("result"), dict):
@@ -579,7 +587,7 @@ def execute_mcp_call(
             )
         with routes:
             ok, result_obj, summary, subtask_row = execute_tool(
-                name, args, turn, request_approval=_remote_safety_check
+                name, args, dict(turn, _tool_call_id=f"{_DISPATCH_PROCESS}:{epoch}:{call_id}") if name == "dispatch_subtask" else turn, request_approval=_remote_safety_check
             )
     if name == "list_subtasks" and ok and isinstance(turn.get("_known_tasks"), set):
         turn["_known_tasks"].update(item["id"] for item in result_obj.get("subtasks", []))
@@ -597,6 +605,7 @@ def execute_mcp_call(
         "id": call_id,
         "kind": "tool",
         "name": name,
+        "duration_ms": int((time.monotonic() - started) * 1000),
         "arguments": {} if name == "attach_reply_image" else args,
         "ok": ok,
         "summary": summary,
@@ -643,6 +652,16 @@ def advertises_list_subtasks(ctx):
                 and "list_subtasks" in _exposed_tools(ctx))
 
 
+def _wire_parameters(schema):
+    """Keep the native catalog small; retain types, required fields and constraints."""
+    if isinstance(schema, dict):
+        return {k: _wire_parameters(v) for k, v in schema.items()
+                if k != "description" or not isinstance(v, str)}
+    if isinstance(schema, list):
+        return [_wire_parameters(item) for item in schema]
+    return schema
+
+
 def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
     from backend.agent import tool_schemas
     if ctx.get("unavailable"):
@@ -663,7 +682,7 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
                 types.Tool(
                     name=name,
                     description=fn["description"],
-                    inputSchema=fn["parameters"],
+                    inputSchema=_wire_parameters(fn["parameters"]) if name == "present_options" else fn["parameters"],
                 )
             )
     tools.append(_INVOKE_APP_TOOL)
@@ -746,6 +765,7 @@ class ReloadingContext:
             if self.active() is not state:
                 return _INACTIVE_TURN.copy()
             ctx = deepcopy(state.ctx)
+            ctx["_dispatch_epoch"] = state.nonce
             ctx["turn"]["_known_tasks"] = set(state.known_tasks)
         result = execute_mcp_call(name, arguments, ctx, request_id=request_id)
         with state.lock:
@@ -767,16 +787,25 @@ async def _serve_resident_http(server, reloader, fd):
     with socket.socket(fileno=fd) as listener:
         host = f"127.0.0.1:{listener.getsockname()[1]}".encode()
         manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
+        post_only = os.getenv("NEKO_APP_HTTP_POST_ONLY") == "1"
 
         async def app(scope, receive, send):
             with reloader.borrow():
-                headers = dict(scope.get("headers", ()))
+                raw_headers = scope.get("headers", ())
+                headers = dict(raw_headers)
+                ambiguous = any(sum(key == name for key, _ in raw_headers) != 1
+                                for name in (b"host", b"authorization"))
                 active = reloader.active() if reloader else None
                 token = active.ctx.get("transport_token", "") if active else ""
-                if (scope.get("path") != "/mcp" or headers.get(b"host") != host
+                if (ambiguous or scope.get("path") != "/mcp" or headers.get(b"host") != host
                         or b"origin" in headers or not token or not hmac.compare_digest(
                             headers.get(b"authorization", b""), b"Bearer " + token.encode())):
                     await Response(status_code=403)(scope, receive, send)
+                    return
+                # MCP allows a stateless server to decline the optional SSE
+                # subscription. It must not indefinitely hold the turn fence.
+                if post_only and scope.get("method") != "POST":
+                    await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
                     return
                 # Freeze authority at HTTP entry. A delayed MCP request admitted
                 # just before unlink must not borrow the next turn's context.
@@ -844,7 +873,7 @@ async def main() -> None:
         from backend.agent.tool_schemas import BUILTIN_TOOL_NAMES, tool_output_policy
 
         state = active_state()
-        if reloader and state is None:
+        if reloader and (state is None or state.ctx.get("discovery_only")):
             return _mcp_result(name, _INACTIVE_TURN)
         active = state.ctx if state else ctx
         window = active.get("context_window", 128_000)

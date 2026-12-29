@@ -12,7 +12,7 @@ Learns your preferences and working rules from everyday conversations. Keeps a f
 
 <sub><em>Neko (cat): quiet and independent—stays out of your way until needed, moves complex tasks forward in the background, and learns your habits over time. Hand it to Neko and clear your head.</em></sub>
 
-[![Release](https://img.shields.io/badge/Release-v1.6.0-2d7a6e)](https://github.com/Browallia/neko-agent/releases/tag/v1.6.0)
+[![Release](https://img.shields.io/github/v/release/Browallia/neko-agent)](https://github.com/Browallia/neko-agent/releases/latest)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Frontend](https://img.shields.io/badge/Frontend-React_19_+_Vite-61DAFB?logo=react&logoColor=111)](frontend/package.json)
@@ -42,8 +42,9 @@ Neko is not a stateless chat wrapper. It is a **Personal Agent** that adapts to 
 
 ### Lightweight Main Chat & Asynchronous Background Orchestration
 
-- **Non-blocking main chat**: A single main thread stays focused on live Q&A, context steering, and key decisions. Time-consuming work—code edits, test runs, read-only reviews, and multi-step research—runs asynchronously in the background. Optional 2.5s / 4s message batching lets you send rapid-fire short messages and have Neko reply once you finish speaking.
+- **Non-blocking main chat**: A single main thread stays focused on live Q&A, context steering, and key decisions. Time-consuming work—code edits, test runs, read-only reviews, and multi-step research—runs asynchronously in the background.
 - **Concurrency & dependency pipelines**: Independent sub-tasks run concurrently (capped by `SUBTASK_CONCURRENCY`), while dependent steps declare upstream relationships to chain automatically into pipelines. The sub-task board groups work by explicit dependencies with full status and reports.
+- **Role-aware handoffs**: Tasks and continuations share one DAG. In a build → review → rework → re-review cycle, the implementer and reviewer keep separate sessions. Returning to the same provider, model and role can automatically `resume` the native session with the latest handoff. The Pipeline timeline can draft a follow-up or independent review. [Worktrees and baselines](docs/subtask-workspaces.md)
 - **In-task follow-ups & mid-run steering**: Open any sub-task card to continue the conversation in its own context without cluttering the main thread. While a task is running, follow-ups default to `queue` mode (wait for the current step to finish) and can switch to `steer` mode to redirect mid-step; completed tasks retain their code and reasoning context for further iteration.
 - **Interactive confirmations & safety boundaries**: When a background job needs a decision or touches a high-risk operation, it surfaces an inline confirmation or risk-approval card in the main chat—confirmable directly in-card with cross-device duplicate-submission protection. Host-side checks handle sensitive text on return and gate actions by risk tier (you should still avoid putting secrets in prompts, logs, or reports).
 
@@ -64,6 +65,7 @@ To keep main-chat latency low while preserving continuity across weeks and topic
 
 - **Real-time topic classification & nightly Dreaming**: With an auxiliary model configured, eligible turns and their background task results are asynchronously filed into topic spaces. During idle overnight hours, Dreaming backfills missed items, checks stalled threads and overdue to-dos, distills durable research, specs, and decisions into interlinked Markdown pages, proposes reusable skills, and compiles a daily morning briefing—including reminders for half-finished threads. Existing history can be backfilled via the [Backfilling Topics Guide](docs/deployment-and-ops.md#存量会话主题补聚合).
 - **Full-screen Wiki workbench & knowledge graph**: A dedicated full-screen Wiki workbench provides search, reading, editing, an outline table of contents, wikilink previews, a touch-friendly local/global interactive knowledge graph, and a Git snapshot version time-machine.
+- **Guardian** flags decisions that conflict with a relevant Wiki principle or open issue, at most once per issue in 24 hours. Marking an issue reviewed in chat or the Wiki does not lock the page body.
 - **Local-first by design**: Message history, compacted summaries, and attachment indexes live in local SQLite under `$AGENT_HOME`; profiles, rules, and Wiki pages are plain Markdown you can inspect or edit anytime. When you explicitly call external cloud models or third-party plugins, sent context remains subject to those providers' data policies.
 
 <p align="center">
@@ -80,6 +82,12 @@ To keep main-chat latency low while preserving continuity across weeks and topic
 - **Alert only on real changes**: Declarative scheduled watches monitor targets and notify you only when something actually changes; local system events can also feed in through triggers. See [Declarative Watches & Local Events](docs/deployment-and-ops.md#声明式盯梢与本机事件).
 - **Anti-spam delivery controls**: Configure quiet hours, per-topic cooldowns, and daily notification caps. Reminders that do not need immediate attention are folded into the morning briefing instead of interrupting you.
 
+### Execution, network access and limits
+
+- **Permissions**: In `standard` mode (default), the host runs L0 actions automatically, asks for light confirmation at L1, requires explicit approval at L2 and blocks L3. Each L2 action token is valid once for the approved resource and arguments. Enable `full_access` only on trusted devices. Host L3 blocks still apply. Research, design and review can use local tools and write to `/tmp`; task instructions, not a read-only sandbox, prohibit repository changes.
+- **Network**: Main chat and workers have network access by default. Built-in `web_tools` support proxy Fake-IP addresses (`198.18.0.0/15`). For private networks and loopback, choose `off`, `allowlist` or `allow_all`. Cloud metadata stays blocked.
+- **Attachments and usage**: Each attachment can be up to 30 MiB. The browser tries to compress JPEG/PNG images over 4 MiB. Context rotates at 70% of the model window by default; reset a saved cap to automatic in Settings. Default daily background, watch and notification limits and per-run Dreaming budgets have tripled. Saved custom limits are preserved.
+
 ### Cross-Device Access, PWA & Daily Ergonomics
 
 - **Zero-friction locally, strict auth externally**: Listens on `0.0.0.0:8000` by default and generates a `0600` 32-byte master token at `$AGENT_HOME/token` on first run—loopback browsers open directly without a password, while LAN and external traffic require token authentication.
@@ -93,12 +101,15 @@ To keep main-chat latency low while preserving continuity across weeks and topic
 
 Browse and install extensions in one click from **Plugin Center → Plugin Marketplace**, backed by the [official plugin repository (Browallia/neko-plugins)](https://github.com/Browallia/neko-plugins) or your own custom registry. Plugin tools are discovered on demand so they do not bloat the main chat context, secrets are isolated per plugin, and plugins declaring `events:publish` can emit domain-scoped events without colliding across namespaces. Pure static theme plugins require no backend code and include automatic safe-recovery mode. In-process Python plugins run as trusted host code—**only install and enable plugins you trust**.
 
+When an upgrade requests new privileges, the host disables the plugin and shows `permission_diff`. Review its fingerprint and permissions before re-enabling it. Compatible plugins can opt into `python_process` for sandboxed execution over JSON-RPC.
+
 | Official Plugin | Overview | Repository |
 | --- | --- | --- |
 | **Custom Theme** | Pure static appearance extension with color palettes, surface textures, and local wallpaper/avatar uploads | [neko-plugin-custom-theme](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-theme) |
 | **Apple Health** | Syncs Apple Health sleep, heart rate, and workout data for daily health briefings and weekly trends | [neko-plugin-apple-health](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-apple-health) |
-| **Remote Tunnel** | Exposes your local Neko over HTTPS for cross-network mobile QR pairing and direct access | [neko-plugin-tunnel](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel) |
-| **Bark Push** | Delivers important alerts, to-dos, and task completions to paired iOS Bark clients | [neko-plugins](https://github.com/Browallia/neko-plugins) |
+| **Remote Tunnel** | **High risk**: exposes Neko publicly over HTTPS. Starting public access requires manual confirmation | [neko-plugin-tunnel](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel) |
+| **Bark Push** | Delivers important alerts, to-dos, and task completions to paired iOS Bark clients | [neko-plugin-bark](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-bark) |
+| **Dev Projects & Companion** | Trusted same-origin workbench (`trusted_esm`) with optional host-owned tasks. Desktop extension and legacy runner are off by default | [neko-plugin-dev-projects](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-dev-projects) |
 | **Custom AI Providers** | Connects OpenAI / Anthropic-compatible APIs, local model gateways, or isolated Codex profiles via `runtime_provider` | [neko-plugin-custom-providers](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-providers) |
 
 See the [Plugin SDK Guide](docs/plugin-sdk.md) and [Runtime Provider Plugin Guide](docs/runtime-providers.md) for extension APIs and provider specs.
@@ -216,6 +227,8 @@ Common settings are listed below. For the full parameter list and precedence rul
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | Bind address and port; set `HOST=127.0.0.1` for localhost-only access |
 | `AGENT_HOME` | `~/.myagent` | Data directory (SQLite, Living Wiki, plugin data, skills, secrets; defaults to `<install-dir>/data` for Release installs) |
 | `AGENT_TOKEN` | Auto-generated | When unset, first run generates a master token (passwordless on localhost, token-authenticated externally); setting it enforces auth everywhere |
+| `NEKO_LIGHT_CHAT` | `0` | Set to `1` for a smaller initial Q&A tool set. Other tools remain discoverable with `search_tools`; model and effort stay unchanged. |
+| `NEKO_CONTEXT_ROTATE_MAX_TOKENS` | Unset | Rotate at 70% of the model context window by default. A positive integer overrides the saved token cap. Native CLI limits still apply at 90%. |
 | `NEKO_PUBLIC_URL` | Empty | Optional custom HTTPS reverse-proxy base URL (used for mobile QR pairing) |
 | `FAST_PROVIDER` | `local` | Default model provider (`deepseek` or `local`) |
 | `DEEPSEEK_API_KEY` | — | DeepSeek / OpenAI-compatible API key (recommended to bind via **Models & Quota** in the UI) |
@@ -262,11 +275,12 @@ Common settings are listed below. For the full parameter list and precedence rul
 .venv/bin/python -m pip install ruff pytest
 
 # Backend static analysis and unit tests
-.venv/bin/ruff check backend tests scripts
+.venv/bin/ruff check backend neko_plugin_sdk tests scripts
+.venv/bin/python -m scripts.check_guardrails
 .venv/bin/python -m pytest -q
 
 # Frontend type-check, build, and unit tests
-(cd frontend && npm ci && npm run build && npm test)
+(cd frontend && npm ci && node scripts/check-plugin-ids.mjs && npx tsc --noEmit && npm test && npx vitest run && npm run build)
 
 # Browser tests (install browsers and system deps on first run)
 (cd frontend && npx playwright install chromium webkit && npm run test:browser)

@@ -185,7 +185,7 @@ for (const [layout, width, height, mobile] of [["mobile-390", 390, 844, true], [
     if (mobile) await page.locator("header .brand").click();
     await shot("05-sidebar");
     await page.locator(".sidebar-settings").click();
-    await page.locator("dialog.app-drawer[open] .model-nav").first().waitFor();
+    await page.locator("dialog.app-drawer[open] #settings-main-model > summary").first().waitFor();
     await shot("06-settings");
     await page.keyboard.press("Escape");
     if (mobile && !await page.locator("aside").isVisible()) await page.locator("header .brand").click();

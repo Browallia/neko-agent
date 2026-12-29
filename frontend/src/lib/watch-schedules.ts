@@ -61,7 +61,7 @@ const outcomes: Record<string, { text: string; tone?: "change" | "warn" }> = {
   fetch_error: { get text() { return tr("没能读到内容"); }, tone: "warn" },
   llm_error: { get text() { return tr("这次没能判断有没有变化"); }, tone: "warn" },
   noisy_paused: { get text() { return tr("已达到这项盯梢的每日 AI 上限"); }, tone: "warn" },
-  budget_skipped: { get text() { return tr("已达到后台用量上限"); }, tone: "warn" },
+  budget_skipped: { get text() { return tr("已达到 Token 消耗保护上限"); }, tone: "warn" },
   interrupted: { get text() { return tr("检查已中断"); }, tone: "warn" },
 };
 
@@ -118,7 +118,7 @@ export function watchDraft(job?: WatchJob): WatchDraft {
     windowEnabled: Boolean(spec?.active_window_start), start: spec?.active_window_start ?? "09:00",
     end: spec?.active_window_end ?? "22:00", gate: spec?.gate_type ?? "web_hash",
     selector: spec?.gate_config.selector ?? "", path: spec?.gate_config.json_path ?? "",
-    aiLimit: String(spec?.max_llm_runs_per_day ?? 6), notifyOnInit: Boolean(spec?.notify_on_init),
+    aiLimit: String(spec?.max_llm_runs_per_day ?? 18), notifyOnInit: Boolean(spec?.notify_on_init),
   };
 }
 

@@ -22,6 +22,7 @@ from backend.plugins import (
     digest_bus,
     package_store,
     preferences,
+    quotas,
     secrets,
     theme_uploads,
     view_runtime,
@@ -119,9 +120,7 @@ class PluginManager:
 
     async def start(self):
         await asyncio.to_thread(theme_uploads.clean, self.root)
-        package_store.prepare_directory(
-            self.directory, self.builtins, self.copy_builtin
-        )
+        await asyncio.to_thread(package_store.prepare_directory, self.directory, self.builtins, self.copy_builtin)
         for package in sorted(self.directory.iterdir()):
             if PLUGIN_ID.fullmatch(package.name):
                 await self.discover(package.name)
@@ -318,6 +317,8 @@ class PluginManager:
                 cfg, encoded, values = package_store.prepare_config(
                     package, patch, clear, self.validate_values
                 )
+            if package.instance and package.manifest["runtime"]["type"] == "python_process":
+                await self.perform(package, package.instance, package.instance.rpc, "validate_config", cfg)
             await asyncio.to_thread(self.save_config, package, cfg, encoded, values)
             try:
                 old_config, old_values = package.config, package.secrets
@@ -364,6 +365,26 @@ class PluginManager:
     def changed(self, plugin_id):
         events.publish("plugins", plugin_id)
 
+    def _crashed(self, package, instance):
+        if package.instance is not instance:
+            return
+        package.broken = True
+        for remove in package.unsubscribe:
+            remove()
+        package.unsubscribe.clear()
+        if package.worker:
+            package.worker.cancel()
+        if package.http_client:
+            client, package.http_client = package.http_client, None
+            cleanup = asyncio.create_task(client.aclose())
+            package.provider_drains.add(cleanup)
+            cleanup.add_done_callback(package.provider_drains.discard)
+        package.failures = FAILURE_LIMIT - 1
+        self.note_result(package, False)
+        # Keep the enabled preference for explicit reload, but revoke all live bindings.
+        package.instance = None
+        self.rebuild_tools()
+
     async def load(self, package):
         if package.is_static_theme:
             package.broken = False
@@ -382,7 +403,7 @@ class PluginManager:
         secrets.register(package.id, package.secrets.values())
         try:
             if not package.audit_complete:
-                package.audit_warnings = audit_package_imports(package.files)
+                package.audit_warnings = await asyncio.to_thread(audit_package_imports, package.files)
                 package.audit_complete = True
                 if package.audit_warnings:
                     logger.warning(
@@ -392,8 +413,13 @@ class PluginManager:
                     )
             if package.audit_warnings and os.getenv("NEKO_STRICT_PLUGIN_SDK") == "1":
                 raise PluginError("插件不符合 SDK 导入边界")
-            package.modules = PackageModules(module_name, package.source, package.files)
-            plugin_class = package.modules.load_entry(module, cls)
+            if package.manifest["runtime"]["type"] == "python_process":
+                from backend.plugins.process_runner import ProcessPlugin
+
+                plugin_class = partial(ProcessPlugin, package=package, on_crash=partial(self._crashed, package))
+            else:
+                package.modules = PackageModules(module_name, package.source, package.files)
+                plugin_class = package.modules.load_entry(module, cls)
 
             permissions = package.manifest["permissions"]
             data_dir = self.config_path(package.id).parent
@@ -431,9 +457,9 @@ class PluginManager:
                     ),
                 )
             )
-            validate_entry(package, instance, self.channel)
             async with asyncio.timeout(package.timeout):
-                await instance.on_load()
+                await asyncio.to_thread(validate_entry, package, instance, self.channel)
+                await quotas.call(instance.on_load)
                 if "api" in package.manifest["capabilities"]:
                     package.router = instance.get_api_router()
                     if package.router is not None and not isinstance(
@@ -525,7 +551,7 @@ class PluginManager:
             instance.ctx.attention.close()
         try:
             async with asyncio.timeout(package.timeout):
-                await instance.on_unload()
+                await quotas.call(instance.on_unload)
         except Exception:
             logger.warning("插件 %s 卸载失败", package.id)
 
@@ -593,6 +619,8 @@ class PluginManager:
                 package, enabled, fingerprint, confirm=confirm or package.is_static_theme
             )
             if enabled:
+                if package.broken and package.generation:
+                    await self.unload(package)
                 if not package.instance:
                     await self.load(package)
                 if package.instance:
@@ -756,12 +784,17 @@ class PluginManager:
     async def perform(self, package, instance, operation, *args):
         if package.instance is not instance:
             raise PluginError("插件已停用或重载", 409)
-        task = asyncio.create_task(operation(*args))
+        if len(package.calls) + len(package.active_streams) >= package.manifest["runtime"].get("max_concurrency", 4):
+            raise PluginError("插件并发调用已满", 429)
+        task = asyncio.create_task(quotas.call(operation, *args))
         with self.track_call(package, task):
             try:
                 async with asyncio.timeout(package.timeout):
-                    return await task
-            except (HTTPException, ClientDisconnect):
+                    result = await task
+                    if isinstance(result, (dict, list, str)):
+                        await asyncio.to_thread(quotas.check_size, result)
+                    return result
+            except (HTTPException, ClientDisconnect, PluginError):
                 raise
             except Exception:
                 self.note_result(package, False)

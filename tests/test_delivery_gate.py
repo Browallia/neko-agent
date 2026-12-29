@@ -650,3 +650,22 @@ def test_deferred_migration_preserves_existing_queue_and_can_repeat(db_root):
         section, live, stale = gate.watch_digest(db, "2026-01-02", now=at(8))
         assert len(live) == 1 and not stale
         assert section["overnight"]["items"][0]["title"] == "标题 1"
+
+
+def test_daily_push_defaults_and_explicit_overrides(db_root):
+    settings = storage.get_settings()
+    assert gate.daily_limit(settings) == 30
+    assert gate.daily_limit({"delivery_daily_preset": "relaxed"}) == 60
+    assert gate.daily_limit({"delivery_daily_preset": "strict"}) == 5
+    assert settings["delivery_urgent_reserve"] == "9"
+    storage.set_settings(
+        {
+            "delivery_daily_preset": "custom",
+            "delivery_daily_limit": 10,
+            "delivery_urgent_reserve": 3,
+        }
+    )
+    storage.init()
+    settings = storage.get_settings()
+    assert gate.daily_limit(settings) == 10
+    assert settings["delivery_urgent_reserve"] == "3"

@@ -12,7 +12,7 @@
 
 <sub><em>Neko（猫）：像一只独立安静的猫，平时不打扰，复杂任务在后台自主推进，越用越懂你的习惯——交给 Neko，放空大脑去撸猫。</em></sub>
 
-[![Release](https://img.shields.io/badge/Release-v1.6.0-2d7a6e)](https://github.com/Browallia/neko-agent/releases/tag/v1.6.0)
+[![Release](https://img.shields.io/github/v/release/Browallia/neko-agent)](https://github.com/Browallia/neko-agent/releases/latest)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Frontend](https://img.shields.io/badge/Frontend-React_19_+_Vite-61DAFB?logo=react&logoColor=111)](frontend/package.json)
@@ -44,6 +44,7 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 
 - **非阻塞主会话**：单一主会话专注即时问答、上下文调度与关键决策；代码修改、测试验证、只读评审和多步调研等耗时工作异步派发到后台执行，主会话持续保持即时响应。
 - **并发执行与依赖流水线**：独立子任务并发运行（并发数可由 `SUBTASK_CONCURRENCY` 控制）；存在前后置关系的任务可声明上游依赖自动串接为流水线，在子任务看板按编排分组展示上下游上下文、运行状态与完整报告。
+- **同角色接力**：子任务和接续计划组成统一 DAG。以「施工 → 评审 → 返工 → 复审」为例，两种角色各用独立会话；同链切回相同执行器、模型和角色时，可自动 `resume` 原会话并读取交接摘要。Pipeline 时间线可预填返工或独立评审指令。[工作树与基线](docs/subtask-workspaces.md)
 - **任务内追问与中途纠偏**：点开任意子任务卡片即可在独立上下文中继续追问，不干扰主对话流。任务运行中默认采用「等当前步骤结束」（`queue` 模式）顺序处理追问，需要调整方向时可切换为「立刻调整方向」（`steer` 模式）软中断当前步骤；已完成任务则保留既有源码与推演上下文继续延展。
 - **交互确认与安全边界**：需要人工方案选择或触及高风险操作时，后台通过交互确认卡或风险审批卡回到主会话等待确认。宿主在回传阶段对文本执行敏感信息处理，并按风险级别放行、要求确认或阻止（仍应避免在提示词、日志与报告中写入密钥）。
 
@@ -64,6 +65,7 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 
 - **实时话题归类与夜间 Dreaming**：配置辅助模型后，符合条件的对话回合及其关联后台任务结果会在结束后异步归入对应空间并更新进展；夜间空闲时段自动补聚合漏归类记录、核查停滞事项与过期待办，将值得长期留存的研究、规范与关键决策沉淀为互联 Markdown 专页并按需提出技能建议，晨报每日汇总核心进展与待处理项。存量历史数据可按 [存量会话主题补聚合指南](docs/deployment-and-ops.md#存量会话主题补聚合) 处理。
 - **全屏 Wiki 工作台与知识图谱**：独立全屏 Wiki 工作台支持检索、阅读、编辑、双链预览、支持移动端触控的局部／全局交互式知识图谱及 Git 快照版本恢复。
+- **Guardian**：只有本轮决策与相关专页的原则或待核对事项冲突时才提醒，同一问题 24 小时内最多一次。在主聊或专页点击「已核对」不会锁定正文。
 - **数据本地优先**：历史消息、压缩摘要与附件索引存放在 `$AGENT_HOME` 下的本机 SQLite，画像、规则与专页均为明文 Markdown，随时可读可改。主动调用外部云端模型或第三方插件时，发送的上下文仍受对应服务的数据政策约束。
 
 <p align="center">
@@ -74,6 +76,12 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 
 - **主流模型生态无感接入**：自动发现本机已登录的 Codex、Claude Code CLI，原生兼容可接入 Gemini 的 AGY CLI；支持 DeepSeek（含可选 DSH）、OpenAI 兼容接口与本机 Ollama，并可通过 `runtime_provider` 插件扩展自定义模型或网关。
 - **按任务分工协作**：同一话题或后台流水线的子任务可按个人偏好编排，为方案设计、代码实现、分析调研与独立只读评审分别匹配不同模型与不同推理强度，兼顾效果、响应速度与额度开销；本机 Ollama 向量模型还可用于本地语义检索。
+
+### 执行权限、联网与用量
+
+- **执行权限**：默认 `standard` 下，宿主按 L0 自动执行、L1 轻确认、L2 强审批、L3 拒绝处理。L2 一次性动作令牌只批准指定资源和参数。仅在可信设备开启 `full_access`；宿主 L3 底线仍有效。调研、设计和评审可调用本机工具、写入 `/tmp`，不改仓库由任务契约约束，不再由只读沙箱强制。
+- **联网**：主聊和子任务默认联网。内置网页工具（`web_tools`）支持代理 Fake-IP（`198.18.0.0/15`）；内网与回环可关闭（`off`）、仅限白名单（`allowlist`）或全部允许（`allow_all`）。云元数据始终禁止。
+- **附件与用量**：单件附件上限 30 MiB，浏览器会尝试压缩超过 4 MiB 的 JPEG/PNG。上下文默认按模型窗口的 70% 轮转，旧上限可在设置中一键恢复自动。后台每日额度、每次 Dreaming 预算、盯梢与推送默认额度提高到原来的 3 倍，保留已存自定义值。
 
 ### 跨设备与远程访问
 
@@ -87,12 +95,15 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 
 在「插件中心 → 插件市场」可浏览并一键安装 [官方插件仓库（Browallia/neko-plugins）](https://github.com/Browallia/neko-plugins) 中的扩展，也支持接入自定义索引。插件工具采用按需发现机制，不占用主会话首屏上下文，密钥按插件隔离存储；Python 进程内插件作为宿主可信代码运行，**请仅安装和启用可信插件**。
 
+插件升级新增权限时会停用并展示 `permission_diff`，请核对指纹与新增权限后再启用。支持的插件可选用 `python_process`，通过沙箱进程与 JSON-RPC 隔离运行。
+
 | 官方插件 | 能力概览 | 仓库 |
 | --- | --- | --- |
 | **自定义主题** | 无需后台代码的纯外观扩展，支持配色、质感预设与本地图片自定义 | [neko-plugin-custom-theme](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-theme) |
 | **苹果健康** | 同步 Apple Health 睡眠、心率与运动数据，生成健康早报与周趋势回顾 | [neko-plugin-apple-health](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-apple-health) |
-| **远程连接（跨网访问）** | 将本机 Neko 映射为外网 HTTPS，便于移动端跨网扫码直连 | [neko-plugin-tunnel](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel) |
-| **Bark 推送** | 将重要提醒、待办与任务完成通知推送至已配对的 iOS Bark 客户端 | [neko-plugins](https://github.com/Browallia/neko-plugins) |
+| **远程连接（跨网访问）** | **高危**：通过 HTTPS 公开本机服务，公网访问需手动确认启动 | [neko-plugin-tunnel](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel) |
+| **Bark 推送** | 将重要提醒、待办与任务完成通知推送至已配对的 iOS Bark 客户端 | [neko-plugin-bark](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-bark) |
+| **研发项目与桌面伴侣** | 受信同源工作台（`trusted_esm`），可选宿主任务会话；桌面扩展与旧执行器默认关闭 | [neko-plugin-dev-projects](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-dev-projects) |
 | **接入自定义 AI 模型** | 通过 `runtime_provider` 接入 OpenAI / Anthropic 兼容服务、本地模型网关或独立 Codex 配置 | [neko-plugin-custom-providers](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-providers) |
 
 插件开发接口与运行时模型接入规范见 [插件 SDK 文档](docs/plugin-sdk.md) 和 [运行时模型插件指南](docs/runtime-providers.md)。
@@ -210,6 +221,8 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | 监听地址与端口；设为 `HOST=127.0.0.1` 仅限本机访问 |
 | `AGENT_HOME` | `~/.myagent` | 数据目录（SQLite、Living Wiki、插件数据、技能与密钥；Release 安装默认为 `<安装目录>/data`） |
 | `AGENT_TOKEN` | 自动生成 | 留空时首次启动自动生成主令牌（本机免密、外部鉴权）；显式设置后全来源强制鉴权 |
+| `NEKO_LIGHT_CHAT` | `0` | 设为 `1` 使用日常问答轻量工具集；其余工具通过 `search_tools` 发现，不改变模型和推理强度。 |
+| `NEKO_CONTEXT_ROTATE_MAX_TOKENS` | 未设置 | 默认按模型上下文窗口的 70% 轮转。设为正整数可覆盖已保存的 Token 上限；原生 CLI 压缩阈值的 90% 仍为上限。 |
 | `NEKO_PUBLIC_URL` | 空 | 可选，自定义 HTTPS 反代基址（用于移动端扫码出码） |
 | `FAST_PROVIDER` | `local` | 默认模型服务，可选 `deepseek` 或 `local` |
 | `DEEPSEEK_API_KEY` | — | DeepSeek / OpenAI 兼容密钥（推荐在「模型与额度」中绑定） |
@@ -256,11 +269,12 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 .venv/bin/python -m pip install ruff pytest
 
 # 后端静态检查与单元测试
-.venv/bin/ruff check backend tests scripts
+.venv/bin/ruff check backend neko_plugin_sdk tests scripts
+.venv/bin/python -m scripts.check_guardrails
 .venv/bin/python -m pytest -q
 
 # 前端类型检查、构建与单元测试
-(cd frontend && npm ci && npm run build && npm test)
+(cd frontend && npm ci && node scripts/check-plugin-ids.mjs && npx tsc --noEmit && npm test && npx vitest run && npm run build)
 
 # 浏览器测试（首次执行需安装浏览器及系统依赖）
 (cd frontend && npx playwright install chromium webkit && npm run test:browser)

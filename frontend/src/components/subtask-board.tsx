@@ -4,6 +4,7 @@ import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
 import { boardGroupProgress, boardGroupView, boardStatusLabels, groupBoardTasks, matchesBoardFilter, type BoardFilter, type BoardGroup, type BoardStatus } from "../lib/subtask-board";
 import { safeSnapshot } from "../lib/subtask-ui";
 import type { BoardRow, Subtask } from "./subtasks";
+import { taskRole } from "./task-lineage";
 import "./subtask-board.css";
 
 const filters = { get all() { return tr("全部"); }, get active() { return tr("进行中"); }, get done() { return tr("已完成"); }, get error() { return tr("失败/取消"); } } as const;
@@ -27,12 +28,13 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
       : tr("{0} 项其他相关任务", context.length);
 
   const taskRows = rows.map(({ task, dependencies, isRoot, matches }) => {
+    const stage = group.kind === "pipeline" ? tr("阶段 {0}/{1}", group.tasks.findIndex(row => row.task.id === task.id) + 1, group.tasks.length) : "";
     const start = isRoot ? group.rootCount > 1 ? tr("并行起点") : tr("第一步") : "";
     const reference = dependencies.length ? tr("依赖 {0}", dependencies.map(dep => `#${dep}`).join(tr("、"))) : "";
     return <Fragment key={task.id}>
       {renderTask(task, {
         matched: filter === "all" ? undefined : matches,
-        relationship: [start, reference].filter(Boolean).join(" · "),
+        relationship: [stage, task.task_mode && taskRole(task.task_mode), start, reference].filter(Boolean).join(" · "),
       })}
     </Fragment>;
   });

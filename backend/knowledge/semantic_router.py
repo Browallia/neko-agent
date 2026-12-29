@@ -21,8 +21,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from backend.core import storage
-from backend.knowledge import topics
-from backend.knowledge.router import SECRET, record
+from backend.knowledge import topic_context, topics
+from backend.knowledge.router import (
+    LABELS,
+    SECRET,
+    matches_keyword,
+    record,
+    space_keywords,
+)
 from backend.runtime import aux_llm
 from backend.runtime.adapters import RuntimeAdapter
 
@@ -98,16 +104,17 @@ def is_pure_chitchat(text: str | None) -> bool:
     return bool(_CHITCHAT_RE.fullmatch(cleaned))
 
 
+def _space_prompt_fields(space) -> dict[str, str]:
+    return {
+        "slug": space["slug"],
+        "name": space["name"],
+        "description": (space.get("description") or "").strip(),
+        "keywords": (space.get("keywords") or "").strip(),
+    }
+
+
 def active_spaces(db) -> list[dict[str, str]]:
-    return [
-        {
-            "slug": s["slug"],
-            "name": s["name"],
-            "description": (s.get("description") or "").strip(),
-            "keywords": (s.get("keywords") or "").strip(),
-        }
-        for s in storage.spaces(db, active=True)
-    ]
+    return [_space_prompt_fields(s) for s in storage.spaces(db, active=True)]
 
 
 def format_spaces_for_prompt(spaces: list[dict[str, str]]) -> str:
@@ -151,6 +158,8 @@ def classify_turn_semantic(
     subtask_summary: str = "",
     timeout: float = 35,
     adapter: RuntimeAdapter | None = None,
+    max_attempts: int | None = None,
+    internal: bool = False,
 ) -> SemanticDecision:
     """Classify a single turn (optionally with subtask summary) via unified RuntimeAdapter."""
     if not spaces:
@@ -181,7 +190,8 @@ def classify_turn_semantic(
         {"role": "system", "content": _SINGLE_SYSTEM_PROMPT},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
-    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter)
+    options = {"max_attempts": max_attempts} if max_attempts is not None else {}
+    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter, internal=internal, **options)
     if not isinstance(raw, dict) or not raw:
         return SemanticDecision(None, "low", "no model response")
     valid_slugs = {s["slug"] for s in spaces}
@@ -191,6 +201,96 @@ def classify_turn_semantic(
         raw.get("reason"),
         valid_slugs,
     )
+
+
+def subtask_wiki_context_domain(db, mid, tid, active_slugs):
+    """Read persisted routing evidence, never inheriting from unrelated recent chat."""
+    def turn(message_id):
+        if message_id:
+            return db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
+        return None
+
+    def active(slug):
+        if is_empty_domain(slug):
+            return None
+        slug = storage.redirect(db, slug)
+        return slug if slug in active_slugs else None
+
+    def related(row):
+        return row and not row["system_record"] and topics.safe_turn(row)
+
+    def topic_domain(row):
+        if row["topic_id"]:
+            topic = db.execute("SELECT space_slug FROM space_topics WHERE id=?", (row["topic_id"],)).fetchone()
+            if topic:
+                return active(topic[0])
+        return None
+
+    def domain(row):
+        return (active(row["domain"]) or topic_domain(row)) if related(row) else None
+
+    anchor = turn(mid)
+    if anchor and (slug := active(anchor["domain"])):
+        return slug
+    if related(anchor) and (slug := topic_domain(anchor)):
+        return slug
+
+    task = db.execute("SELECT * FROM subtasks WHERE id=? AND owner='main'", (tid,)).fetchone() if tid else None
+    if task:
+        if task["message_id"] != mid and (slug := domain(turn(task["message_id"]))):
+            return slug
+        deps = db.execute(
+            """SELECT s.anchor_message_id, s.message_id, s.result_message_id
+               FROM json_each(CASE WHEN json_valid(?) THEN ? ELSE '[]' END) dep
+               JOIN subtasks s ON s.id=dep.value
+               WHERE typeof(dep.key)='integer' AND dep.type='integer'
+                 AND s.owner='main' AND s.status='done' AND NOT s.local_analysis""",
+            (task["depends_on_json"], task["depends_on_json"]),
+        )
+        dep_slugs = set()
+        for dep in deps:
+            for key in dict.fromkeys(dep):
+                if slug := domain(turn(key)):
+                    dep_slugs.add(slug)
+                    break
+        if len(dep_slugs) == 1:
+            return dep_slugs.pop()
+
+    if related(anchor):
+        for key in ("reply_to", "topic_parent"):
+            if slug := domain(turn(anchor[key])):
+                return slug
+        refs = (topic_context.decision_source(db, mid), *topic_context.continuation_sources(db, mid))
+        context_slugs = {slug for row in refs if (slug := domain(row))}
+        if len(context_slugs) == 1:
+            return context_slugs.pop()
+    return None
+
+
+def match_subtask_wiki_space(title, summary, spaces):
+    """One tool-free semantic attempt with a conservative keyword fallback."""
+    decision = classify_turn_semantic(
+        "", "", [_space_prompt_fields(s) for s in spaces],
+        subtask_title=title, subtask_summary=summary, timeout=15, max_attempts=1, internal=True,
+    )
+    if decision.domain and decision.confidence in ("high", "medium"):
+        return decision.domain
+    if decision.confidence == "high":
+        return None  # An explicit high-confidence abstention is not a model failure.
+    text = title + "\n" + summary
+    if SECRET.search(text):
+        return None
+
+    def terms(space):
+        name = space["name"]
+        if name and not (space.get("builtin") and name == LABELS.get(space["slug"])):
+            yield name
+        yield from space_keywords(space)
+
+    matches = {
+        space["slug"] for space in spaces if any(matches_keyword(text, term) for term in terms(space))
+    }
+    return matches.pop() if len(matches) == 1 else None
 
 
 def classify_batch_semantic(

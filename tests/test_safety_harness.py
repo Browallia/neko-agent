@@ -205,8 +205,8 @@ def test_preview_redaction_and_narrow_policy_persistence(safety_env):
     p = policy.policy_path()
     assert p.is_file()
     assert stat.S_IMODE(p.stat().st_mode) == 0o600
-    # After persisting, the exact MCP tool evaluates to L0
-    assert policy.evaluate("mcp_feishu_send_message", {"text": "hi"}, source="mcp").level == "L0"
+    # Legacy tool-name grants must never downgrade strong approval.
+    assert policy.evaluate("mcp_feishu_send_message", {"text": "hi"}, source="mcp").level == "L2"
 
 
 def test_approval_token_one_time_anti_replay_and_deny_reason_and_short_circuit(safety_env):
@@ -457,6 +457,10 @@ def test_subtask_push_requires_hook_approval(safety_env, monkeypatch, command):
     from backend.safety.broker import ApprovalGrant
 
     broker = safety_env["broker"]
+    with storage.database() as db:
+        db.execute("""INSERT INTO subtasks(id,title,prompt,target_provider,target_model,status,attempt,created_at)
+                   VALUES (51,'a','b','test','default','running',1,CURRENT_TIMESTAMP)""")
+
     async def deny(name, decision, *, ctx, ttl_override):
         assert ctx.subtask_id == 51
         return ApprovalGrant(approved=False, status="denied", approval_id="test", reason="denied")
@@ -466,7 +470,7 @@ def test_subtask_push_requires_hook_approval(safety_env, monkeypatch, command):
     client = TestClient(web.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
     response = client.post("/internal/safety/pre-tool", headers={"X-PA-Safety-Secret": broker.hook_secret},
                            json={"tool_name": "Bash", "tool_input": {"command": command},
-                                 "scope_type": "subtask", "subtask_id": 51, "session_key": "subtask:51"})
+                                 "scope_type": "subtask", "subtask_id": 51, "subtask_attempt": 1, "session_key": "subtask:51"})
     assert response.status_code == 200
     assert response.json()["risk_level"] == "L2"
     assert response.json()["decision"] == "deny"

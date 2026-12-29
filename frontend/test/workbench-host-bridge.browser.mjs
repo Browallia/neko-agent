@@ -364,6 +364,7 @@ test("language changes reach an already mounted workbench without replacing its 
   await page.route("**/api/runtime/usage", r => r.fulfill({ json: [] }));
   await page.route("**/api/messages", r => r.fulfill({ json: { ...stats, usage: {} } }));
   await page.locator(".sidebar-settings").click();
+  await page.locator("#settings-languages > summary").click();
   await page.route("**/api/settings", r => r.fulfill({ json: { ui_locale: "en", reply_language: "zh-CN" } }));
   await page.locator(".language-picker fieldset").first().getByText("English").click();
   await frame.locator('html[lang="en"][data-received="en"]').waitFor({ state: "attached" });

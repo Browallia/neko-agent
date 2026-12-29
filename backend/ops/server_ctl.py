@@ -9,6 +9,7 @@ import re
 import select
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -28,10 +29,10 @@ from backend.safety.secret_detector import redact_secrets
 POLL = 0.2
 CONTROL_LOCK_TIMEOUT = 2
 IDLE_SETTLE = 1.0
-WAIT_IDLE = 900
+WAIT_IDLE = 45
 DRAIN_TTL = 120
 DRAIN_HEARTBEAT = 30
-CANCELLABLE = {"scheduled", "draining"}
+CANCELLABLE = {"scheduled", "restart_pending", "draining"}
 UPDATE_DRAINING = {"draining", "rollback_draining"}
 UNSUCCESSFUL = {"failed", "deferred_busy", "rolled_back", "cancelled"}
 
@@ -86,11 +87,6 @@ def drain_wake(app):
     return lambda: loop.call_soon_threadsafe(scheduler.kick)
 
 
-def clear_chat_wait(app):
-    if app is not None and (scheduler := getattr(app.state, "chat_scheduler", None)) is not None:
-        scheduler.clear_wait()
-
-
 def set_control_drain(path, payload, app):
     drain_id = payload.get("id")
     if not isinstance(drain_id, str) or not drain_id:
@@ -103,7 +99,7 @@ def set_control_drain(path, payload, app):
         return
     state = restart_status(path)
     tx = update_gate.transaction(path)
-    if state.get("id") == drain_id and state["status"] in CANCELLABLE:
+    if state.get("id") == drain_id and state["status"] == "draining":
         check_cancelled(path, state)
         reason = "restart"
     elif tx.get("id") == drain_id and tx["status"] in UPDATE_DRAINING:
@@ -113,9 +109,17 @@ def set_control_drain(path, payload, app):
     ttl = payload.get("ttl", DRAIN_TTL)
     if type(ttl) is not int or not 0 < ttl <= DRAIN_TTL:
         raise RestartError("invalid drain lease")
+    if reason == "restart":
+        ttl = min(ttl, 15)
     if not events.set_draining(drain_id, True, ttl=ttl, reason=reason, wake=drain_wake(app)):
         raise RestartError("another drain is in progress")
-    clear_chat_wait(app)
+    if reason == "restart":
+        # Cancellation may have raced the request after its initial marker check.
+        if cancel_marker(path, state).exists():
+            events.set_draining(drain_id, False)
+            raise RestartCancelled("restart cancelled")
+        # Expiration also runs if there is no polling traffic at all.
+        asyncio.get_running_loop().call_later(ttl + 0.01, events.drain_info)
 
 
 def cancel_restart(path, server, restart_id, reason=None):
@@ -132,6 +136,8 @@ def cancel_restart(path, server, restart_id, reason=None):
         marker = cancel_marker(path, state)
         if not marker.exists():
             runtime.write_json(marker, {"reason": reason})
+        if state.get("change_lock"):
+            update_gate.change_lock(path, restart_id)
         events.set_draining(restart_id, False)
     finally:
         os.close(fd)
@@ -140,8 +146,14 @@ def cancel_restart(path, server, restart_id, reason=None):
 
 
 def update(path, state, status, **changes):
-    state.update(changes, status=status, timestamp=runtime.timestamp())
+    state.update(changes, status=status, timestamp=runtime.timestamp(),
+                 phase=update_gate.PHASES.get(status, "FAILED"))
     runtime.write_json(path / "restart_status.json", state)
+    if status in runtime.TERMINAL and state.get("change_lock"):
+        # A busy database cannot turn a verified switch into a failed one.
+        # The lease expires even if this cleanup or the helper itself dies.
+        with suppress(sqlite3.Error, OSError):
+            update_gate.change_lock(path, state["id"])
 
 
 def request(server, payload):
@@ -159,8 +171,14 @@ def request(server, payload):
 def validated_options(raw):
     options = {}
     triggered_by = raw.get("triggered_by_subtask_id")
-    if type(triggered_by) is int and 0 < triggered_by < 2**63:
-        options["triggered_by_subtask_id"] = triggered_by
+    if triggered_by is not None and (type(triggered_by) is not int or not 0 < triggered_by < 2**63
+                                     or not isinstance(raw.get("proposal_id"), str) or not raw.get("proposal_id")
+                                     or raw.get("force") or raw.get("force_kill")):
+        raise RestartError("restart requires user approval; suggest a restart in the main chat")
+    if triggered_by is not None:
+        if raw.get("delay") or raw.get("expected_version") or len(raw["proposal_id"]) > 128:
+            raise RestartError("worker approval covers only an immediate graceful restart")
+        options.update(triggered_by_subtask_id=triggered_by, proposal_id=raw["proposal_id"])
     for key, maximum in (("wait_idle", 86400), ("delay", 86400), ("timeout", 3600)):
         value = raw[key]
         if type(value) is not int or not (int(key == "timeout") <= value <= maximum):
@@ -203,7 +221,19 @@ async def handle_control(path, policy, reader, writer, app=None):
             or payload.get("started_at") != server["started_at"]
         ):
             raise RestartError("the server instance changed")
-        if payload.get("action") == "restart":
+        if payload.get("action") == "announce_switch":
+            state = restart_status(path)
+            if state.get("status") != "stopping" or state.get("id") != payload.get("id"):
+                raise RestartError("no matching switch in progress")
+            events.publish("server_restarting")
+            await asyncio.sleep(0.05)
+            response = {"status": "switching"}
+        elif payload.get("action") == "restart":
+            tid = payload.get("triggered_by_subtask_id")
+            if type(tid) is int and 0 < tid < 2**63:
+                # Untrusted worker input is a suggestion only. Only a fresh,
+                # authorized user restart may schedule the helper.
+                events.publish("restart_suggested", tid)
             options = validated_options(payload)
             response = await schedule(path, server, policy, options, app=app)
         elif payload.get("action") == "drain":
@@ -233,6 +263,8 @@ async def handle_control(path, policy, reader, writer, app=None):
             )
             if not stop:
                 raise RestartError("no matching stop in progress")
+            events.publish("server_restarting")
+            await asyncio.sleep(0.05)
             response = {"status": "stopping"}
         elif payload.get("action") == "pair":
             from backend.core import network_addresses
@@ -288,6 +320,8 @@ async def handle_control(path, policy, reader, writer, app=None):
 
 
 async def schedule(path, server, policy, options, *, app=None):
+    if options.get("triggered_by_subtask_id") is not None and not options.get("proposal_id"):
+        raise RestartError("worker restart requires user approval")
     if update_gate.withheld(path):
         raise RestartError("an update cutover requires recovery")
     try:
@@ -305,20 +339,14 @@ async def schedule(path, server, policy, options, *, app=None):
     }
     if "triggered_by" in options:
         state["triggered_by"] = options["triggered_by"]
-    drain_acquired = launched = False
     try:
+        await asyncio.to_thread(update_gate.change_lock, path, state["id"], pending=True,
+                                seconds=options["wait_idle"] + options["delay"] + 4 * options.get("timeout", 30) + 30,
+                                worker=options.get("triggered_by_subtask_id"), proposal=options.get("proposal_id"))
+        state["change_lock"] = True
         update(path, state, "scheduled")
         if policy[0] == "requires_policy":
             raise RestartError("set NEKO_RESTART_CMD or explicitly configure NEKO_RESTART_MODE=supervised")
-        if not options["force"]:
-            # Close admission before yielding to the helper; it renews this same lease.
-            drain_acquired = events.set_draining(
-                state["id"], True, ttl=min(DRAIN_TTL, options["delay"] + options["wait_idle"] + 5),
-                reason="restart", wake=drain_wake(app),
-            )
-            if not drain_acquired:
-                raise RestartError("another drain is in progress")
-            clear_chat_wait(app)
         with runtime.append_log(path / "restart.log") as log:
             # The inherited lock remains held when the server and its caller exit.
             await asyncio.create_subprocess_exec(
@@ -328,14 +356,13 @@ async def schedule(path, server, policy, options, *, app=None):
                 start_new_session=True, close_fds=True, pass_fds=(fd,),
                 env={**os.environ, "_NEKO_RESTART_POLICY": json.dumps(policy)},
             )
-        launched = True
-    except (OSError, ValueError, RestartError) as exc:
+    except (OSError, ValueError, RestartError, sqlite3.Error) as exc:
+        if not state.get("change_lock"):
+            raise RestartError("change unavailable or worker approval missing") from exc
         error = str(exc) if isinstance(exc, RestartError) else "could not launch restart helper"
         update(path, state, "failed", error=error)
         raise RestartError(error) from exc
     finally:
-        if drain_acquired and not launched:
-            events.set_draining(state["id"], False)
         os.close(fd)
     events.publish("update_status")
     return {"status": "scheduled", "id": state["id"], "status_file": str(path / "restart_status.json")}
@@ -358,10 +385,10 @@ def probe(client, server, root=None):
     return None
 
 
-def is_idle(health):
+def is_idle(health, *, restart=True):
     return (
         health.get("active_chat") is False and health.get("active_subtasks") == 0
-        and not health.get("busy_reasons")
+        and not (set(health.get("busy_reasons") or []) - ({"waiting_approval"} if restart else set()))
     )
 
 
@@ -393,7 +420,7 @@ class DrainLease:
                 request(self.server, {"action": "drain", "id": self.drain_id, "enabled": False})
 
 
-def wait_idle(client, server, seconds, *, cancelled=lambda: False, root=None, lease=None, observe=None):
+def wait_idle(client, server, seconds, *, cancelled=lambda: False, root=None, lease=None, observe=None, restart=False):
     deadline = time.monotonic() + seconds
     idle_since = None
     while True:
@@ -407,7 +434,7 @@ def wait_idle(client, server, seconds, *, cancelled=lambda: False, root=None, le
         if observe is not None:
             observe(health)
         now = time.monotonic()
-        if is_idle(health):
+        if is_idle(health, restart=restart):
             idle_since = now if idle_since is None else idle_since
             if not seconds or now - idle_since >= IDLE_SETTLE:
                 return True
@@ -624,8 +651,6 @@ def restart_with_lease(client, path, old, state, options, policy, rollback, expe
     delay_until = time.monotonic() + options["delay"]
     while True:
         check_cancel()
-        if lease is not None:
-            lease.renew()
         remaining = delay_until - time.monotonic()
         if remaining <= 0:
             break
@@ -635,18 +660,43 @@ def restart_with_lease(client, path, old, state, options, policy, rollback, expe
     if not runtime.same_instance(old_health, old):
         raise RestartError("old server failed its identity or health check")
     if lease is not None:
-        update(path, state, "draining", deadline_at=datetime.fromtimestamp(
+        update(path, state, "restart_pending", deadline_at=datetime.fromtimestamp(
             time.time() + options["wait_idle"], UTC,
         ).isoformat())
 
         def observe(health):
             busy = {key: health.get(key) for key in ("active_subtasks", "busy_reasons")}
             if any(state.get(key) != value for key, value in busy.items()):
-                update(path, state, "draining", **busy)
+                update(path, state, "restart_pending", **busy)
 
         if not wait_idle(client, old, options["wait_idle"], root=path.parent,
-                         cancelled=check_cancel, lease=lease, observe=observe):
+                         cancelled=check_cancel, observe=observe, restart=True):
             leave_cancellable_phase(path, state, "deferred_busy", error="application did not become idle")
+            return
+        # Close admission only for the final identity and idle checkpoint.
+        check_cancel()
+        update(path, state, "draining")
+        try:
+            lease.renew()
+        except RestartError:
+            check_cancel()  # marker can win while the control RPC is in flight
+            raise
+        check_cancel()
+        health = probe(client, old, path.parent)
+        if not runtime.same_instance(health, old) or not is_idle(health):
+            leave_cancellable_phase(path, state, "deferred_busy", error="work arrived during cutover")
+            return
+    # Lock the repository only at cutover: the proposing worker may own it until idle.
+    if state.get("change_lock"):
+        try:
+            fd = runtime.lock_file(path / "restart-control.lock")
+            try:
+                check_cancel()
+                update_gate.change_lock(path, state["id"], repo=old.get("cwd"), seconds=4 * timeout + 30)
+            finally:
+                os.close(fd)
+        except (ValueError, sqlite3.Error, BlockingIOError):
+            leave_cancellable_phase(path, state, "deferred_busy", error="deployment resource still busy")
             return
     if policy[0] == "standalone":
         stop_standalone(path, old, state, options)
@@ -659,6 +709,9 @@ def restart_with_lease(client, path, old, state, options, policy, rollback, expe
             expected_version=version, rollback_verification=rolled_back,
         )
         if policy[0] == "hook":
+            if runtime.has_identity(reference):
+                with suppress(OSError, ValueError, RestartError):
+                    request(reference, {"action": "announce_switch", "id": state["id"]})
             run_hook(policy[1], old, timeout)
         elif runtime.has_identity(reference):
             request(reference, {"action": "stop", "id": state["id"]})
@@ -719,7 +772,8 @@ def reconcile_status(path):
         return
     try:
         drain = events.drain_info()
-        if drain is not None:
+        if drain is not None and drain["reason"] == "restart":
+            events.publish("restart_watchdog_recovered")
             events.set_draining(drain["id"], False)
         state = restart_status(path)
         if not state or state["status"] in runtime.TERMINAL:
@@ -832,6 +886,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     restart = commands.add_parser("restart")
+    restart.add_argument("--proposal-id")
     restart.add_argument("--detach", action="store_true")
     restart.add_argument("--wait-idle", type=int, default=WAIT_IDLE)
     restart.add_argument("--delay", type=int, default=0)
@@ -936,9 +991,12 @@ def main():
             return 0
         else:
             subtask_id = os.getenv("NEKO_SUBTASK_ID", "")
-            options = validated_options({
-                **vars(args), "triggered_by_subtask_id": int(subtask_id) if re.fullmatch(r"[0-9]{1,19}", subtask_id) else None,
-            })
+            options = validated_options(vars(args))
+            if subtask_id:
+                if not re.fullmatch(r"[0-9]{1,19}", subtask_id):
+                    raise RestartError("invalid worker identity")
+                options["triggered_by_subtask_id"] = int(subtask_id)
+                options["proposal_id"] = args.proposal_id
             server = runtime.read_json(path / "server.json")
             if not runtime.has_identity(server):
                 raise RestartError("server registration is missing a valid process identity")

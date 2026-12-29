@@ -74,7 +74,7 @@ def unsubscribe(entry):
 
 
 def _deliver(queue, event):
-    if queue.qsize() >= 200 and (event.get("droppable") is True or event["type"] in ("chat_delta", "chat_status")):
+    if queue.qsize() >= 200 and (event.get("droppable") is True or event["type"] == "chat_status"):
         return
     if event is RESTARTING:
         while not queue.empty():
@@ -177,6 +177,8 @@ def _clear_drain():
 
 def _draining():
     if _drain_id is not None and monotonic() >= _drain_expires_at:
+        if _drain_reason == "restart":
+            publish("restart_watchdog_recovered")
         _clear_drain()
     return _drain_id is not None
 

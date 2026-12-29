@@ -1,3 +1,4 @@
+import { SettingsSection, enabledText } from "./settings-section";
 import { tr } from "../i18n/index.ts";
 import { useRef, useState, type FormEvent } from "react";
 import { ChevronDown, MessageCircle, Moon, ShieldCheck, SlidersHorizontal, Sunrise } from "lucide-react";
@@ -53,7 +54,7 @@ export function DeliveryGateSettings({ settings, morningEnabled, busy, save }: {
     }
   }
 
-  return <form id="delivery-settings" className="card delivery-settings" noValidate onSubmit={event => void submit(event)}>
+  const form = <form id="delivery-settings" className="card delivery-settings" noValidate onSubmit={event => void submit(event)}>
     <div className="watch-item-heading">
       <h3 className="watch-heading"><ShieldCheck aria-hidden="true" />{tr("推送防刷屏")}</h3>
       <input className="delivery-switch" role="switch" type="checkbox" aria-label={tr("开启推送防刷屏")}
@@ -119,4 +120,7 @@ export function DeliveryGateSettings({ settings, morningEnabled, busy, save }: {
     {feedback.error && <p className="watch-error" role="alert">{feedback.error}</p>}
     {feedback.text && <p role="status">{feedback.text}</p>}
   </form>;
+  return <SettingsSection id="delivery-settings" label={tr("推送防刷屏")} value={enabledText(saved.delivery_gate_enabled === "true")}>
+    {form}
+  </SettingsSection>;
 }

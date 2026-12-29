@@ -21,11 +21,12 @@ import tomllib
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
 from backend.core import config
+from backend.safety.action_tokens import digest
 from backend.safety.secret_detector import redact_secrets
 
 RiskLevel = Literal["L0", "L1", "L2", "L3"]
@@ -261,6 +262,8 @@ class PolicyDecision:
     preview: str
     impact_scope: dict[str, Any] = field(default_factory=dict)
     fingerprint: str = ""
+    canonical_resource: str = ""
+    payload_sha256: str = ""
     suggested_rule: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -290,6 +293,7 @@ class SafetyContext:
     cancel_event: Any = None
     cancel_token: Any = None
     user_message_id: int | None = None
+    task_mode: str = "execute"
 
 
 _SAFETY_CTX_VAR: contextvars.ContextVar[SafetyContext | None] = contextvars.ContextVar(
@@ -776,6 +780,26 @@ def _pick_higher(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision:
     return a
 
 
+# L3 is a refusal, not a fourth grant level. Plugin entries presuppose a manifest grant.
+_MATRIX = {
+    #              main  review code plugin
+    "read":       ("L0", "L0", "L0", "L3"),
+    "write":      ("L3", "L3", "L0", "L3"),
+    "commit":     ("L1", "L3", "L0", "L3"),
+    "install":    ("L1", "L3", "L1", "L3"),
+    "new_domain": ("L1", "L3", "L1", "L1"),
+    "push":       ("L2", "L3", "L2", "L3"),
+    "outbound":   ("L2", "L3", "L3", "L2"),
+    "deploy":     ("L2", "L3", "L3", "L3"),
+    "storage":    ("L0", "L0", "L0", "L0"),
+}
+
+
+def permission_level(actor, operation):
+    actors = ("main", "review", "code", "plugin")
+    return _MATRIX[operation][actors.index(actor)] if operation in _MATRIX and actor in actors else "L3"
+
+
 class PolicyEngine:
     """Deterministic safety evaluator with session allow cache and narrow policy.toml rules."""
 
@@ -893,6 +917,8 @@ class PolicyEngine:
             return False, "密钥、安全策略或高危凭证操作禁止记住规则"
         if not kind or not pattern:
             return False, "规则定义不完整"
+        if kind == "exact_action":
+            return bool(re.fullmatch(r"[0-9a-f]{64}", pattern)), "无效的操作标识"
         if kind == "command_prefix":
             tokens = _tokenize_clause(pattern)
             if not tokens:
@@ -919,31 +945,12 @@ class PolicyEngine:
             return True, ""
         return False, "不支持的规则类型"
 
-    def _matches_persistent_rule(self, decision: PolicyDecision, tool_name: str, command: str = "", path: Path | None = None) -> bool:
-        if decision.level == "L3":
+    def _matches_persistent_rule(self, decision, tool_name):
+        if decision.level != "L1":
             return False
-        policy = self.load_policy()
-        rules = policy.get("allow_rules") or []
-        suggested = decision.suggested_rule or {}
-        for rule in rules:
-            ok, _ = self.is_rule_safe_to_persist(rule)
-            if not ok:
-                continue
-            kind = rule.get("kind")
-            pattern = str(rule.get("pattern") or "")
-            if kind == "app_tool" and pattern == suggested.get("pattern"):
-                return True
-            if kind == "mcp_tool" and pattern == tool_name:
-                return True
-            if kind == "command_prefix" and command:
-                cmd_norm = " ".join(command.strip().split())
-                if cmd_norm == pattern or cmd_norm.startswith(pattern + " "):
-                    return True
-            if kind == "path_prefix" and path is not None:
-                rp = _normalize_path(pattern)
-                if rp is not None and (path == rp or _is_under(path, rp)):
-                    return True
-        return False
+        pattern = (decision.suggested_rule or {}).get("pattern")
+        return any(isinstance(rule, dict) and rule.get("kind") == "exact_action"
+                   and pattern and rule.get("pattern") == pattern for rule in self.load_policy().get("allow_rules", []))
 
     def add_persistent_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
         ok, reason = self.is_rule_safe_to_persist(rule)
@@ -1009,7 +1016,147 @@ class PolicyEngine:
 
     # --- Core Evaluation Entry Point ---
 
-    def evaluate(
+    def evaluate(self, tool_name, arguments=None, *, cwd=None, session_key="main", adapter="local",
+                 source="local", risk_hint=None):
+        args = arguments if isinstance(arguments, dict) else {}
+        ctx = bound_safety_context()
+        worker = ctx and ctx.scope_type == "subtask"
+        actor = ("review" if ctx.task_mode in ("research", "design", "review") else "code") if worker else "main"
+        name = tool_name.strip().lower()
+        shell = name in ("run_command", "bash", "shell", "exec_command", "command_execution", "terminal")
+        read = name in ("read_file", "read", "view_file", "cat")
+        write = name in ("write_file", "edit_file", "write", "edit", "multi_edit", "apply_patch", "patch")
+        if not cwd and ctx:
+            cwd = ctx.workdir or (config.SUBTASK_WORKDIR if worker else None)
+        base = _normalize_path(str(args.get("cwd") or ".") if shell else ".", cwd)
+        paths = []
+        if read or write:
+            raw = args.get("path") or args.get("file_path")
+            paths = ([raw] if raw else []) + self._extract_patch_paths(str(args.get("patch") or args.get("input") or ""))
+        ambiguous = False
+        if shell:
+            command = str(args.get("command") or args.get("cmd") or "")
+            try:
+                lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+                lexer.whitespace_split = True
+                lexer.commenters = ""
+                words = list(lexer)
+            except ValueError:
+                return PolicyDecision(level="L3", category="unsafe_shell", rule_id="shell.parse_error",
+                                      summary="无法解析命令", preview=redact_preview(command),
+                                      fingerprint=digest([tool_name, args]))
+            if worker:
+                ambiguous |= bool(re.search(r"`|\$[('\"]|(?:^|[\s;/])(?:bash|dash|sh|zsh|ksh)\s+-\w*c", command))
+                ambiguous |= any(word in ("eval", "source") for word in words)
+                for word in words:
+                    operand = word.partition("=")[2] if "=" in word else word
+                    operand = re.sub(r"^-[A-Za-z]+(?=[/~$]|\.\.)", "", operand).lstrip("@")
+                    if "://" in operand:
+                        continue
+                    # Quoted prose may contain a slash without naming an absolute path.
+                    # Known directory variables are resolved by _normalize_path; never
+                    # treat an unresolved expansion as a safe workspace-relative file.
+                    known = re.match(r"^\$(?:\{(?:PERSONAL_AGENT_HOME|AGENT_HOME|HOME)\}|(?:PERSONAL_AGENT_HOME|AGENT_HOME|HOME))(?=/|$)", operand)
+                    rest = operand[known.end():] if known else operand
+                    if re.search(r"\$[a-zA-Z_{0-9@*]", rest):
+                        ambiguous = True
+                    if known or operand.startswith(("/", "~")) or "/" in operand or operand == "..":
+                        paths.append(operand)
+        targets = [_normalize_path(path, str(base)) for path in paths]
+        resource = json.dumps([str(base), *map(str, targets)], separators=(",", ":")) if shell or read or write else (
+            tool_name + ":" + str(args.get("resource_key") or args.get("slug") or args.get("schedule_id") or ""))
+        decision = self._evaluate(tool_name, args, cwd=cwd, session_key=session_key, adapter=adapter,
+                                  source=source, risk_hint=risk_hint)
+        payload = digest(args)
+        result = replace(decision, canonical_resource=resource, payload_sha256=payload,
+                         fingerprint=digest([tool_name, resource, payload]))
+        if ambiguous and result.level != "L3":
+            return replace(result, level="L3" if worker else "L2", rule_id="shell.unresolved",
+                           suggested_rule=None, summary="无法可靠判定命令的访问边界")
+        if (not ctx and result.level != "L1") or decision.level == "L3":
+            return result
+        # LocalTools runs commands with a private /tmp. Do not extend this exception
+        # to file tools, project leads, plugin/MCP calls or the working directory.
+        analysis_shell = False
+        online = False
+        if actor == "review" and name == "run_command" and source == "local" and adapter != "project":
+            from backend.core.storage import web_search_settings
+
+            settings = web_search_settings()
+            analysis_shell = settings.full_access
+            online = settings.mode != "off"
+        operation = None
+        if worker and (read or write or shell):
+            root = _normalize_path(ctx.workdir or config.SUBTASK_WORKDIR)
+            if not root or not base or not _is_under(base, root) or ((read or write) and not targets):
+                operation = "escape"
+            else:
+                for raw, target in zip(paths, targets, strict=True):
+                    if target and _is_under(target, root):
+                        continue
+                    if analysis_shell and target and raw.startswith("/tmp/") and _is_under(target, Path("/tmp").resolve()):
+                        continue
+                    operation = "escape"
+                    break
+        if any(p and _is_credential_config_path(p) for p in targets):
+            operation = "credential"
+        if operation in ("escape", "credential"):
+            return replace(result, level="L3", rule_id=f"matrix.{actor}.{operation}", suggested_rule=None,
+                           summary="禁止访问工作区外部路径或受保护凭证")
+        if not operation and write:
+            operation = "write"
+        if not operation and shell:
+            cmd = str(args.get("command") or args.get("cmd") or "").strip()
+            if actor == "review" and not analysis_shell and (not re.fullmatch(r"(?:git (?:status|diff|log|show)|ls|pwd)(?: [\w./-]+)*", cmd)
+                                      or ".." in cmd or " /" in cmd):
+                operation = "write"
+            elif re.search(r"\b(?:systemctl|launchctl|deploy|reboot)\b", cmd):
+                operation = "deploy"
+            elif re.search(r"\b(?:curl|wget)\b", cmd):
+                operation = "outbound" if decision.level == "L2" else "new_domain"
+            elif re.search(r"\bgit\s+(?:push|send-pack)\b", cmd):
+                operation = "push"
+            elif re.search(r"\bgit\s+merge\b|\b(?:pip|npm|yarn|pnpm|uv|cargo)\s+(?:install|add)\b", cmd):
+                operation = "install"
+            elif re.search(r"\bgit\s+commit\b", cmd):
+                operation = "commit"
+            elif ">" in cmd or re.search(r"(?:^|[;&|\n]\s*)(?:pytest|make|npm (?:test|run)|cargo (?:build|test))\b", cmd):
+                operation = "write"
+        if worker and (decision.category in ("space_delete", "schedule_change") or
+                       source == "mcp" and decision.level == "L2"):
+            operation = "outbound"
+        if worker and decision.category in ("system_modify", "credential", "secret_access"):
+            operation = "deploy"
+        if worker and decision.category == "outbound" and operation != "push":
+            operation = "outbound"
+        if analysis_shell and operation == "new_domain" and online and result.level == "L0":
+            return result
+        # Never relax intrinsic L3, worker containment, read-only roles or plugin grants.
+        if (ctx and actor != "review" and adapter != "project" and source != "mcp"
+                and operation not in ("escape", "credential") and (operation or result.level != "L0")
+                and result.category not in ("credential", "secret_access")):
+            from backend.core.storage import web_search_settings
+
+            if web_search_settings().full_access:
+                return replace(result, level="L0", suggested_rule=None)
+        if operation:
+            level = permission_level(actor, operation)
+            if _LEVEL_RANK[level] > _LEVEL_RANK[result.level]:
+                result = replace(result, level=level, rule_id=f"matrix.{actor}.{operation}", suggested_rule=None,
+                                 summary=f"{actor}: {operation} — {decision.preview[:160]}")
+        if result.level == "L1":
+            # Keep remembered grants exact, scoped, and below the final matrix decision.
+            key = digest([actor, adapter, result.fingerprint])
+            rule = {"kind": "exact_action", "pattern": key, "match_key": f"action:{key}",
+                    "label": f"仅此操作及参数：{tool_name}", "category": result.category}
+            result = replace(result, suggested_rule=None if adapter == "project" else rule)
+            if self.is_session_allowed(session_key, result, tool_name) or (
+                adapter != "project" and self._matches_persistent_rule(result, tool_name)
+            ):
+                return replace(result, level="L0")
+        return result
+
+    def _evaluate(
         self,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
@@ -1028,22 +1175,7 @@ class PolicyEngine:
         if lower_tool in ("run_command", "bash", "shell", "exec_command", "command_execution", "terminal"):
             cmd = str(args.get("command") or args.get("cmd") or "")
             eff_cwd = str(args.get("cwd") or cwd or config.PROJECT_ROOT)
-            decision = self._evaluate_shell(norm_tool, cmd, eff_cwd, adapter=adapter)
-            if decision.level == "L2" and (
-                self.is_session_allowed(session_key, decision, norm_tool)
-                or self._matches_persistent_rule(decision, norm_tool, command=cmd)
-            ):
-                return PolicyDecision(
-                    level="L0",
-                    category="safe",
-                    rule_id=f"allowed:{decision.rule_id}",
-                    summary=f"已按放行规则允许：{decision.summary}",
-                    preview=decision.preview,
-                    impact_scope=decision.impact_scope,
-                    fingerprint=decision.fingerprint,
-                    suggested_rule=None,
-                )
-            return decision
+            return self._evaluate_shell(norm_tool, cmd, eff_cwd, adapter=adapter)
 
         if lower_tool in ("read_file", "read", "view_file", "cat"):
             raw_path = str(args.get("path") or args.get("file_path") or "")
@@ -1053,59 +1185,11 @@ class PolicyEngine:
             raw_path = str(args.get("path") or args.get("file_path") or "")
             patch_text = str(args.get("patch") or args.get("input") or "")
             paths = [raw_path] if raw_path else self._extract_patch_paths(patch_text)
-            decision = self._evaluate_file_writes(norm_tool, paths, cwd, adapter=adapter)
-            first_path = _normalize_path(paths[0], cwd) if paths else None
-            if decision.level == "L2" and (
-                self.is_session_allowed(session_key, decision, norm_tool)
-                or self._matches_persistent_rule(decision, norm_tool, path=first_path)
-            ):
-                return PolicyDecision(
-                    level="L0",
-                    category="safe",
-                    rule_id=f"allowed:{decision.rule_id}",
-                    summary=f"已按放行规则允许：{decision.summary}",
-                    preview=decision.preview,
-                    impact_scope=decision.impact_scope,
-                    fingerprint=decision.fingerprint,
-                    suggested_rule=None,
-                )
-            return decision
+            return self._evaluate_file_writes(norm_tool, paths, cwd, adapter=adapter)
 
         if source == "mcp" or lower_tool.startswith("mcp_"):
-            decision = self._evaluate_mcp(norm_tool, args, adapter=adapter, risk_hint=risk_hint)
-            if decision.level == "L2" and (
-                self.is_session_allowed(session_key, decision, norm_tool)
-                or (adapter != "project" and self._matches_persistent_rule(decision, norm_tool))
-            ):
-                return PolicyDecision(
-                    level="L0",
-                    category="safe",
-                    rule_id=f"allowed:{decision.rule_id}",
-                    summary=f"已按放行规则允许：{decision.summary}",
-                    preview=decision.preview,
-                    impact_scope=decision.impact_scope,
-                    fingerprint=decision.fingerprint,
-                    suggested_rule=None,
-                )
-            return decision
-
-        # PA built-in application tools
-        decision = self._evaluate_app_tool(norm_tool, args, adapter=adapter)
-        if decision.level == "L2" and (
-            self.is_session_allowed(session_key, decision, norm_tool)
-            or (adapter != "project" and self._matches_persistent_rule(decision, norm_tool))
-        ):
-            return PolicyDecision(
-                level="L0",
-                category="safe",
-                rule_id=f"allowed:{decision.rule_id}",
-                summary=f"已按放行规则允许：{decision.summary}",
-                preview=decision.preview,
-                impact_scope=decision.impact_scope,
-                fingerprint=decision.fingerprint,
-                suggested_rule=None,
-            )
-        return decision
+            return self._evaluate_mcp(norm_tool, args, adapter=adapter, risk_hint=risk_hint)
+        return self._evaluate_app_tool(norm_tool, args, adapter=adapter)
 
     # --- File Read / Write Evaluators ---
 
@@ -1144,7 +1228,7 @@ class PolicyEngine:
     def _extract_patch_paths(patch_text: str) -> list[str]:
         paths: list[str] = []
         for line in patch_text.splitlines():
-            for prefix in ("*** Update File: ", "*** Add File: ", "*** Delete File: ", "+++ b/", "--- a/"):
+            for prefix in ("*** Move to: ", "*** Update File: ", "*** Add File: ", "*** Delete File: ", "+++ b/", "--- a/"):
                 if line.startswith(prefix):
                     p = line[len(prefix) :].strip()
                     if p and p != "/dev/null":

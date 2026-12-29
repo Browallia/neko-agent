@@ -136,7 +136,7 @@ export function ContextCompactControl({
   compacting: boolean;
   disabled?: boolean;
   onCompact: () => Promise<void>;
-  onSaveSettings: (settings: { context_rotate_max_tokens: number; context_idle_rotate_hours: number }) => Promise<void>;
+  onSaveSettings: (settings: { context_rotate_max_tokens: number | null; context_idle_rotate_hours: number }) => Promise<void>;
   onRefresh: () => Promise<void>;
 }) {
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -249,19 +249,21 @@ export function ContextCompactControl({
   const reserve = Math.max(0, limit - used - available);
   const maxValue = Number(maxTokens);
   const idleValue = Number(idleHours);
-  const validSettings = maxTokens.trim() !== "" && idleHours.trim() !== "" &&
-    Number.isInteger(maxValue) && maxValue >= 4096 &&
+  const automatic = maxTokens.trim() === "";
+  const validSettings = idleHours.trim() !== "" &&
+    (automatic || (Number.isInteger(maxValue) && maxValue >= 4096)) &&
     Number.isInteger(idleValue) && idleValue >= 0 && idleValue <= 8760;
   const changedSettings = contextSettingsChanged(maxTokens, idleHours, settings);
 
-  async function saveSettings() {
-    if (!validSettings || !changedSettings || saving) return;
+  async function saveSettings(reset = false) {
+    if (saving || (!reset && (!validSettings || !changedSettings))) return;
     openRefresh.current++;
     setSaving(true);
     setActionError("");
     try {
-      await onSaveSettings({ context_rotate_max_tokens: maxValue, context_idle_rotate_hours: idleValue });
-      submittedSettings.current = { max: maxValue, idle: idleValue };
+      await onSaveSettings({ context_rotate_max_tokens: reset || automatic ? null : maxValue, context_idle_rotate_hours: idleValue });
+      if (reset) setMaxTokens("");
+      submittedSettings.current = { max: reset ? 0 : maxValue, idle: idleValue };
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
@@ -346,9 +348,11 @@ export function ContextCompactControl({
           <details>
             <summary className="cc-section-title">{tr("高级设置")}</summary>
             <div className="cc-settings">
-              <label>{tr("Token 上限")}<input type="number" min="4096" step="1" value={maxTokens} onChange={(e) => { submittedSettings.current = null; setMaxTokens(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
+              <label>{tr("Token 上限")}<input type="number" min="4096" placeholder="70%" step="1" value={maxTokens} onChange={(e) => { submittedSettings.current = null; setMaxTokens(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
               <label>{tr("无对话多久后整理（小时）")}<input type="number" min="0" max="8760" step="1" value={idleHours} onChange={(e) => { submittedSettings.current = null; setIdleHours(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
-              <small>{tr("填 0 表示不按闲置时间自动整理。整理容量也受模型能记住的内容量限制。")}</small>
+              {settings?.context_rotate_max_tokens && <button type="button" disabled={saving || !idleHours.trim() || !Number.isInteger(idleValue) || idleValue < 0 || idleValue > 8760 || disabled}
+                onClick={() => void saveSettings(true)}>{tr("恢复自动轮转（窗口的 70%）")}</button>}
+              <small>{tr("Token 上限留空时按模型窗口的 70% 自动整理。闲置时间填 0 表示关闭闲置整理。")}</small>
             </div>
           </details>
 

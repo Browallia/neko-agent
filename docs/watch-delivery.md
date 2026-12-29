@@ -2,6 +2,8 @@
 
 用户可以只要提醒，也可以明确交代事件发生后要做的事。没有后续指令时，事件不启动主会话模型。订阅可在对应插件中查询和取消，主会话通过现有的 `list_continuations` 统一查看已安排的动作及来源。
 
+下表及流程图中的 Git 协作插件是外部自定义来源示例，不是官方插件。
+
 | 用户要求 | 谁判断条件 | 条件满足后 |
 | --- | --- | --- |
 | “MR 合入时提醒我” | Git 协作插件 | 向 Attention 写一条提醒 |
@@ -51,4 +53,4 @@ FROM source_watches w LEFT JOIN watch_inputs i ON i.watch_id=w.id
 GROUP BY w.id, i.state;
 ```
 
-宿主的 `tests/test_plugin_sdk_contract.py` 用模拟来源测试隔离、取消、重复投递与恢复。插件仓库的 `tests/test_forge_collab.py` 和 `tests/test_project_watch.py` 验证 Git 与项目之间的接续。测试不操作真实合并请求。
+宿主的 [`tests/test_plugin_sdk_contract.py`](../tests/test_plugin_sdk_contract.py) 和 [`tests/test_continuations.py`](../tests/test_continuations.py) 用模拟来源测试隔离、取消、重复投递与接续恢复。官方插件仓的 [`tests/test_projects_squad.py`](https://github.com/Browallia/neko-plugins/blob/main/tests/test_projects_squad.py) 验证项目协作和宿主任务回执。测试不操作真实合并请求。

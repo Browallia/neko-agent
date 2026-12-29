@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import unicodedata
 from collections import defaultdict
@@ -1138,6 +1139,18 @@ class WikiGitRepo:
                            "--format=%h%x1f%aI%x1f%s", "--", f"{space_slug}/{slug}.md")
         return _snapshot_items(result.stdout) if result.returncode == 0 else []
 
+    def stage_rollback(self, db, sha):
+        """Read the complete target before touching SQLite or the live checkout."""
+        target = self._rollback_target(sha)
+        with tempfile.TemporaryDirectory() as folder, _GIT_LOCK:
+            if self._run("worktree", "add", "--detach", folder, target).returncode:
+                raise RuntimeError("无法校验 Wiki 回滚快照")
+            try:
+                return target, read_vault(db, Path(folder))
+            finally:
+                if self._run("worktree", "remove", "--force", folder).returncode:
+                    logger.warning("Wiki 临时工作树注册清理失败")
+
     def rollback(self, sha: str) -> str:
         """Restore Wiki markdown files to a previous snapshot commit and record a restore commit."""
         clean = self._rollback_target(sha)
@@ -1173,26 +1186,33 @@ class WikiGitRepo:
         return head
 
 
-def restore_db_from_vault(db: sqlite3.Connection) -> int:
-    """Re-sync wiki_pages SQLite rows from Layer-2 Markdown files after a Git rollback."""
-    root = storage.MEM / "wiki"
+def read_vault(db, root):
+    from backend.knowledge import wiki
+
     if not root.is_dir():
-        return 0
+        raise ValueError("missing Wiki vault")
     restored: list[dict[str, Any]] = []
     valid_spaces = set(storage.labels(db, False).keys())
     for md in sorted(root.rglob("*.md")):
         if md.parent == root or ".git" in md.parts:
             continue
-        try:
-            parsed = _parse_frontmatter_markdown(md.read_text(encoding="utf8"))
-        except OSError:
-            continue
+        if md.is_symlink() or md.parent.is_symlink():
+            raise ValueError("invalid Wiki symlink")
+        parsed = _parse_frontmatter_markdown(md.read_text(encoding="utf8"))
         if (
             parsed and parsed["space_slug"] in valid_spaces
             and md.relative_to(root).parts == (parsed["space_slug"], parsed["slug"] + ".md")
         ):
+            # External Markdown edits may have retained an obsolete hash.
+            parsed["content_hash"] = wiki.digest(parsed["conclusions"])
             restored.append(parsed)
 
+    return restored
+
+
+def restore_db_from_vault(db: sqlite3.Connection, restored=None) -> int:
+    if restored is None:
+        restored = read_vault(db, storage.MEM / "wiki")
     current = {
         (p["space_slug"], p["slug"]): p["id"]
         for p in db.execute("SELECT id,space_slug,slug FROM wiki_pages")
@@ -1412,6 +1432,8 @@ def redirect_wikilinks(
     db: sqlite3.Connection,
     source_page: dict[str, Any],
     target_page: dict[str, Any],
+    *,
+    qualified_only: bool = False,
 ) -> int:
     """Rewrite explicit [[wikilink]] references pointing to source_page so they point to target_page."""
     from backend.knowledge import wiki
@@ -1426,7 +1448,7 @@ def redirect_wikilinks(
         raw_target = match.group(1).strip()
         alias = match.group(2)
         norm = raw_target.removesuffix(".md").casefold()
-        if norm in {src_ref, src_slug, src_title}:
+        if norm == src_ref or (not qualified_only and norm in {src_slug, src_title}):
             label = alias.strip() if alias and alias.strip() else dst_title
             return f"[[{dst_ref}|{label}]]"
         return match.group(0)

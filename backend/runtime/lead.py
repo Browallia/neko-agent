@@ -174,7 +174,7 @@ class OwnerAccess:
             with safety_context(lead.context):
                 result = await executor(clean, messages, progress, cancel, *args, **kwargs)
             if tier == "cli_subscription" or lead.steps:
-                await asyncio.to_thread(lead.record_usage, provider, tier, result.tokens)
+                await asyncio.to_thread(lead.record_usage, provider, tier, result.tokens, usage=result.meta)
             return result
 
         worker = asyncio.create_task(execute())
@@ -243,11 +243,12 @@ class LeadTurn:
                                 execution=self.execution, runs=1)
         return tier
 
-    def record_usage(self, provider, tier, tokens):
+    def record_usage(self, provider, tier, tokens, usage: dict | None = None):
         with storage.database() as db:
             budget_guard.record(db, "lead", provider, tier, pipeline=self.execution,
                                 execution=self.execution, steps=self.steps,
-                                reported=tokens if tier == "cli_subscription" else None)
+                                reported=tokens if tier == "cli_subscription" else None,
+                                usage=usage if tier == "cli_subscription" else None)
 
     def _owner_binding(self, name):
         binding = self.access.host.binding(f"plugin__{self.plugin_id}__{name}")
@@ -280,12 +281,6 @@ class LeadTurn:
                     "Run a background task. Results return automatically to this session, "
                     "so the turn can end without waiting or polling."
                 )
-                props = dict(params["properties"])
-                props["task_mode"] = dict(props["task_mode"], description=(
-                    "research: read-only investigation or lookup. review: code review. "
-                    "design: architecture or solution design. execute: perform changes."
-                ))
-                params["properties"] = props
             elif name == "schedule_continuation":
                 description = (
                     "Arrange a user-authorized follow-up in this session after the specified tasks finish. "
@@ -349,19 +344,24 @@ class LeadTurn:
             return {"ok": False, "error": "会话已达到本轮工具调用上限"}
         self.steps += 1
         tool = f"plugin__{self.plugin_id}__{name}" if binding else name
-        decision = get_policy_engine().evaluate(
-            tool, args, adapter="project", session_key=self.context.session_key,
-            source="mcp" if binding else "app_tool",
-            risk_hint=plugin_tool_risk(binding) if binding else None,
-        )
-        if decision.level in ("L2", "L3"):
+        with safety_context(self.context):
+            decision = get_policy_engine().evaluate(
+                tool, args, adapter="project", session_key=self.context.session_key,
+                source="mcp" if binding else "app_tool",
+                risk_hint=plugin_tool_risk(binding) if binding else None,
+            )
+        if decision.level == "L3":
+            get_approval_broker().record_audit(ctx=self.context, tool_name=tool, decision=decision,
+                                               outcome="hard_denied", reason=decision.summary)
+            return {"ok": False, "error": decision.summary, "safety_denied": True}
+        if decision.level in ("L1", "L2"):
             broker = get_approval_broker()
             decision = replace(decision, summary=f"会话 {self.subject}：{decision.summary}",
                                suggested_rule=None)
             grant = await broker.request_and_wait(
                 tool, decision, ctx=self.context, cancel_event=self.cancel,
             )
-            if not grant.approved or not broker.verify_and_consume_token(grant.token, decision.fingerprint):
+            if not grant.approved or not broker.verify_and_consume_token(grant.token, decision.fingerprint, payload=args):
                 return {"ok": False, "error": "操作未获批准", "safety_denied": True}
         self.check()
         try:

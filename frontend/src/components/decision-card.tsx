@@ -25,6 +25,7 @@ import type { DecisionGuard } from "../lib/pending-inbox";
 import { ChecklistReceipt, DecisionChecklist, checklistAnswer, checklistReplyText, type ChecklistDraft } from "./decision-checklist";
 
 export type DecisionOption = {
+  action_id?: string;
   id: string;
   label: string;
   description?: string;
@@ -65,6 +66,13 @@ export type DecisionResolution = {
 };
 
 export type DecisionData = {
+  proposal_id?: string;
+  plan_id?: string | number;
+  resource_key?: string;
+  base_ref?: string;
+  supersedes?: string;
+  idempotency_key?: string;
+  intent?: string;
   budget_pause?: { revision: number };
   attention_source?: { plugin_id: string; deep_link?: string };
   version?: number;
@@ -75,7 +83,7 @@ export type DecisionData = {
   allow_custom?: boolean;
   allow_delegate?: boolean;
   delegate_label?: string;
-  status: "pending" | "resolved";
+  status: "pending" | "resolved" | "superseded";
   questions: DecisionQuestion[];
   resolution?: DecisionResolution | null;
   circuit_break?: {
@@ -142,10 +150,10 @@ export function DecisionCard<Id extends number | string>({
   const isMulti = questions.length > 1;
   const hasChecklist = questions.some(q => q.selection_mode === "multiple");
   const resolutionMode = decision.resolution?.mode;
-  const closed = decision.status === "resolved" && (resolutionMode === "dismiss" || resolutionMode === "cancel");
+  const closed = decision.status === "superseded" || (decision.status === "resolved" && (resolutionMode === "dismiss" || resolutionMode === "cancel"));
   const resolved = decision.status === "resolved" && !closed;
   const summary = decision.resolution?.summary;
-  const closedLabel = summary === CONTINUATION_TAKEOVER_LABEL || summary === CIRCUIT_BREAK_TAKEOVER_LABEL
+  const closedLabel = decision.status === "superseded" ? tr("已被新的选择取代") : summary === CONTINUATION_TAKEOVER_LABEL || summary === CIRCUIT_BREAK_TAKEOVER_LABEL
     ? tr(summary)
     : resolutionMode === "cancel" ? tr("已取消确认") : tr("已关闭确认");
   const canInteract = !readOnly && !closed;

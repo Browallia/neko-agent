@@ -94,7 +94,8 @@ def test_read_only_and_five_redaction_layers(batch_a_home, monkeypatch):
             assert "credentials=secrets.json" in text
             assert "file-private-value" not in text and "[::]:8000" not in text
         memory = next(card for card in result["human"] if card["id"] == "memory")
-        assert memory["status"] == "ok" and "关键词" in memory["message"]
+        # A CLI-only install has search but no consented auxiliary route.
+        assert memory["status"] == "warn" and "关键词" in memory["message"]
         assert before == {file: file.read_bytes() for file in tracked}
         assert not (batch_a_home / "runtime").exists()
     finally:

@@ -125,12 +125,21 @@ def _normalize_options(raw_options: Any, *, allow_single_option: bool, multiple:
             is_rec = True
             recommended_seen = True
 
+        action_id = item.get("action_id") if isinstance(item, dict) else None
+        if action_id:
+            from backend.agent.proposals import ACTIONS
+
+            handler = ACTIONS[action_id]
+            if action and action != handler:
+                raise ValueError("Conflicting option action")
+            action = None if handler == "chat" else handler
         opt_id = _clean_id(raw_id, f"o{idx + 1}", used_ids)
         option = {
             "id": opt_id,
             "label": label,
             "description": desc,
             "recommended": is_rec,
+            **({"action_id": action_id} if action_id else {}),
             **({"action": action} if action else {}),
         }
         if multiple and isinstance(item, dict):
@@ -180,6 +189,9 @@ def normalize_decision(
     if not isinstance(args, dict):
         raise ValueError("选项卡参数必须是对象")
 
+    from backend.agent import proposals
+
+    metadata = proposals.metadata(args)
     if "preference_conflict" in args:
         conflict = _clean_text(args["preference_conflict"], MAX_PROMPT_LEN)
         if not conflict:
@@ -209,6 +221,7 @@ def normalize_decision(
                 "allow_delegate": False,
             }
         )
+        card.update(metadata)
         card["preference_conflict"] = conflict
         return card, "请先选择如何处理这次冲突。"
 
@@ -269,6 +282,7 @@ def normalize_decision(
         title = "请确认以下事项" if len(questions) > 1 else DEFAULT_TITLE
 
     decision = {
+        **metadata,
         "version": 1,
         "card_id": f"dec_{uuid4().hex[:12]}",
         "state_version": 1,

@@ -40,19 +40,28 @@ jobs:
             echo "VITE_NEKO_BUILD_ID=$build_id"
           } >> "$GITHUB_ENV"
 
+      - name: Install Linux sandbox for integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+
       - name: Test backend
         run: |
           python -m pip install -r requirements.txt ruff pytest
+          python -m scripts.check_guardrails
           ruff check backend neko_plugin_sdk tests scripts
           test_home=$(mktemp -d "$RUNNER_TEMP/neko-tests.XXXXXX")
-          PERSONAL_AGENT_HOME="$test_home" python -m pytest -q
+          PERSONAL_AGENT_HOME="$test_home" python -m pytest -q -rs
           bash -n scripts/install.sh
 
       - name: Test and build frontend
         working-directory: frontend
         run: |
           npm ci
+          node scripts/check-plugin-ids.mjs
           npm test
+          npx vitest run
           npm run build
 
       - name: Package Release

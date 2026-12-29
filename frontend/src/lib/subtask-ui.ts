@@ -4,7 +4,7 @@ export const statusLabels = {
   get queued() { return tr("排队中"); },
   get running() { return tr("处理中"); },
   get waiting_approval() { return tr("待确认"); },
-  get paused_budget() { return tr("达到上限，已暂停"); },
+  get paused_budget() { return tr("已达到 Token 消耗保护上限"); },
   get done() { return tr("已完成"); },
   get failed() { return tr("未完成"); },
   get cancelled() { return tr("已停止"); },

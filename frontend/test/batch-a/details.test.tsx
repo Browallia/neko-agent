@@ -49,3 +49,56 @@ test("voice settings send an explicit, minimal patch and surface host permission
   expect(el.textContent).toContain("请在主机上修改语音设置");
   expect(el.textContent).not.toContain("private diagnostic");
 });
+
+test("web settings follow a remote snapshot without resetting drafts on unrelated renders", async () => {
+  const { WebSearchSettings } = await import("../../src/components/web-search-settings");
+  const save = vi.fn();
+  const { el, render } = mount(<WebSearchSettings busy={false} save={save} />);
+  const section = el.querySelector("details")!;
+  expect(section.open).toBe(false);
+  const summary = el.querySelector("summary")!;
+  expect(summary.textContent).toContain("标准模式");
+  click(summary);
+  const settings = { execution_permission_mode: "full_access", intranet_access: "allowlist",
+    intranet_allowlist: "[::1]", web_search_mode: "builtin", web_search_provider: "searxng",
+    web_search_searxng_base_url: "https://search.example" };
+  render(<WebSearchSettings busy={false} settings={settings} save={save} />);
+  expect([...el.querySelectorAll("select")].map(s => s.value)).toEqual(["full_access", "allowlist", "builtin", "searxng"]);
+  const hosts = el.querySelector("input")!;
+  expect(hosts.value).toBe("[::1]");
+  expect(el.querySelector<HTMLInputElement>("input[type=url]")!.value).toBe("https://search.example");
+  expect(summary.textContent).toContain("完全访问");
+  edit(hosts, "trusted.example");
+  click(summary);
+  expect(section.open).toBe(false);
+  click(summary);
+  render(<WebSearchSettings busy={false} settings={{ ...settings }} save={save} />);
+  expect(hosts.value).toBe("trusted.example");
+});
+
+test("settings sections toggle independently and save automatic rotation without losing drafts", async () => {
+  vi.useFakeTimers();
+  const { RotationSettings } = await import("../../src/components/rotation-settings");
+  const { BudgetSettings } = await import("../../src/components/budget-settings");
+  const save = vi.fn().mockResolvedValue(undefined);
+  const { el } = mount(<>
+    <BudgetSettings settings={{ budget_preset: "relaxed" }} busy={false} save={save} />
+    <RotationSettings settings={{ context_rotate_max_tokens: "", context_idle_rotate_hours: "4" }} busy={false} save={save} />
+  </>);
+  const [budget, rotation] = el.querySelectorAll("details");
+  expect(budget.open || rotation.open).toBe(false);
+  expect(budget.querySelector("summary")?.textContent).toContain("重度开发");
+  expect(rotation.querySelector("summary")?.textContent).toContain("70%");
+  click(budget.querySelector("summary"));
+  click(rotation.querySelector("summary"));
+  expect(budget.open && rotation.open).toBe(true);
+  const hours = rotation.querySelector<HTMLInputElement>('[name="hours"]')!;
+  hours.value = "8";
+  click(rotation.querySelector("summary"));
+  expect(budget.open).toBe(true);
+  expect(rotation.open).toBe(false);
+  click(rotation.querySelector("summary"));
+  click(button(rotation, "保存设置"));
+  await tick();
+  expect(save).toHaveBeenCalledWith({ context_rotate_max_tokens: null, context_idle_rotate_hours: 8 });
+});

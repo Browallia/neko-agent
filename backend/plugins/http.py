@@ -15,6 +15,7 @@ from starlette.requests import ClientDisconnect
 from starlette.routing import Match
 
 from backend.core import events
+from backend.plugins.quotas import MAX_HTTP
 from backend.plugins.secrets import redact_data
 from backend.safety.secret_detector import redact_secret_fields, redact_secrets
 
@@ -82,8 +83,12 @@ def _is_text_media(media: str) -> bool:
 async def _chunks(iterator, secrets):
     decoder = codecs.getincrementaldecoder("utf8")("replace")
     tail = ""
+    total = 0
     try:
         async for chunk in iterator:
+            total += len(chunk)
+            if total > MAX_HTTP:
+                raise ValueError("Plugin HTTP response too large")
             text = tail + (
                 chunk if isinstance(chunk, str) else decoder.decode(bytes(chunk))
             )
@@ -141,12 +146,16 @@ class ManagedStream(StreamingResponse):
             if self.package.instance is not self.instance or events.is_shutting_down():
                 return
             try:
+                total = 0
                 async for chunk in self.body_iterator:
                     body = (
                         chunk.encode(self.charset)
                         if isinstance(chunk, str)
                         else bytes(chunk)
                     )
+                    total += len(body)
+                    if total > MAX_HTTP:
+                        raise ValueError("Plugin HTTP response too large")
                     await send(
                         {
                             "type": "http.response.body",
@@ -216,6 +225,8 @@ async def invoke(service, package, request, subpath):
     ]
     media = _media_type(response.headers)
     if isinstance(response, FileResponse):
+        if (await anyio.Path(response.path).stat()).st_size > MAX_HTTP:
+            raise HTTPException(502, "插件响应过大")
         if not _is_text_media(media):
             # Keep Starlette's byte-range support for unmodified downloads.
             return response
@@ -242,6 +253,8 @@ async def invoke(service, package, request, subpath):
         return ManagedStream(service, package, instance, stream)
     if isinstance(response, StreamingResponse):
         return ManagedStream(service, package, instance, response)
+    if response.body and len(response.body) > MAX_HTTP:
+        raise HTTPException(502, "插件响应过大")
     if response.body:
         if _is_json_media(media):
             try:

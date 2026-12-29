@@ -727,3 +727,18 @@ def test_approved_probe_runs_fixed_argv_without_shell(db_root, monkeypatch):
     assert asyncio.run(watches.run(sid, manual=True))["result"] == "baseline_init"
     assert asyncio.run(watches.run(sid, manual=True))["result"] == "gate_unchanged"
     assert last(sid)["tokens_used"] == 0
+
+
+def test_daily_watch_limit_is_creation_only(db_root):
+    assert state(create())["max_llm_runs_per_day"] == 18
+    sid = create(max_llm_runs_per_day=6)
+    storage.init()
+    routines.update_schedule(sid, routines.SchedulePatch(watch=spec(name="Updated")))
+    assert state(sid)["max_llm_runs_per_day"] == 6
+    with storage.database() as db:
+        assert (
+            db.execute(
+                "SELECT dflt_value FROM pragma_table_info('watch_specs') WHERE name='max_llm_runs_per_day'"
+            ).fetchone()[0]
+            == "18"
+        )

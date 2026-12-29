@@ -1,14 +1,17 @@
 """Incremental night review. Only explicit confirmation changes lasting preferences."""
 
+import asyncio
 import json
 import logging
 import re
 import threading
 import unicodedata
 from collections import Counter, deque
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, time, timedelta
 from datetime import date as _date
 from html import unescape
+from time import monotonic
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -222,7 +225,20 @@ def meta():
     )
 
 
+def pending_proposals(state=None, now=None):
+    """Fingerprint is the identity across Inbox, saved briefings and nightly reports."""
+    state = meta() if state is None else state
+    now = now or datetime.now().astimezone()
+    resolved = set(state.get("accepted", ())) | set(state.get("ignored_tombstones", ()))
+    resolved.update(p["id"] for p in state.get("rejected_skill_fingerprints", ()) if "id" in p)
+    return {
+        p["id"]: p for p in state.get("pending_proposals", ())
+        if p.get("id") and p["id"] not in resolved and not skill_discovery.expired(p, now)
+    }
+
+
 def save(state):
+    storage.check_stage_deadline()
     storage.write(
         storage.MEM / "dreams/meta.json",
         json.dumps(state, ensure_ascii=False, indent=2),
@@ -552,9 +568,18 @@ def discover_spaces(briefing_day=None, *, now=None):
 def collect_review_delta(db, today):
     from backend.knowledge import memory_review
 
-    snap = wiki_engine.WikiGitRepo().snapshot(
-        f"Dreaming 整理前快照 · {today.isoformat()}"
-    )
+    # Git and full-corpus FTS comparisons must not hold the writer lock.
+    snap = None
+    standalone = not db.in_transaction
+    if standalone:
+        with wiki.mirror_lock():
+            snap = wiki_engine.WikiGitRepo().snapshot(
+                f"Dreaming 整理前快照 · {today.isoformat()}"
+            )
+    findings = lint(db, today)
+    if standalone:
+        storage.check_stage_deadline()
+        db.execute("BEGIN IMMEDIATE")
     state = meta()
     if snap:
         state["last_snapshot"] = snap
@@ -562,12 +587,9 @@ def collect_review_delta(db, today):
     if rows:
         state["last_dreamed_message_id"] = rows[-1]["id"]
     signals = learn(db, state)
-    issues = state["lint_findings"] = [
-        *lint(db, today),
-        *memory_review.stale(db, today),
-    ]
+    issues = state["lint_findings"] = [*findings, *memory_review.stale(db, today)]
     state["last_review"] = wiki.now()
-    save(state)
+    db.after_commit(lambda: save(state))
     return {
         "new_turns": len(rows),
         "corrections": len(signals),
@@ -675,8 +697,17 @@ def _recent_wiki_page(page: dict, cutoff_utc: datetime) -> bool:
     return stamp >= cutoff_utc
 
 
+# Direct maintenance callers can review a broad plan. Scheduled and manual
+# Dreaming always use the conservative unattended policy.
+unattended_curation = ContextVar("unattended_curation", default=False)
+
+
 def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
     """Dreaming phase: prune low-value auto wiki pages and merge duplicates with strict safety guardrails."""
+    if db.in_transaction:
+        if db.total_changes:
+            raise ValueError("Wiki curation requires a dedicated connection")
+        db.rollback()  # legacy callers may have opened an empty BEGIN IMMEDIATE
     if today is None:
         today = datetime.now().astimezone().date()
     day_str = today.date().isoformat() if isinstance(today, datetime) else today.isoformat()
@@ -754,6 +785,10 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
     raw_merges = plan.get("merges") if isinstance(plan.get("merges"), list) else []
     raw_prunes = plan.get("prunes") if isinstance(plan.get("prunes"), list) else []
 
+    unattended = unattended_curation.get()
+    if unattended:
+        raw_prunes = []
+
     # Validate merges first (same space, source must be in editable_by_id and unprotected, target exists & != source)
     valid_merges: list[dict] = []
     consumed_sources: set[int] = set()
@@ -772,6 +807,12 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         src_page = editable_by_id[src_id]
         dst_page = all_by_id[dst_id]
         if _is_protected_wiki_page(src_page) or _is_protected_wiki_page(dst_page):
+            continue
+        if unattended and (not src_page["conclusions"].strip() or any(
+            src_page[k] != dst_page[k] for k in (
+                "conclusions", "summary", "discipline_rule", "as_of", "review_after", "page_type"
+            )
+        )):
             continue
         if src_page["space_slug"] != dst_page["space_slug"]:
             continue
@@ -838,7 +879,11 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
             draft = working_targets.get(target["id"], target)
             if _is_protected_wiki_page(draft):
                 continue
-            merged = wiki_pipeline.structured_merge(draft, source, language=language)
+            if unattended:
+                merged = {k: draft[k] for k in ("conclusions", "summary", "discipline_rule", "as_of", "review_after")}
+                merged.update(evolution_delta="", conflict_note="")
+            else:
+                merged = wiki_pipeline.structured_merge(draft, source, language=language)
             if merged is not None:
                 proposals.append((m, merged))
                 working_targets[target["id"]] = {
@@ -851,12 +896,21 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         result["kept_count"] = len(editable_batch)
         return result
 
-    # Recheck inference inputs under the write lock before snapshotting and mutating.
-    if not db.in_transaction:
-        db.execute("BEGIN IMMEDIATE")
-    current = {
-        page["id"]: page for page in map(wiki.unpack, db.execute("SELECT * FROM wiki_pages"))
-    }
+    storage.check_stage_deadline()
+    expected = wiki.revision(db)
+    result["rollback_sha"] = wiki.reconcile_mirror(db, [("", "dreaming: pre-wiki-curation")])
+    if not result["rollback_sha"]:
+        result["kept_count"] = len(editable_batch)
+        return result
+    db.execute("BEGIN IMMEDIATE")
+    if expected != wiki.revision(db):
+        result["kept_count"] = len(editable_batch)
+        return result
+    touched = {m[k] for m, _ in proposals for k in ("source_id", "target_id")}
+    touched.update(pr["page_id"] for pr in valid_prunes)
+    rows = db.execute("SELECT * FROM wiki_pages WHERE id IN (SELECT value FROM json_each(?))",
+                      (json.dumps(sorted(touched)),))
+    current = {row["id"]: wiki.unpack(row) for row in rows}
     # Each target's later proposals build on earlier ones, so invalidate the whole chain on a stale input.
     stale_targets = {
         m["target_id"] for m, _ in proposals
@@ -865,13 +919,6 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
     proposals = [(m, merged) for m, merged in proposals if m["target_id"] not in stale_targets]
     valid_prunes = [pr for pr in valid_prunes if current.get(pr["page_id"]) == all_by_id[pr["page_id"]]]
     if not proposals and not valid_prunes:
-        result["kept_count"] = len(editable_batch)
-        return result
-
-    wiki.export(db)
-    rollback_sha = wiki_engine.WikiGitRepo().snapshot("dreaming: pre-wiki-curation")
-    result["rollback_sha"] = rollback_sha
-    if not rollback_sha:
         result["kept_count"] = len(editable_batch)
         return result
 
@@ -909,9 +956,12 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
             db,
             f"dreaming: curated wiki (merged={len(merged_records)}, pruned={len(pruned_records)})",
         )
-        state = meta()
-        state["last_wiki_curation"] = result
-        save(state)
+        def remember():
+            state = meta()
+            state["last_wiki_curation"] = result
+            save(state)
+
+        db.after_commit(remember)
     return result
 
 
@@ -1054,10 +1104,9 @@ def cards(db, today, *, all_proposals=False, now=None):
         for batch in json.loads(row["skills"])
         for key in batch
     }
-    for p in meta()["pending_proposals"]:
+    for p in pending_proposals(now=now).values():
         if (
             p.get("kind") == "space"
-            or skill_discovery.expired(p, now)
             or p.get("id") in reserved
             or (p.get("briefing_day") or "") >= today.isoformat()
         ):
@@ -1152,7 +1201,7 @@ def hub_cards(db, now, *, ready=None):
     day = now.date().isoformat()
     result.extend(
         {**p, "kind": "proposal", "proposal_kind": "space"}
-        for p in state["pending_proposals"]
+        for p in pending_proposals(state, now).values()
         if p.get("kind") == "space"
         and (
             (p.get("briefing_day") or "") < day
@@ -1211,9 +1260,8 @@ def hub_cards(db, now, *, ready=None):
     ids = {key for batch in json.loads(row["skills"]) for key in batch}
     pending = [
         {**p, **skill_discovery.skill_preview(p)}
-        for p in state["pending_proposals"]
+        for p in pending_proposals(state, now).values()
         if p.get("kind") == "skill"
-        and not skill_discovery.expired(p, now)
         and (p["id"] in ids or p.get("briefing_day") == row["day"])
     ]
     if pending:
@@ -1451,6 +1499,9 @@ def _offline_briefing_sections(request, now, *, cached=True):
     cards = (
         bus.cached(request.scope, request.period_key, current=False) if cached else []
     )
+    for card in cards:
+        card["freshness"] = "cached"
+        card["data_as_of"] = card.get("data_as_of") or card.get("generated_at", "")
     with storage.database() as db:
         return bus.merge(
             db,
@@ -1474,6 +1525,7 @@ def _collect_plugin_sections_sync(
     timezone_name,
     base_date=None,
     persist=True,
+    late=None,
 ):
     from backend.plugins import manager as plugin_manager
 
@@ -1483,19 +1535,22 @@ def _collect_plugin_sections_sync(
     host = plugin_manager.host()
     if not host:
         return _offline_briefing_sections(request, now, cached=persist)
+    progress = []
+    deadline = monotonic() + BRIEFING_TIMEOUT
+    future = None
     try:
-        return collect_sync(
-            loop=host.loop,
-            timeout=BRIEFING_TIMEOUT,
-            collect=host.digest_bus.briefing_sections,
-            request=request,
-            now=now,
-            base_date=base_date,
-            read_cache=False,
-            persist=persist,
+        future = asyncio.run_coroutine_threadsafe(
+            host.digest_bus.scheduled_sections(request, now, base_date, persist, progress, deadline), host.loop
         )
+        return future.result(timeout=max(0, deadline - monotonic()))
+    except TimeoutError:
+        if late is not None and future is not None and not future.done():
+            late.append(future)
+        elif future and future.done() and not future.cancelled() and not future.exception():
+            return future.result()
+        return progress.copy()
     except Exception:
-        logger.warning("同步收集插件摘要失败", exc_info=True)
+        logger.warning("同步收集插件摘要失败")
         return _offline_briefing_sections(request, now, cached=persist)
 
 
@@ -1677,9 +1732,7 @@ def morning_message(db, now, *, plugin_sections: list[dict] | None = None, watch
 
 def reconcile_briefing_proposals(sections):
     now = datetime.now().astimezone()
-    pending_ids = {
-        p["id"] for p in meta()["pending_proposals"] if not skill_discovery.expired(p, now)
-    }
+    pending_ids = pending_proposals(now=now)
     for section in sections:
         section["items"] = [
             item for item in section["items"]
@@ -1688,6 +1741,7 @@ def reconcile_briefing_proposals(sections):
             and (item.get("title") is None or isinstance(item["title"], str))
             and item["id"] in pending_ids
         ]
+        section["items"] = list({p["id"]: p for p in section["items"]}.values())
         section["count"] = len(section["items"])
 
 
@@ -2065,7 +2119,7 @@ def resolve(proposal_id: str, body: Resolve):
                     storage.read_profile().rstrip() + "\n- " + p["text"] + "\n", db=db, actor="dreaming"
                 )
             state["accepted"] = list(dict.fromkeys([*accepted, proposal_id]))
-        state["pending_proposals"].remove(p)
+        state["pending_proposals"] = [item for item in state["pending_proposals"] if item["id"] != proposal_id]
         save(state)
         db.notify("briefing")
         return result
@@ -2715,7 +2769,7 @@ def _add_plugin_signals(report, sources, evidence):
 
 
 def build_dream_report(
-    db, now, *, review_data, reclassified, verified_lint, conflicts_text, adapter=None, plugin_facts=(),
+    db, now, *, review_data, reclassified, verified_lint, conflicts_text, adapter=None, plugin_facts=(), local_only=False,
 ):
     day = now.date().isoformat()
     since = (now.date() - timedelta(days=6)).isoformat()
@@ -2855,6 +2909,8 @@ def build_dream_report(
         for key, value in list(decision_evidence.items())[:4]
     ]
     report["headline"] = _report_headline(report)
+    if local_only:
+        return report
     _add_plugin_signals(report, plugin_facts, evidence)
     if not (evidence or report["todos"]):
         return report
@@ -3128,16 +3184,14 @@ def read_report(path, state, active, now, *, live=None):
         if any(type(item.get("message_id")) is not int for item in report["todos"]):
             raise ValueError
         report = filter_report_topics(report, active, now, live=live)
-        pending = {
-            p["id"]: p for p in state.get("pending_proposals", [])
-            if not skill_discovery.expired(p, now)
-        }
+        pending = pending_proposals(state, now)
         resolved = dict.fromkeys(state.get("ignored_tombstones", []), "rejected")
         resolved.update(
             (p["id"], "rejected") for p in state.get("rejected_skill_fingerprints", [])
             if "id" in p
         )
         resolved.update(dict.fromkeys(state.get("accepted", []), "accepted"))
+        report["proposals"] = list({p["id"]: p for p in report["proposals"]}.values())
         for item in report["proposals"]:
             if item["kind"] == "lint":
                 item["status"] = "review"

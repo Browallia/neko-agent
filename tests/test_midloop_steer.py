@@ -8,7 +8,7 @@ import pytest
 
 from backend import app as web
 from backend.agent import decisions
-from backend.api.chat import ChatLiveBuffer, chat_lock, recover_chat_state
+from backend.api.chat import ChatProgress, chat_lock, recover_chat_state
 from backend.core import config, events, storage
 from backend.knowledge import organizer
 from backend.runtime.adapters import RuntimeFailure, RuntimeHealth, codex
@@ -469,30 +469,24 @@ def test_approval_wait_blocks_claim_and_migrates_associations(home, monkeypatch)
     asyncio.run(verify())
 
 
-def test_live_buffer_throttle_and_pressure():
+def test_chat_progress_deduplicates_status_and_preserves_done_under_pressure():
     async def verify():
         subscriber = events.subscribe()
         try:
             queue = subscriber[1]
             assert queue.maxsize == 256
-            live = ChatLiveBuffer(1)
-            for i in range(300):
-                live.append(str(i))
-                if i == 0:
-                    assert live.snapshot()["generating_reply"] == "0"
-                    assert live.timer is None
-                if i in (100, 200):
-                    await asyncio.sleep(0.05)
-            live.flush()
+            live = ChatProgress(1)
+            for _ in range(300):
+                live.set_status("核对中")
             await asyncio.sleep(0)
-            frames = [queue.get_nowait() for _ in range(queue.qsize())]
-            assert 1 <= len(frames) <= 5
-            assert [frame["seq"] for frame in frames] == list(range(1, len(frames) + 1))
-            assert "".join(frame["delta"] for frame in frames) == "".join(map(str, range(300)))
+            assert queue.qsize() == 1 and queue.get_nowait()["type"] == "chat_status"
+            assert live.snapshot() == {"generating_message_id": 1, "generating_status": "核对中"}
+            live.reset(2)
+            assert live.snapshot() == {"generating_message_id": 2, "generating_status": ""}
             for _ in range(240):
                 events.publish("message", 1)
             for _ in range(300):
-                events.publish("chat_delta", 1)
+                events.publish("chat_status", 1)
             events.publish("chat_done", 1)
             await asyncio.sleep(0)
             types = [queue.get_nowait()["type"] for _ in range(queue.qsize())]
@@ -509,6 +503,7 @@ def test_live_snapshot_restart_and_context_roles(home, monkeypatch):
 
     def run(turn, prompt, provider, model, **kwargs):
         if prompt == "流式":
+            yield {"status": "核对中"}
             yield {"delta": "可恢复的前缀", "live": True}
             started.set()
             assert release.wait(4)
@@ -518,17 +513,26 @@ def test_live_snapshot_restart_and_context_roles(home, monkeypatch):
 
     async def verify():
         async with client() as http:
-            first = await send(http, "流式")
+            subscriber = events.subscribe()
             try:
-                await until(started.is_set)
-                await asyncio.sleep(0.1)
-                snapshot = (await http.get("/api/messages")).json()
-                assert snapshot["generating_message_id"] == first["turn"]["id"]
-                assert snapshot["generating_reply"] == "可恢复的前缀"
-                assert snapshot["generating_delta_seq"] == 1
+                first = await send(http, "流式")
+                try:
+                    await until(started.is_set)
+                    snapshot = (await http.get("/api/messages")).json()
+                    assert snapshot["generating_message_id"] == first["turn"]["id"]
+                    assert snapshot["generating_status"] == "核对中"
+                    assert snapshot["messages"][-1]["reply"] == ""
+                    assert "generating_reply" not in snapshot
+                finally:
+                    release.set()
+                await finished()
+                await asyncio.sleep(0)
+                queue = subscriber[1]
+                frames = [queue.get_nowait() for _ in range(queue.qsize())]
+                assert not any(frame["type"] == "chat_delta" for frame in frames)
+                assert next(frame["turn"]["reply"] for frame in frames if frame["type"] == "chat_done") == "已完成。"
             finally:
-                release.set()
-            await finished()
+                events.unsubscribe(subscriber)
         with storage.database() as db:
             db.executemany(
                 "INSERT INTO messages(content,reply,created_at,steer_status,archived) VALUES(?,'',datetime('now'),?,0)",

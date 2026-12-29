@@ -11,9 +11,9 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 PRESETS = {
-    "strict": (100_000, 10, 150, 500_000, 40, 60_000, 10),
-    "balanced": (300_000, 30, 500, 1_500_000, 120, 150_000, 20),
-    "relaxed": (800_000, 60, 1_000, 5_000_000, 300, 300_000, 40),
+    "strict": (2_000_000, 20, 200, 10_000_000, 100, 500_000, 15),
+    "balanced": (8_000_000, 50, 500, 120_000_000, 900, 4_500_000, 90),
+    "relaxed": (25_000_000, 150, 1_000, 360_000_000, 2_400, 15_000_000, 180),
 }
 LIMIT_KEYS = (
     "pipeline_tokens", "pipeline_runs", "task_steps", "daily_tokens", "daily_runs",
@@ -25,7 +25,8 @@ DEFAULT_SETTINGS = {
     "budget_dreaming_cloud_fallback": "false",
     **{f"budget_{key}": str(value) for key, value in zip(LIMIT_KEYS, PRESETS["balanced"], strict=True)},
 }
-PAUSE_NOTICE = "已达到夜间整理上限，部分深度分析已跳过。"
+LIMIT_NOTICE = "已达到 Token 消耗保护上限"
+PAUSE_NOTICE = "夜间整理已达到 Token 消耗保护上限，部分深度分析已跳过。"
 
 
 def ensure_schema(db):
@@ -35,7 +36,8 @@ def ensure_schema(db):
             pipeline_key TEXT, execution_key TEXT, provider TEXT NOT NULL,
             tier TEXT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0,
             estimated INTEGER NOT NULL DEFAULT 0, runs INTEGER NOT NULL DEFAULT 0,
-            calls INTEGER NOT NULL DEFAULT 0, steps INTEGER NOT NULL DEFAULT 0
+            calls INTEGER NOT NULL DEFAULT 0, steps INTEGER NOT NULL DEFAULT 0,
+            effective_tokens INTEGER, cached_tokens INTEGER NOT NULL DEFAULT 0
         )""",
         "CREATE INDEX IF NOT EXISTS budget_ledger_day ON budget_ledger(day)",
         "CREATE INDEX IF NOT EXISTS budget_ledger_pipeline ON budget_ledger(pipeline_key)",
@@ -64,6 +66,27 @@ def ensure_schema(db):
         )""",
     ):
         db.execute(statement)
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(budget_ledger)")}
+    if "effective_tokens" not in columns:
+        db.execute("ALTER TABLE budget_ledger ADD COLUMN effective_tokens INTEGER")
+    if "cached_tokens" not in columns:
+        db.execute("ALTER TABLE budget_ledger ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0")
+    _migrate_limits(db)
+
+
+def _migrate_limits(db):
+    saved = dict(db.execute("SELECT key,value FROM settings WHERE key GLOB 'budget_*'"))
+    if saved.get("budget_limits_version") == "3":
+        return
+    patch = {"budget_limits_version": "3"}
+    # A custom cap equal to a historical preset can still be an explicit
+    # spending decision. Refresh only preset-backed settings, never infer intent.
+    if saved.get("budget_preset") != "custom":
+        patch.update({f"budget_{key}": str(value) for key, value in configured_limits(saved).items()})
+    db.executemany(
+        "INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        patch.items(),
+    )
 
 
 def _now():
@@ -111,23 +134,60 @@ def estimate(*texts):
     return sum((len(text.encode()) + 2) // 3 for text in texts if isinstance(text, str))
 
 
+def _valid_tokens(value):
+    return type(value) is int and value >= 0
+
+
+def _usage_parts(usage):
+    usage = usage or {}
+    incoming = usage.get("input_tokens")
+    outgoing = usage.get("output_tokens")
+    cached = usage.get("cached_input_tokens")
+    if not (_valid_tokens(incoming) and _valid_tokens(outgoing)):
+        return None, None
+    return incoming + outgoing, min(incoming, cached) if _valid_tokens(cached) else None
+
+
+def effective_tokens(usage=None, reported=None):
+    """Fold normalized cache reads to 10%, falling back to a reported total."""
+    gross, cached = _usage_parts(usage)
+    if cached is None:
+        return reported if _valid_tokens(reported) else gross
+    return gross - cached + (cached + 9) // 10
+
+
+def fmt_tokens(tokens):
+    for unit, divisor in (("亿", 100_000_000), ("万", 10_000)):
+        if tokens >= divisor:
+            value = f"{tokens / divisor:,.2f}".rstrip("0").rstrip(".")
+            return f"{value} {unit}"
+    return f"{tokens:,}"
+
+
+def _accounted_usage(tier, reported, estimated, usage):
+    effective = effective_tokens(usage, reported)
+    if effective is None:
+        tokens = 0 if tier == "cli_subscription" else estimated
+        return tokens, int(tokens > 0), tokens, 0
+    gross, cached = _usage_parts(usage)
+    return reported if _valid_tokens(reported) else gross, 0, effective, cached or 0
+
+
 def record(db, scope, provider, tier, *, pipeline=None, execution=None, runs=0,
-           calls=0, steps=0, reported=None, estimated=0):
-    exact = type(reported) is int and reported >= 0
-    tokens = reported if exact else (0 if tier == "cli_subscription" else estimated)
+           calls=0, steps=0, reported=None, estimated=0, usage=None):
+    tokens = _accounted_usage(tier, reported, estimated, usage)
     return db.execute(
-        """INSERT INTO budget_ledger(day,scope,pipeline_key,execution_key,provider,tier,tokens,estimated,runs,calls,steps)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-        (local_day(), scope, canonical_pipeline(db, pipeline), execution, provider, tier, tokens,
-         int(not exact and tokens > 0), runs, calls, steps),
+        """INSERT INTO budget_ledger(day,scope,pipeline_key,execution_key,provider,tier,tokens,estimated,
+                                    effective_tokens,cached_tokens,runs,calls,steps)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (local_day(), scope, canonical_pipeline(db, pipeline), execution, provider, tier, *tokens, runs, calls, steps),
     ).lastrowid
 
 
-def reconcile(db, entry, tier, reported, estimated):
-    exact = type(reported) is int and reported >= 0
-    tokens = reported if exact else (0 if tier == "cli_subscription" else estimated)
-    db.execute("UPDATE budget_ledger SET tokens=?,estimated=? WHERE id=?",
-               (tokens, int(not exact and tokens > 0), entry))
+def reconcile(db, entry, tier, reported, estimated, *, usage=None):
+    tokens = _accounted_usage(tier, reported, estimated, usage)
+    db.execute("UPDATE budget_ledger SET tokens=?,estimated=?,effective_tokens=?,cached_tokens=? WHERE id=?",
+               (*tokens, entry))
 
 
 def canonical_pipeline(db, pipeline):
@@ -198,9 +258,10 @@ def _usage(db, where, bindings, *, daily=False):
     # Keep paid Dreaming tokens in the daily spend cap. Its calls have their own quota.
     runs = "CASE WHEN scope!='dreaming' AND tier!='local_free' THEN runs END" if daily else "runs"
     metered_calls = "tier='metered_api' AND scope!='dreaming'" if daily else "tier='metered_api'"
+    tokens = "coalesce(effective_tokens, CASE WHEN tier='metered_api' THEN tokens ELSE 0 END)"
     return db.execute(
-        f"""SELECT coalesce(sum(CASE WHEN tier='metered_api' THEN tokens END),0) AS tokens,
-                   coalesce(sum(CASE WHEN tier='metered_api' AND estimated=0 THEN tokens END),0) AS reported,
+        f"""SELECT coalesce(sum(CASE WHEN tier!='local_free' THEN {tokens} END),0) AS tokens,
+                   coalesce(sum(CASE WHEN tier!='local_free' AND estimated=0 THEN {tokens} END),0) AS reported,
                    coalesce(sum({runs}),0) AS runs,
                    coalesce(sum(CASE WHEN {metered_calls} THEN calls END),0) AS api_calls,
                    coalesce(sum(calls),0) AS calls
@@ -223,12 +284,12 @@ def _limit_hit(db, tier, scope, key, keys, usage, limits, *, action, pipeline=No
     tokens = limits[f"{scope}_tokens"] + token_delta
     count_key = "calls" if scope == "dreaming" else "runs"
     runs = limits[f"{scope}_{count_key}"] + run_delta
-    if tier == "metered_api":
+    if tier != "local_free":
         ceiling = tokens if usage["reported"] else tokens * 5 // 4
         if usage["tokens"] >= ceiling:
             return LimitHit(scope, key, "tokens", usage["tokens"], ceiling, pipeline)
-        if action in ("run", "call") and usage["api_calls"] >= runs:
-            return LimitHit(scope, key, "calls", usage["api_calls"], runs, pipeline)
+    if tier == "metered_api" and action in ("run", "call") and usage["api_calls"] >= runs:
+        return LimitHit(scope, key, "calls", usage["api_calls"], runs, pipeline)
     if scope == "dreaming" and usage["calls"] >= runs:
         return LimitHit(scope, key, "calls", usage["calls"], runs, pipeline)
     starting_work = action == "run" or (action == "call" and scope == "daily" and pipeline is None)
@@ -279,7 +340,7 @@ class BudgetExceeded(Exception):
     def __init__(self, hit, checkpoint=None):
         self.hit = hit
         self.checkpoint = checkpoint
-        super().__init__("后台任务已达到运行上限")
+        super().__init__(LIMIT_NOTICE)
 
 
 @dataclass
@@ -330,12 +391,29 @@ def _publish_pause(db, hit, kind, work_id):
     for row in db.execute("SELECT kind,work_id FROM budget_paused_work WHERE pause_id=? ORDER BY work_id",
                           (pause["id"],)):
         ids[row["kind"]].append(row["work_id"])
-    title = "今天的后台任务已暂停" if hit.scope == "daily" else "这条后台任务已暂停"
-    unit = {"tokens": "用量单位", "runs": "次运行", "calls": "次模型调用", "steps": "步"}[hit.reason]
+    daily = hit.scope == "daily"
+    title = "今日后台任务已暂停" if daily else "当前任务链已暂停"
     limits = settings(db, enabled=False)
     delta = {"tokens": limits[f"{hit.scope}_tokens"], "runs": limits[f"{hit.scope}_runs"],
              "steps": limits["task_steps"] if hit.scope == "pipeline" else 0}
-    summary = f"已用 {hit.used:,} {unit}，达到上限 {hit.limit:,}。已有进度和文件已保留。"
+    subject = "今日全部后台任务" if daily else "当前任务链（含关联子任务与自动续跑）"
+    cap = "每日上限" if daily else "单条任务上限"
+    if hit.reason == "tokens":
+        summary = (f"{subject}累计已消耗约 {fmt_tokens(hit.used)} Token（已折减缓存上下文），"
+                   f"达到{cap} {fmt_tokens(hit.limit)} Token。")
+    elif hit.reason == "steps":
+        summary = f"当前子任务单次已执行 {hit.used:,} 步，达到防卡死步数上限 {hit.limit:,} 步。"
+    else:
+        unit = "运行" if hit.reason == "runs" else "调用模型"
+        summary = f"{subject}累计已{unit} {hit.used:,} 次，达到{cap} {hit.limit:,} 次"
+        summary += "（并非当前单个任务消耗）。" if daily else "。"
+    summary += "主聊天不受影响，已有进度和文件已保留。" if daily else "已有进度和文件已保留。"
+    extra_tokens = fmt_tokens(delta["tokens"])
+    grant_label = "今日追加额度继续" if daily else "为本条任务追加额度继续"
+    grant_description = (
+        f"为今天追加 {extra_tokens} Token 和 {delta['runs']} 次运行额度，从暂停处继续。" if daily else
+        f"为当前任务链追加 {extra_tokens} Token、{delta['runs']} 次运行和 {delta['steps']} 步额度，从暂停处继续。"
+    )
     if hit.pipeline:
         completed = db.execute(
             """SELECT id,title FROM subtasks WHERE status='done' AND owner='main' AND local_analysis=0
@@ -350,8 +428,7 @@ def _publish_pause(db, hit, kind, work_id):
         "title": title, "question": "要继续处理这些后台任务吗？",
         "allow_delegate": False, "allow_custom": False,
         "options": [
-            {"id": "grant_once", "label": "追加本次额度继续",
-             "description": f"增加 {delta['runs']} 次运行和 {delta['tokens']:,} 用量单位，从暂停处继续。",
+            {"id": "grant_once", "label": grant_label, "description": grant_description,
              "recommended": True},
             {"id": "stop", "label": "先停下，汇总已有成果",
              "description": "取消后续步骤，保留已改的文件和已完成的报告。"},
@@ -366,8 +443,8 @@ def _publish_pause(db, hit, kind, work_id):
     mid = pause["message_id"]
     if mid is None:
         mid = db.execute(
-            """INSERT INTO messages(domain,content,reply,decision,created_at,archived)
-               VALUES(NULL,'',?,?,?,0)""", (summary, json.dumps(card, ensure_ascii=False), stamp),
+            """INSERT INTO messages(domain,content,reply,decision,created_at,archived,context_kind)
+               VALUES(NULL,'',?,?,?,0,'system_notice')""", (summary, json.dumps(card, ensure_ascii=False), stamp),
         ).lastrowid
         db.execute("UPDATE budget_pauses SET message_id=? WHERE id=?", (mid, pause["id"]))
         db.notify_domain("decision.required", {"message_id": mid, "title": title, "summary": summary})
@@ -389,9 +466,9 @@ def pause_task(db, task, hit, *, retry_context=None):
     from backend.runtime import owned_tasks, subtasks
 
     row = db.execute(
-        """UPDATE subtasks SET status='paused_budget',progress='已达到后台运行上限，等待你确认',
+        """UPDATE subtasks SET status='paused_budget',progress=?,
            retry_context=coalesce(?,retry_context) WHERE id=? AND attempt=? AND status=? RETURNING *""",
-        (json.dumps(retry_context, ensure_ascii=False) if retry_context is not None else None,
+        (LIMIT_NOTICE + "，等待你确认", json.dumps(retry_context, ensure_ascii=False) if retry_context is not None else None,
          task["id"], task["attempt"], task["status"]),
     ).fetchone()
     if row is not None:
@@ -401,8 +478,8 @@ def pause_task(db, task, hit, *, retry_context=None):
         )
         if row["local_analysis"]:
             row = db.execute(
-                """UPDATE subtasks SET status='failed',progress=NULL,error='已达到后台运行上限',
-                   finished_at=? WHERE id=? RETURNING *""", (subtasks.now(), row["id"]),
+                """UPDATE subtasks SET status='failed',progress=NULL,error=?,
+                   finished_at=? WHERE id=? RETURNING *""", (LIMIT_NOTICE, subtasks.now(), row["id"]),
             ).fetchone()
         elif row["owner"] != "main":
             owned_tasks.on_result(db, row)
@@ -539,12 +616,12 @@ def reserve_api_call(scope, provider, model, messages, *, pipeline, execution, t
                       calls=1, estimated=prompt_estimate), tier, prompt_estimate
 
 
-def settle_call(reservation, reported, text):
+def settle_call(reservation, reported, text, *, usage=None):
     from backend.core.storage import database
 
     entry, tier, prompt_estimate = reservation
     with database() as db:
-        reconcile(db, entry, tier, reported, prompt_estimate + estimate(text))
+        reconcile(db, entry, tier, reported, prompt_estimate + estimate(text), usage=usage)
 
 def record_continuation_cli(db, turn, provider, model, usage):
     tier = classify_billing_tier(provider, model)
@@ -552,4 +629,4 @@ def record_continuation_cli(db, turn, provider, model, usage):
         return
     reported = [usage[key] for key in ("input_tokens", "output_tokens") if key in usage]
     record(db, "continuation", provider, tier, pipeline=turn["_budget_pipeline"],
-           execution=turn["_budget_execution"], reported=sum(reported) if reported else None)
+           execution=turn["_budget_execution"], reported=sum(reported) if reported else None, usage=usage)

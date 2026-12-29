@@ -600,6 +600,7 @@ async def internal_mcp(request: Request):
             raise HTTPException(403, "当前主会话没有此任务操作权限")
         turn = {
             "id": execution.reply_message_id, "_trust_turn_id": execution.root_message_id,
+            "_tool_call_id": body.get("call_id"),
             "_known_tasks": set(known),
         }
         with safety_context(execution.safety):

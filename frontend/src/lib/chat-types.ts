@@ -239,6 +239,7 @@ export type CallbackMeta = {
 };
 
 export type ContinuationMeta = {
+  root_plan_id?: number;
   event_summary?: string;
   plan_id: number;
   trigger_mode: "all_done" | "all_succeeded";
@@ -257,6 +258,12 @@ export type ContinuationMeta = {
     delivery_status?: CallbackStatus;
     blocker_kind?: BlockerKind | null;
     closeout?: { status?: string | null; risk?: string | null };
+    target_provider?: string;
+    target_model?: string;
+    pipeline_key?: string | null;
+    resumed_from_subtask_id?: number | null;
+    resume_from_subtask_id?: number | null;
+    handoff?: string;
     task_mode?: string;
     sandbox?: string | null;
     callback_status: CallbackStatus;
@@ -375,18 +382,23 @@ export type AttentionCard = {
 };
 
 export type Turn = {
+  turn_outcome?: "answered" | "blocked" | "needs_decision" | "dispatched";
   mentions?: MentionRef[];
   memory_refs?: MemoryRef[] | null;
   resolved_decision_turn?: Turn;
   attention_cards?: AttentionCard[];
   steer_status?: "queued" | "running" | "merged" | "done" | null;
   merged_into_id?: number | null;
+  pipeline_nodes?: Record<number, ContinuationMeta["subtasks"][number]>;
   continuation_meta?: ContinuationMeta | null;
   morning_briefing?: MorningBriefing | null;
   delivery_event?: WatchNotice | null;
   ui_cards?: PluginViewCardData[];
   reply_media?: ReplyMedia[];
-  guardian?: { message: string; title: string; wiki_page_id?: number };
+  guardian?: {
+    message: string; title: string; wiki_page_id?: number | null;
+    fingerprint?: string; kind?: "rule" | "conflict";
+  } | null;
   topic?: { title?: string; progress?: string; conclusion?: string };
   topic_parent?: number;
   topic_id?: number | null;
@@ -416,6 +428,7 @@ export type Turn = {
   callback_meta?: CallbackMeta;
   subtask_report_path?: string | null;
   subtask_report_chars?: number | null;
+  reply_preview?: string;
   report_path?: string | null;
   report_chars?: number | null;
   attachments?: MessageAttachment[];

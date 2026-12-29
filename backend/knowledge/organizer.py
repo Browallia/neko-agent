@@ -20,7 +20,10 @@ logger = logging.getLogger(__name__)
 # Serialize follow-ups so recent() can see the preceding turn. Never wait for capacity.
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="turn-organizer")
 _capacity = BoundedSemaphore(32)
+_summary_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="summary-prewrite")
+_summary_capacity = BoundedSemaphore(4)
 _pending_lock = Lock()
+_organize_lock = Lock()
 _pending = 0
 _wiki_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wiki-ingest")
 _wiki_capacity = BoundedSemaphore(32)
@@ -62,9 +65,9 @@ class Summary(BaseModel):
 
 
 def submit(turn):
-    if not aux_llm.routes():
-        logger.debug("回合 #%s 整理跳过：未配置辅助模型", turn["id"])
-    elif not submit_context(organize, turn["id"]):
+    if not aux_llm.internal_routes():
+        logger.info("回合 #%s 整理跳过：没有可用的 HTTP 或隔离 CLI 辅助模型", turn["id"])
+    elif not _submit(_pool, _capacity, organize, turn["id"]):
         logger.warning("回合 #%s 整理延后：后台队列不可用", turn["id"])
 
 
@@ -73,30 +76,38 @@ def idle():
         return _pending == 0
 
 
-def _release_context(_job=None):
+def _release_context(capacity):
     global _pending
     with _pending_lock:
         _pending -= 1
-        _capacity.release()
+        capacity.release()
 
 
 def submit_context(work, *args) -> bool:
-    """Use the existing bounded post-turn worker for context summaries."""
+    return _submit(_summary_pool, _summary_capacity, work, *args)
+
+
+def _submit(pool, capacity, work, *args):
     global _pending
     with _pending_lock:
-        if not _capacity.acquire(blocking=False):
+        if not capacity.acquire(blocking=False):
             return False
         _pending += 1
     try:
-        job = _pool.submit(work, *args)
+        job = pool.submit(work, *args)
     except RuntimeError:  # shutting down
-        _release_context()
+        _release_context(capacity)
         return False
-    job.add_done_callback(_release_context)
+    job.add_done_callback(lambda _: _release_context(capacity))
     return True
 
 
 def organize(mid):
+    with _organize_lock:
+        _organize_safely(mid)
+
+
+def _organize_safely(mid):
     try:
         _organize(mid)
     except Exception as exc:
@@ -232,8 +243,12 @@ def _submit_wiki(fn, *args):
 
 def submit_subtask_wiki(tid: int, *, force: bool = False) -> None:
     """Schedule detached subtask compilation via the configured auxiliary provider."""
-    if (force or not os.getenv("PYTEST_CURRENT_TEST")) and aux_llm.routes():
-        _submit_wiki(_compile_subtask_wiki_safe, tid)
+    if not force and os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    if not aux_llm.internal_routes():
+        logger.info("子任务 #%s Wiki 沉淀跳过：没有可用的 HTTP 或隔离 CLI 辅助模型", tid)
+        return
+    _submit_wiki(_compile_subtask_wiki_safe, tid)
 
 
 def _compile_subtask_wiki_safe(tid: int) -> None:
@@ -247,18 +262,14 @@ def compile_subtask_closeout_to_wiki(tid: int) -> dict | None:
     """Distill a completed subtask's <closeout> into wiki_pages + memory/wiki + notes/index.md via aux_llm."""
     with storage.database() as db:
         row = db.execute(
-            """SELECT s.id, s.message_id, s.anchor_message_id, s.title, s.status,
-                      s.result, s.report_path, s.runner_meta,
-                      m.domain AS domain
+            """SELECT s.message_id, s.anchor_message_id, s.title, s.status,
+                      s.result, s.report_path, s.runner_meta
                FROM subtasks s
-               LEFT JOIN messages m ON m.id = coalesce(s.anchor_message_id, s.message_id)
                WHERE s.owner='main' AND s.local_analysis=0 AND s.id=?""",
             (tid,),
         ).fetchone()
         if not row or row["status"] != "done":
             return None
-        active_slugs = [s["slug"] for s in semantic_router.active_spaces(db)]
-        domain = row["domain"] if row["domain"] in active_slugs else next(iter(active_slugs), None)
 
     from backend.runtime import closeout
 
@@ -276,9 +287,19 @@ def compile_subtask_closeout_to_wiki(tid: int) -> dict | None:
     ):
         return None
 
+    mid = row["anchor_message_id"] or row["message_id"]
+    if mid:
+        # Also cover direct maintenance calls and a Wiki worker that beats the
+        # queued organizer to this anchor. Check again after any in-flight pass.
+        with _organize_lock:
+            with storage.database() as db:
+                anchor = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+            if semantic_router.is_unassigned_row(anchor, include_unarchived=True) and aux_llm.internal_routes():
+                _organize_safely(mid)
+
     with storage.database() as db:
         return wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
-            kind="subtask", space_slug=domain, title=row["title"], content=content,
-            message_id=row["anchor_message_id"] or row["message_id"],
+            kind="subtask", title=row["title"], content=content,
+            message_id=mid,
             subtask_id=tid, report_path=row["report_path"], closeout=co or {},
         ))

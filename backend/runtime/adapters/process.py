@@ -11,13 +11,14 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import aclosing, asynccontextmanager, suppress
 from contextvars import Context
+from inspect import isawaitable
 from pathlib import Path
 from typing import Any, TypeVar
 
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeIdleTimeout
 
 # Image inputs can be echoed as Base64 in a single JSONL event. Leave room
-# for five 10 MiB attachments plus JSON framing without unbounded buffering.
+# for a large image plus JSON framing without unbounded buffering.
 STDOUT_LINE_LIMIT = 80 * 1024 * 1024
 
 
@@ -73,8 +74,13 @@ def subtask_env(subtask_id: int | None) -> dict[str, str]:
     if subtask_id is None:
         return {}
     from backend.core.config import ROOT
+    from backend.safety.policy import bound_safety_context
 
-    return {"NEKO_SUBTASK_ID": str(subtask_id), "PERSONAL_AGENT_HOME": str(ROOT)}
+    ctx = bound_safety_context()
+    env = {"NEKO_SUBTASK_ID": str(subtask_id), "PERSONAL_AGENT_HOME": str(ROOT)}
+    if ctx and ctx.subtask_id == subtask_id and ctx.subtask_attempt is not None:
+        env.update(NEKO_SUBTASK_ATTEMPT=str(ctx.subtask_attempt), PA_SAFETY_SCOPE="subtask")
+    return env
 
 
 T = TypeVar("T")
@@ -399,7 +405,8 @@ class JsonRpcChannel:
         params: dict[str, Any] | None = None,
         *,
         cancel_event: asyncio.Event | None = None,
-        on_notification: Callable[[dict[str, Any]], None] | None = None,
+        on_notification: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+        on_server_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         self._seq += 1
         seq = self._seq
@@ -411,13 +418,18 @@ class JsonRpcChannel:
             packet = await self._read(cancel_event)
             if "method" in packet:
                 if "id" in packet:
+                    if on_server_request is not None:
+                        await on_server_request(packet)
+                        continue
                     if not self.defer_server_requests:
                         await self.reject(packet)
                         continue
                     # The turn loop owns server request dispatch. Keep these in
                     # wire order with notifications, even if the IDs overlap.
                 elif on_notification is not None:
-                    on_notification(packet)
+                    handled = on_notification(packet)
+                    if isawaitable(handled):
+                        await handled
                     continue
                 if len(self._queued_packets) >= self.max_queued:
                     # Never evict an unanswered server request silently.

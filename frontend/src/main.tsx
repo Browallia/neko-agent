@@ -1,4 +1,8 @@
+import { DecisionList, useDecisionList } from "./chat/DecisionList";
+import { aggregatePlans, drawerDeliveries, livePipelines, PlanChain } from "./chat/PlanChain";
 import { spaceLabel } from "./i18n/format.ts";
+import { SettingsSection, enabledText, revealSetting } from "./components/settings-section";
+import { RotationSettings } from "./components/rotation-settings";
 import { LanguagePicker } from "./components/language-picker";
 import { tr, getLocale, getLanguages, listenLanguages, setLanguages, subscribeLanguage, type LanguageSettings } from "./i18n/index.ts";
 import { AppearancePicker } from "./components/appearance-picker";
@@ -58,8 +62,7 @@ import { PluginWorkbench } from "./plugin-views/registry";
 import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCompose, withPluginQuote,
   type ComposeChoice, type PluginDraft } from "./plugin-views/workbench-context";
 import type { WorkbenchActions } from "./plugin-views/host-bridge";
-import { ChatCoalescingSettings } from "./components/chat-coalescing";
-import { coalesceWindow, type ActOnLooseEnd, type CoalesceWindow, type LooseEndResult } from "./lib/batch-d";
+import type { ActOnLooseEnd, LooseEndResult } from "./lib/batch-d";
 import { ChatComposer } from "./components/chat-composer";
 import { QuickSearchDialog } from "./components/quick-search-dialog";
 import { SearchDetailDialog, type SearchDetail } from "./components/search-detail-dialog";
@@ -98,8 +101,10 @@ import { PwaInstallButton } from "./components/pwa-install-button";
 import { SpaceIcon, SpaceIconPicker } from "./components/space-icon-picker";
 import { useEvents, type AppEvent } from "./hooks/use-events";
 import type { ChatSubmission, MessageAttachment, Quote, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
-import { applyChatEvent, chatCursorAfter, mergeHistoryTurns, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
-import { appendAttachments, postChat } from "./lib/chat-input";
+import { useChatEvents } from "./chat/useChatEvents";
+import { guardFor, guardKey } from "./lib/proposal-ui";
+import { reconcile, applyChatEvent, chatCursorAfter, mergeHistoryTurns, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
+import { appendAttachments, postChat, prepareImage } from "./lib/chat-input";
 import { RuntimeUsage } from "./components/runtime-usage";
 import { useConnections } from "./components/connections";
 import {
@@ -162,7 +167,6 @@ import {
 } from "./lib/approval-types";
 import {
   DecisionCard,
-  cleanStreamingDecisionText,
   type DecisionReplyPayload,
 } from "./components/decision-card";
 import {
@@ -185,6 +189,7 @@ import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
 import { BudgetSettings, type BudgetPreferences } from "./components/budget-settings";
 import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
+import { OpenTask } from "./components/task-lineage";
 import { SubtaskBoard } from "./components/subtask-board";
 import { groupBoardTasks, type BoardFilter } from "./lib/subtask-board";
 import {
@@ -241,7 +246,6 @@ type DreamStatus = {
 type Settings = LanguageSettings & WebSearchPreferences & BudgetPreferences & DeliveryPreferences & {
   context_rotate_max_tokens: string;
   context_idle_rotate_hours: string;
-  chat_coalesce_window_ms?: string;
   main_effort?: string;
   codex_effort?: string;
   effective_effort?: string;
@@ -652,9 +656,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [newTaskPrompt, setNewTaskPrompt] = useState("");
   const [newJobKind, setNewJobKind] = useState<JobKind>("morning");
   const [newJobWeekday, setNewJobWeekday] = useState<number>(0);
-  const [submittingDecisionId, setSubmittingDecisionId] = useState<number>();
-  const [dismissingDecisionId, setDismissingDecisionId] = useState<number>();
-  const dismissingDecision = useRef<number | undefined>(undefined);
+  const [routingConfigured, setRoutingConfigured] = useState(false);
   const [quotasLoading, setQuotasLoading] = useState(false);
   const [compactOpen, setCompactOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
@@ -690,7 +692,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [scheduleView, setScheduleView] = useState<"watches" | "routines">("watches");
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [schedulesFailed, setSchedulesFailed] = useState(false);
-  const [files, setFiles] = useState<File[]>([]);
+  const [preparingImages, setPreparingImages] = useState(false);
+  const [selection, setFiles] = useState<{ files: File[]; warning?: string }>({ files: [] });
+  const { files } = selection;
+  function replaceFiles(files: File[]) { setFiles({ files }); }
 
   const model = provider === "auto" ? stats?.model : stats?.models[provider];
   const cloud = provider === "auto" ? stats?.cloud : provider === "deepseek";
@@ -710,6 +715,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const proposalPending = useRef(false);
   const [resolvingProposal, setResolvingProposal] = useState<ProposalResolution | null>(null);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (selection.warning !== undefined) setError(selection.warning);
+  }, [selection]);
   const input = useRef<HTMLTextAreaElement>(null);
   const feed = useRef<HTMLElement>(null);
   const sidebar = useRef<HTMLElement>(null);
@@ -737,22 +745,19 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const useCloud = explicitRoute ? explicitCloud : cloud;
   const exhausted = useCloud && remaining === 0;
   const canFallback = fallback && !explicitCloud;
-  const [liveChat, setLiveChat] = useState<ChatCursor>({ seq: 0, status: "" });
-  const liveChatRef = useRef(liveChat);
+  const { liveChat, setLiveChat, liveChatRef, chatRefresh, chatJournal, settledChatIds } = useChatEvents();
   const generatingId = liveChat.id;
   const busy = generatingId !== undefined;
   const blocked = busy || changing;
   const active = useMemo(() => turns.filter((t) => !t.filed), [turns]);
   const takeovers = useMemo(() => continuationTakeovers(turns), [turns]);
-  const visible = active.slice(-limit);
+  const decisions = useDecisionList();
+  const { visible: chainTurns, covered, timelines } = useMemo(() => aggregatePlans(active), [active]);
+  const visible = chainTurns.slice(-limit);
   const [indexing, setIndexing] = useState(false);
   const [stoppingId, setStoppingId] = useState<number>();
-  const chatRefresh = useRef<AbortController | null>(null);
   const [eventsOffline, setEventsOffline] = useState(false);
-  const chatJournal = useRef<AppEvent[] | null>(null);
   const chatRevision = useRef(0);
-  const coalesceSettingsRevision = useRef(0);
-  const settledChatIds = useRef(new Set<number>());
   const liveStatus = liveChat.status;
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [inboxOpen, setInboxOpen] = useState(false);
@@ -828,7 +833,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, [locked]);
 
   function decisionGuard(item: { item_uid: string; state_version: number }, payload: unknown): DecisionGuard {
-    const key = JSON.stringify([item.item_uid, item.state_version, payload]);
+    const key = guardKey(item, payload);
     const previous = decisionRequests.current.get(key);
     const id = previous ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
       byte => byte.toString(16).padStart(2, "0")).join("");
@@ -839,7 +844,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       }
       decisionRequests.current.set(key, id);
     }
-    return { item_uid: item.item_uid, expected_version: item.state_version, idempotency_key: id };
+    return guardFor(item, id);
   }
 
   function acceptDecisionConflict(error: unknown, item?: PendingItem) {
@@ -1142,6 +1147,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   });
 
   const tasks = useMemo(() => Object.values(queue.tasks), [queue.tasks]);
+  const runningPipelines = useMemo(() => livePipelines(tasks), [tasks]);
   const pendingCount = tasks.filter(pending).length;
   const pendingTaskTurnIds = useMemo(() => {
     const ids = new Set<number>();
@@ -1576,37 +1582,21 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     chatRefresh.current?.abort();
     const request = new AbortController();
     chatRefresh.current = request;
-    const settingsRevision = coalesceSettingsRevision.current;
     const journal: AppEvent[] = [];
     chatJournal.current = journal;
     try {
-      const page: ChatPage & { settings?: Settings } = await (await api("messages?view=history", { signal: request.signal })).json();
+      const page: ChatPage = await (await api("messages?view=history", { signal: request.signal })).json();
       if (request.signal.aborted) return;
       let cursor = snapshotCursor(page);
-      if (page.settings) setStats(current => current?.settings && settingsRevision === coalesceSettingsRevision.current ? {
-        ...current, settings: { ...current.settings, chat_coalesce_window_ms: page.settings!.chat_coalesce_window_ms },
-      } : current);
-      const saved = new Map(page.messages.map((turn) => [turn.id, turn]));
       for (const turn of page.messages) {
         if (turn.steer_status === "done" || turn.steer_status === "merged") settledChatIds.current.add(turn.id);
       }
-      const replay: { event: AppEvent; before: ChatCursor }[] = [];
-      for (const event of journal) {
-        const id = event.to_id ?? event.id;
-        const status = typeof id === "number" ? saved.get(id)?.steer_status : undefined;
-        if ((event.type === "chat_started" || event.type === "chat_steered") &&
-            (status === "done" || status === "merged" || (cursor.id !== undefined && typeof id === "number" && cursor.id > id))) continue;
-        if (event.type === "chat_meta" && status === "done" && !event.decision_resolved) continue;
-        replay.push({ event, before: cursor });
-        cursor = chatCursorAfter(cursor, event);
-      }
+      const reconciliation = reconcile(page, journal);
+      cursor = reconciliation.cursor;
       liveChatRef.current = cursor;
       setLiveChat(cursor);
       setStoppingId((current) => current === cursor.id ? current : undefined);
-      setTurns((current) => replay.reduce(
-        (turns, { event, before }) => applyChatEvent(turns, before, event),
-        snapshotTurns(current, page),
-      ));
+      setTurns(reconciliation.apply);
     } catch {
       // Global event reconnect and foreground refresh also reconcile the saved state.
     } finally {
@@ -1738,7 +1728,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     };
     const unsubscribe = subscribeEvents((event) => {
       const { type, id, turn } = event;
-      if (type === "chat_coalescing") return;
+      // Ignore draft frames from older servers during rolling upgrades.
+      if (type === "chat_delta") return;
+      if (type === "restart_deferred") setToast({ message: tr("已推迟重启，继续聊天") });
       if (type.startsWith("chat_")) {
         const target = event.to_id ?? id;
         if ((type === "chat_started" || type === "chat_steered") &&
@@ -2045,7 +2037,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setDevicesOpen(false);
     if (area === "models") {
       open("模型与额度");
-      requestAnimationFrame(() => document.getElementById("limits")?.scrollIntoView());
+      requestAnimationFrame(() => revealSetting("limits"));
     } else if (area === "memory") open("Dreaming 记忆");
     else if (area === "plugins") {
       dismissDialog(drawer.current);
@@ -2236,25 +2228,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   }
 
-  async function saveChatWait(value: CoalesceWindow) {
-    const generation = authGeneration.current;
-    coalesceSettingsRevision.current++;
-    try {
-      const result: Settings = await (await api("settings", {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_coalesce_window_ms: value }),
-      })).json();
-      if (generation !== authGeneration.current) return false;
-      coalesceSettingsRevision.current++;
-      setStats(current => current?.settings ? {
-        ...current, settings: { ...current.settings, chat_coalesce_window_ms: result.chat_coalesce_window_ms ?? String(value) },
-      } : current);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   function locateLooseEnd(id: number) {
     if (go("主会话", id)) dismissDialog(drawer.current);
   }
@@ -2264,7 +2237,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     dismissDialog(drawer.current);
     composeOccupied.current = true;
     if (replace) {
-      setFiles([]);
+      replaceFiles([]);
       setMentions([]);
       setPluginDraft({});
     }
@@ -2308,7 +2281,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   };
 
-  async function saveContextSettings(patch: { context_rotate_max_tokens: number; context_idle_rotate_hours: number }) {
+  async function saveContextSettings(patch: { context_rotate_max_tokens: number | null; context_idle_rotate_hours: number }) {
     const generation = authGeneration.current;
     const write = ++contextWriteRequest.current;
     const settingsRequest = ++contextSettingsRequest.current;
@@ -2448,13 +2421,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   }
 
-  const pendingDecisionIds = useRef<Set<number>>(new Set());
   const [failedChat, setFailedChat] = useState<ChatSubmission[]>([]);
 
   async function closeDecision(id: number, mode: DismissMode) {
-    if (dismissingDecision.current !== undefined || pendingDecisionIds.current.has(id)) return;
-    dismissingDecision.current = id;
-    setDismissingDecisionId(id);
+    if (!decisions.start(id)) return;
     try {
       const decision = turns.find(turn => turn.id === id)?.decision;
       const guard = decision ? {
@@ -2467,18 +2437,32 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         setToast({ message: error instanceof Error ? error.message : tr("关闭确认卡失败") });
       }
     } finally {
-      dismissingDecision.current = undefined;
-      setDismissingDecisionId(undefined);
+      decisions.finish(id);
     }
   }
 
-  function chooseAttachments(chosen: File[]) {
-    const result = appendAttachments(files, chosen);
-    setFiles(result.files);
-    setError(result.warning);
+  async function chooseAttachments(chosen: File[]) {
+    if (preparingImages) return;
+    const generation = authGeneration.current;
+    setPreparingImages(true);
+    try {
+      const prepared: File[] = [];
+      let compressed = 0;
+      for (const file of chosen) {
+        const next = prepared.length < 5 ? await prepareImage(file) : file;
+        prepared.push(next);
+        if (file !== next) compressed++;
+      }
+      if (generation !== authGeneration.current) return;
+      setFiles(prev => appendAttachments(prev.files, prepared));
+      if (compressed) setToast({ message: tr("已自动压缩 {0} 张大图", compressed) });
+    } finally {
+      setPreparingImages(false);
+    }
   }
 
   function send(override?: { text: string; decision_reply?: DecisionReplyPayload }) {
+    if (preparingImages && !override) return;
     const text = override ? override.text.trim() : withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix);
     const attachments = override ? [] : files;
     const draftReply = override?.decision_reply;
@@ -2487,20 +2471,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       ? { ...draftReply, ...decisionGuard(decisionIdentity(draftReply.message_id, decision), draftReply) }
       : draftReply;
     const immediateDecision = decision && (decision.attention_source || decision.budget_pause);
-    if ((!text && !attachments.length) || (!override && Array.from(text).length > CHAT_TEXT_LIMIT) || changing ||
+    if ((!text && !attachments.length) || (!override && Array.from(text).length > CHAT_TEXT_LIMIT) || changing || versionUpdate.switchingNow ||
         (!immediateDecision && (!model || (exhausted && !canFallback)))) return;
-    if (decisionReply) {
-      if (pendingDecisionIds.current.has(decisionReply.message_id) ||
-          dismissingDecision.current === decisionReply.message_id) return;
-      pendingDecisionIds.current.add(decisionReply.message_id);
-      setSubmittingDecisionId(decisionReply.message_id);
-    }
+    if (decisionReply && !decisions.start(decisionReply.message_id)) return;
     const reference = override ? undefined : quote;
     const selectedMentions = override || !mentions.length ? undefined : mentions;
     if (!override) {
       chatScroll.current?.scrollToBottom("instant");
       setDraft("");
-      setFiles([]);
+      replaceFiles([]);
       setQuote(undefined);
       setMentions([]);
       setPluginDraft({});
@@ -2513,6 +2492,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   async function runChat({ text, selected, attachments, reference, decisionReply, mentions }: ChatSubmission) {
     setError("");
     const generation = authGeneration.current;
+    let failure: unknown;
     try {
       const turn = await postChat(api, { text, selected, attachments, reference, decisionReply, mentions });
       if (generation !== authGeneration.current) return;
@@ -2523,16 +2503,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (!decisionReply) {
         setFailedChat((current) => [...current, { text, selected, attachments, reference, mentions }]);
       }
-      if (!decisionReply || !acceptDecisionConflict(error)) setError(requestError(error));
+      if (!decisionReply) setError(requestError(error));
+      else if (!acceptDecisionConflict(error)) failure = error;
     } finally {
       if (decisionReply) {
-        pendingDecisionIds.current.delete(decisionReply.message_id);
-        setSubmittingDecisionId(pendingDecisionIds.current.values().next().value);
+        decisions.finish(decisionReply.message_id, failure);
       }
     }
   }
 
   async function submitInboxDecision(item: PendingItem, text: string, reply: DecisionReplyPayload) {
+    if (item.kind !== "decision" || !decisions.start(item.message_id)) return;
     try {
       const turn = await postChat(api, {
         text, selected: exhausted ? local : provider, attachments: [],
@@ -2544,6 +2525,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       inbox.refresh();
     } catch (error) {
       if (!acceptDecisionConflict(error, item)) throw error;
+    } finally {
+      decisions.finish(item.message_id);
     }
   }
 
@@ -2555,7 +2538,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }
 
   async function dismissInboxDecision(item: PendingItem, mode: DismissMode) {
-    if (item.kind !== "decision") return;
+    if (item.kind !== "decision" || !decisions.start(item.message_id)) return;
     try {
       const updated = await dismissDecision(api, item.message_id, mode, {
         ...decisionGuard(item, mode), revision: item.decision.budget_pause?.revision,
@@ -2564,6 +2547,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       inbox.refresh();
     } catch (error) {
       if (!acceptDecisionConflict(error, item)) throw error;
+    } finally {
+      decisions.finish(item.message_id);
     }
   }
 
@@ -3181,7 +3166,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           onOpenDrawer={() => {
             open("模型与额度");
             requestAnimationFrame(() =>
-              document.getElementById("limits")?.scrollIntoView(),
+              revealSetting("limits"),
             );
           }}
           onRefresh={() => refreshQuotas(false)}
@@ -3195,7 +3180,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         <button type="button" className="sidebar-settings" title={tr("模型与额度")} aria-label={tr("模型与额度")} aria-haspopup="dialog"
           onClick={() => {
             open("模型与额度");
-            requestAnimationFrame(() => document.getElementById("main-model")?.scrollIntoView());
           }}><Settings aria-hidden="true" /></button>
       </div>
     </>
@@ -3258,6 +3242,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       data-neko-part="shell"
     >
       {wallpaperScope === "window" && <div className="neko-wallpaper" aria-hidden="true" />}
+      <OpenTask.Provider value={setInboxTask}>
       <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
       {!locked && (
         <>
@@ -3317,7 +3302,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   onClick={() => open("子任务")}
                 >
                   <Loader2 className="spin" />
-                  {pendingCount}<span>{tr("项后台处理中")}</span>
+                  <span>{tr("正在处理")}</span>{pendingCount}<span>{tr("项任务")}</span>
                 </button>
               )}
               {themePage && plugins && <span className="theme-static theme-header-status">{tr("纯外观主题")}</span>}
@@ -3505,7 +3490,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               </>
             ) : (
               <section ref={thread} className="thread" data-neko-part="chat-thread" aria-live="polite">
-                {active.length > limit && (
+                {chainTurns.length > limit && (
                   <button
                     className="pill older"
                     onClick={() => setLimit(limit + 100)}
@@ -3600,28 +3585,29 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     !t.attachment;
                   const isContinuation = isContinuationTurn(t);
                   const turnDecision = decisionForTurn(t, takeovers);
-                  const turnSubtasks: Subtask[] = [];
+                  const anchored: Subtask[] = [];
                   const seenSub = new Set<number>();
                   for (const s of t.subtasks || []) {
                     const live = queue.tasks[s.id] || s;
                     if ((live.anchor_message_id || live.message_id) === t.id) {
-                      turnSubtasks.push(live);
+                      anchored.push(live);
                       seenSub.add(live.id);
                     }
                   }
                   for (const s of Object.values(queue.tasks)) {
                     if (s.anchor_message_id === t.id && !seenSub.has(s.id)) {
-                      turnSubtasks.push(s);
+                      anchored.push(s);
                       seenSub.add(s.id);
                     }
                   }
                   if (t.subtask_id && !seenSub.has(t.subtask_id)) {
                     const live = queue.tasks[t.subtask_id];
                     if (live && (live.anchor_message_id || live.message_id) === t.id) {
-                      turnSubtasks.push(live);
+                      anchored.push(live);
                       seenSub.add(live.id);
                     }
                   }
+                  const turnSubtasks = anchored.filter(s => !covered.has(s.id));
                   const subtaskRefs = new Map(
                     (t.subtask_refs || [])
                       .filter(ref => (queue.tasks[ref.id]?.anchor_message_id || ref.anchor_message_id) !== t.id)
@@ -3647,10 +3633,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         tc.ok !== false
                       ),
                   );
-                  const streamedReply =
-                    isStreaming && !t.decision
-                      ? cleanStreamingDecisionText(t.reply)
-                      : { display: t.reply, hasPendingBlock: false };
+                  const reply = t.reply_preview || t.reply;
 
                   return (
                     <article
@@ -3663,7 +3646,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       }
                     >
                       {show && !t.attention_cards?.length && <time>{timestamp}</time>}
-                      {isContinuation && <ContinuationBanner turn={t} />}
+                      {!t.continuation_meta?.subtasks.length && isContinuation && <ContinuationBanner turn={t} />}
                       {t.attention_cards && <AttentionCards cards={t.attention_cards} timestamp={timestamp} />}
                       {!isContinuation && !isCallback && !isUiCardOnly && (
                         <div className="mine-row">
@@ -3699,17 +3682,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           ) : (
                             <>
                               {isStreaming ? (
-                                <>
-                                  {streamedReply.display && (
-                                    <Markdown text={streamedReply.display} />
-                                  )}
-                                  <CatThinking liveStatus={liveStatus} since={t.created_at} theme={pluginAppearance.current?.thinking}
-                                    stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
-                                    {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
-                                  </CatThinking>
-                                </>
-                              ) : streamedReply.display ? (
-                                <Markdown text={streamedReply.display} />
+                                <CatThinking liveStatus={liveStatus} since={t.created_at} theme={pluginAppearance.current?.thinking}
+                                  stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
+                                  {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
+                                </CatThinking>
+                              ) : !t.reply_preview && reply.length > 4000 && t.report_path ? (
+                                <details className="long-reply"><summary>{excerpt(reply, 160)} · {tr("展开全文")}</summary>
+                                  <Markdown text={reply} /></details>
+                              ) : reply ? (
+                                <Markdown text={reply} />
                               ) : t.decision || t.reply_media?.length ? null : (
                                 tr("回复已中断")
                               )}
@@ -3722,12 +3703,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                     onResolve={resolveApproval}
                                   />
                                 ))}
-                              {!isStreaming && streamedReply.hasPendingBlock && !t.decision && (
-                                <div className="dc-streaming-hint">
-                                  <Loader2 className="spin" />
-                                  <span>{tr("正在整理确认选项…")}</span>
-                                </div>
-                              )}
                             </>
                           )}
                           <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
@@ -3746,7 +3721,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               act={(action, body) => mutate(`subtasks/${t.callback_subtask_id}/${action}`, body ?? {}, "POST")}
                             />
                           )}
-                          {t.continuation_meta?.subtasks.filter(task => !task.has_callback).map(task => (
+                          <PlanChain turn={t} nodes={timelines.get(t.id)} onDraft={text => {
+                            setDraft(prev => prev ? `${prev}\n${text}` : text);
+                            input.current?.focus();
+                          }}>
+                            <ContinuationBanner turn={t} />
+                          {drawerDeliveries(t, timelines.get(t.id)).map(task => (
                             <CallbackDelivery key={task.id} id={task.id} meta={task.callback_meta}
                               executionLabel={tr("查看 #{0} 执行轨迹", task.id)}
                               reportPath={task.report_path} reportChars={task.report_chars}
@@ -3757,20 +3737,26 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               act={(action, body) => mutate(`subtasks/${task.id}/${action}`, body ?? {}, "POST")}
                             />
                           ))}
+                          </PlanChain>
+                          {runningPipelines.get(t.id)?.map(group => (
+                            <PlanChain key={group[0].pipeline_key} turn={t} nodes={group} />
+                          ))}
                           {turnDecision && (
-                            <DecisionCard
+                            <DecisionList card={turnDecision} id={t.id} turns={turns} states={decisions.states}>
+                            {submitting => <DecisionCard
                               turnId={t.id}
                               decision={turnDecision}
                               disabled={
                                 changing || isStreaming ||
                                 (!(turnDecision.attention_source || turnDecision.budget_pause) && (!model || (exhausted && !canFallback)))
                               }
-                              submitting={submittingDecisionId === t.id || dismissingDecisionId === t.id}
+                              submitting={submitting}
                               onSubmit={(text, decision_reply) =>
                                 send({ text, decision_reply })
                               }
                               onDismiss={(mode) => void closeDecision(t.id, mode)}
-                            />
+                            />}
+                            </DecisionList>
                           )}
                           {!!t.ui_cards?.length && (
                             <div className="pvc-ui-cards" aria-label={tr("插件看板")}>
@@ -4089,9 +4075,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               onReturnWorkbench={pluginDraft.reference && workbenchLink(pluginDraft.reference.pluginId, pluginDraft.reference.returnHash) ?
                 () => openWorkbenchLink(pluginDraft.reference!.pluginId, pluginDraft.reference!.returnHash) : undefined}
               pluginTextTooLong={!!pluginDraft.reference && Array.from(withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix)).length > CHAT_TEXT_LIMIT}
-              disabled={changing || !model || Boolean(exhausted && !canFallback)}
+              disabled={preparingImages || changing || versionUpdate.switchingNow || !model || Boolean(exhausted && !canFallback)}
               input={input} failedChat={failedChat}
-              onQuote={setQuote} onFiles={setFiles} onDraft={setDraft}
+              onQuote={setQuote} onFiles={replaceFiles} onDraft={setDraft}
               chooseAttachments={chooseAttachments}
               removeFailed={(index) => setFailedChat((current) => current.filter((_, i) => i !== index))}
               send={send}
@@ -4350,156 +4336,164 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 await setLanguages(updated);
               }} />
               <nav className="quota-nav" aria-label={tr("模型与额度快捷入口")}>
-                <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>{tr("运行统计")}</button>
-                <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>{tr("主会话模型")}</button>
-                <button type="button" onClick={() => document.getElementById("reply-timing")?.scrollIntoView()}>{tr("回复节奏")}</button>
-                <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>{tr("模型分配偏好")}</button>
+                <button type="button" onClick={() => revealSetting("usage")}>{tr("运行统计")}</button>
+                <button type="button" onClick={() => revealSetting("main-model")}>{tr("主会话模型")}</button>
+                <button type="button" onClick={() => revealSetting("routing")}>{tr("模型分配偏好")}</button>
                 {stats.settings?.delivery_gate_enabled != null && <button type="button"
-                  onClick={() => document.getElementById("delivery-settings")?.scrollIntoView()}>{tr("推送防刷屏")}</button>}
+                  onClick={() => revealSetting("delivery-settings")}>{tr("推送防刷屏")}</button>}
                 {stats.settings && <button type="button"
-                  onClick={() => document.getElementById("web-search")?.scrollIntoView()}>{tr("联网搜索")}</button>}
+                  onClick={() => revealSetting("web-search")}>{tr("联网搜索")}</button>}
               </nav>
-              <div className="row section-head-row" id="limits">
-                <h3>{tr("账号与额度")}</h3>
-                <button
-                  type="button"
-                  className="pill refresh-pill"
-                  disabled={quotasLoading || accounts.checking}
-                  onClick={() => { setUsageRefreshKey((key) => key + 1); void accounts.check(); }}
-                >
-                  <RefreshCw className={quotasLoading ? "spin" : ""} />
-                  {tr("刷新")}
-                </button>
-              </div>
-              {accounts.error && <p role="alert">{accounts.error}</p>}
-              {!window.isSecureContext && (
-                <p>
-                  {tr("当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。")}
-                </p>
-              )}
-              <Gauges
-                accounts={accounts}
-                providers={stats.providers} models={stats.models} routes={allSubtaskRoutes}
-                ollama={stats.models.ollama}
-                data={quotas}
-                usage={stats.usage}
-              />
+              <SettingsSection id="limits" label={tr("账号与额度")} value={accounts.error ? tr("查询异常")
+                : quotasLoading || accounts.checking ? tr("正在加载…")
+                : tr("{0} 个可用模型服务", Object.values(allSubtaskRoutes).filter(routes => routes.length).length)}>
+                <div className="row section-head-row" id="limits">
+                  <h3>{tr("账号与额度")}</h3>
+                  <button
+                    type="button"
+                    className="pill refresh-pill"
+                    disabled={quotasLoading || accounts.checking}
+                    onClick={() => { setUsageRefreshKey((key) => key + 1); void accounts.check(); }}
+                  >
+                    <RefreshCw className={quotasLoading ? "spin" : ""} />
+                    {tr("刷新")}
+                  </button>
+                </div>
+                {accounts.error && <p role="alert">{accounts.error}</p>}
+                {!window.isSecureContext && (
+                  <p>
+                    {tr("当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。")}
+                  </p>
+                )}
+                <Gauges
+                  accounts={accounts}
+                  providers={stats.providers} models={stats.models} routes={allSubtaskRoutes}
+                  ollama={stats.models.ollama}
+                  data={quotas}
+                  usage={stats.usage}
+                />
+              </SettingsSection>
               <RuntimeUsage api={api} refreshKey={usageRefreshKey} providers={stats.providers} />
-              <div className="row model-nav" id="main-model">
-                <h3>{tr("主会话模型")}</h3>
-                <button type="button"
-                  className="pill"
-                  onClick={() =>
-                    document.getElementById("limits")?.scrollIntoView()
-                  }
-                >
-                  {tr("账号与额度")}
-                </button>
-                <button type="button"
-                  className="pill"
-                  onClick={() =>
-                    document.getElementById("routing")?.scrollIntoView()
-                  }
-                >
-                  {tr("模型分配偏好")}
-                </button>
-              </div>
-              <div className="card">{models()}</div>
+              <SettingsSection id="main-model" label={tr("主会话模型")}
+                value={model ? displayModel(provider, model).title : tr("未配置")}>
+                <div className="row model-nav" id="main-model">
+                  <h3>{tr("主会话模型")}</h3>
+                  <button type="button"
+                    className="pill"
+                    onClick={() =>
+                      revealSetting("limits")
+                    }
+                  >
+                    {tr("账号与额度")}
+                  </button>
+                  <button type="button"
+                    className="pill"
+                    onClick={() =>
+                      revealSetting("routing")
+                    }
+                  >
+                    {tr("模型分配偏好")}
+                  </button>
+                </div>
+                <div className="card">{models()}</div>
+                {resolveProviderMeta(provider, stats?.providers)?.multiModel &&
+                  stats.models[provider] && (
+                    <div className="card drawer-field-card">
+                      <div className="drawer-field-head">
+                        <span
+                          className="ui-dot"
+                          style={{
+                            background:
+                              resolveProviderMeta(provider, stats?.providers)?.color,
+                          }}
+                        />
+                        <b>{resolveProviderMeta(provider, stats.providers).name} {tr("主模型")}</b>
+                      </div>
+                      <CustomSelect
+                        ariaLabel={tr("主模型")}
+                        disabled={blocked}
+                        value={stats.models[provider] || ""}
+                        options={(selectableModels[provider] || []).map((m) => modelOption(provider, m))}
+                        onChange={(val) => choose(provider as ProviderKey, val)}
+                      />
+                    </div>
+                  )}
+                <div className="card drawer-field-card">
+                  <MainEffortControl {...mainEffort} />
+                </div>
+              </SettingsSection>
               <VoiceSettings api={api} configured={stats.settings?.stt_configured === true} onChange={stt_configured => {
                 setStats(current => current?.settings ? { ...current, settings: { ...current.settings, stt_configured } } : current);
               }} />
-              {resolveProviderMeta(provider, stats?.providers)?.multiModel &&
-                stats.models[provider] && (
-                  <div className="card drawer-field-card">
-                    <div className="drawer-field-head">
-                      <span
-                        className="ui-dot"
-                        style={{
-                          background:
-                            resolveProviderMeta(provider, stats?.providers)?.color,
-                        }}
-                      />
-                      <b>{resolveProviderMeta(provider, stats.providers).name} {tr("主模型")}</b>
-                    </div>
-                    <CustomSelect
-                      ariaLabel={tr("主模型")}
-                      disabled={blocked}
-                      value={stats.models[provider] || ""}
-                      options={(selectableModels[provider] || []).map((m) => modelOption(provider, m))}
-                      onChange={(val) => choose(provider as ProviderKey, val)}
-                    />
-                  </div>
-                )}
-              <div className="card drawer-field-card">
-                <MainEffortControl {...mainEffort} />
-              </div>
-              <h3 id="routing">{tr("模型分配偏好")}</h3>
-              <div className="card">
-                <b>{tr("告诉 Neko 哪类任务用哪个模型")}</b>
-                <p>
-                  {tr("Neko 会参考这里的偏好自动分配任务。你也可以在对话里为某个任务指定模型。")}
-                </p>
-                <MemorySetting kind="instructions" api={api} disabled={blocked} notify={setToast}
-                  openConversation={(id) => go("主会话", id)} changed={() => {
-                    memoryChanged();
-                    const signal = workbenchSession.current.signal;
-                    void json("chat/stats").then((next) => { if (!signal.aborted) setStats(next); }).catch(() => {});
-                  }} />
-              </div>
-              <h3>{tr("后台任务用的模型")}</h3>
-              <div className="card drawer-field-card">
-                <b>{tr("子任务默认使用")}</b>
-                <p>{tr("没有匹配到偏好时使用。为单个任务指定模型后，以该任务的选择为准。")}</p>
-                <CustomSelect
-                  ariaLabel={tr("子任务默认使用")}
-                  disabled={blocked}
-                  value={stats.settings?.default_subtask_provider || "auto"}
-                  options={[
-                    {
-                      value: "auto",
-                      label: tr("自动 · 从可用模型中选"),
-                      badge: tr("默认"),
-                      badgeTone: "default",
-                    },
-                    ...Object.keys(allSubtaskRoutes).map((k) => {
-                      const meta = resolveProviderMeta(k, stats?.providers);
-                      return {
-                        value: k,
-                        label: meta.name,
-                        dotColor: meta?.color,
-                        description: allSubtaskRoutes[k]?.[0]
-                          ? tr("默认：{0}", allSubtaskRoutes[k][0])
-                          : undefined,
-                      };
-                    }),
-                  ]}
-                  onChange={(val) =>
-                    mutate("settings", { default_subtask_provider: val }, "PUT")
-                  }
-                />
-                <div className="engine-list">
-                  {subtaskProviders(stats.providers).map(
-                    (k) => {
-                      const avail = Boolean(allSubtaskRoutes[k]?.length);
-                      return (
-                        <div key={k} className="row engine-row">
-                          <span className={"dot " + (avail ? "ok" : "off")} />
-                          <span>{resolveProviderMeta(k, stats.providers).name}</span>
-                          <small style={{ marginLeft: "auto" }}>
-                            {avail
-                              ? tr("已就绪 · {0}", allSubtaskRoutes[k][0])
-                              : stats?.provider_notices?.[k] || tr("未配置")}
-                          </small>
-                        </div>
-                      );
-                    },
-                  )}
+              <SettingsSection id="routing" label={tr("模型分配偏好")}
+                value={routingConfigured ? tr("已配置") : tr("智能自动")}>
+                <div className="card">
+                  <b>{tr("告诉 Neko 哪类任务用哪个模型")}</b>
+                  <p>
+                    {tr("Neko 会参考这里的偏好自动分配任务。你也可以在对话里为某个任务指定模型。")}
+                  </p>
+                  <MemorySetting kind="instructions" onConfigured={setRoutingConfigured} api={api} disabled={blocked} notify={setToast}
+                    openConversation={(id) => go("主会话", id)} changed={() => {
+                      memoryChanged();
+                      const signal = workbenchSession.current.signal;
+                      void json("chat/stats").then((next) => { if (!signal.aborted) setStats(next); }).catch(() => {});
+                    }} />
                 </div>
-              </div>
-              <div id="reply-timing">
-                <h3>{tr("回复节奏")}</h3>
-                <ChatCoalescingSettings value={coalesceWindow(stats.settings?.chat_coalesce_window_ms)} busy={changing} save={saveChatWait} />
-              </div>
+              </SettingsSection>
+              <SettingsSection id="workers" label={tr("后台任务用的模型")}
+                value={resolveProviderMeta(stats.settings?.default_subtask_provider || "auto", stats.providers).name}>
+                <div className="card drawer-field-card">
+                  <b>{tr("子任务默认使用")}</b>
+                  <p>{tr("没有匹配到偏好时使用。为单个任务指定模型后，以该任务的选择为准。")}</p>
+                  <CustomSelect
+                    ariaLabel={tr("子任务默认使用")}
+                    disabled={blocked}
+                    value={stats.settings?.default_subtask_provider || "auto"}
+                    options={[
+                      {
+                        value: "auto",
+                        label: tr("自动 · 从可用模型中选"),
+                        badge: tr("默认"),
+                        badgeTone: "default",
+                      },
+                      ...Object.keys(allSubtaskRoutes).map((k) => {
+                        const meta = resolveProviderMeta(k, stats?.providers);
+                        return {
+                          value: k,
+                          label: meta.name,
+                          dotColor: meta?.color,
+                          description: allSubtaskRoutes[k]?.[0]
+                            ? tr("默认：{0}", allSubtaskRoutes[k][0])
+                            : undefined,
+                        };
+                      }),
+                    ]}
+                    onChange={(val) =>
+                      mutate("settings", { default_subtask_provider: val }, "PUT")
+                    }
+                  />
+                  <div className="engine-list">
+                    {subtaskProviders(stats.providers).map(
+                      (k) => {
+                        const avail = Boolean(allSubtaskRoutes[k]?.length);
+                        return (
+                          <div key={k} className="row engine-row">
+                            <span className={"dot " + (avail ? "ok" : "off")} />
+                            <span>{resolveProviderMeta(k, stats.providers).name}</span>
+                            <small style={{ marginLeft: "auto" }}>
+                              {avail
+                                ? tr("已就绪 · {0}", allSubtaskRoutes[k][0])
+                                : stats?.provider_notices?.[k] || tr("未配置")}
+                            </small>
+                          </div>
+                        );
+                      },
+                    )}
+                  </div>
+                </div>
+              </SettingsSection>
+              {stats.settings?.context_idle_rotate_hours != null && <RotationSettings
+                settings={stats.settings} busy={busy || changing} save={saveContextSettings} />}
               {stats.settings && <BudgetSettings
                 settings={stats.settings}
                 busy={changing}
@@ -4507,35 +4501,36 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               />}
               {stats.settings?.delivery_gate_enabled != null && <DeliveryGateSettings settings={stats.settings}
                 morningEnabled={hasMorningSchedule} busy={changing} save={saveDeliverySettings} />}
-              <h3 id="web-search">{tr("联网搜索")}</h3>
               {stats.settings && <WebSearchSettings
                 settings={stats.settings}
                 busy={changing}
                 save={(patch) => mutate("settings", patch, "PUT")}
               />}
-              <h3>{tr("对话内容与隐私")}</h3>
-              <div className="card">
-                <p>
-                  {tr("AGY、Codex 和 DeepSeek 会接收最近多轮对话、核心记忆摘要及最近子任务状态，并通过工具调用执行你的指令。")}
-                </p>
-                <label className="row privacy-check-row">
-                  <input
-                    type="checkbox"
-                    checked={
-                      stats.settings?.include_profile_in_cloud === "true"
-                    }
-                    onChange={(e) =>
-                      mutate(
-                        "settings",
-                        { include_profile_in_cloud: e.target.checked },
-                        "PUT",
-                      )
-                    }
-                  />
-                  {tr("允许云端模型读取「关于我」")}
-                </label>
-              </div>
-              {remaining != null && (
+              <SettingsSection id="privacy" label={tr("对话内容与隐私")}
+                value={stats.settings?.include_profile_in_cloud === "true" ? tr("云端资料已开启") : tr("云端资料已关闭")}>
+                <div className="card">
+                  <p>
+                    {tr("AGY、Codex 和 DeepSeek 会接收最近多轮对话、核心记忆摘要及最近子任务状态，并通过工具调用执行你的指令。")}
+                  </p>
+                  <label className="row privacy-check-row">
+                    <input
+                      type="checkbox"
+                      checked={
+                        stats.settings?.include_profile_in_cloud === "true"
+                      }
+                      onChange={(e) =>
+                        mutate(
+                          "settings",
+                          { include_profile_in_cloud: e.target.checked },
+                          "PUT",
+                        )
+                      }
+                    />
+                    {tr("允许云端模型读取「关于我」")}
+                  </label>
+                </div>
+              </SettingsSection>
+              {remaining != null && <SettingsSection id="fallback" label={tr("DeepSeek 本地预算策略")} value={enabledText(fallback)}>
                 <div className="card">
                   <b>{tr("DeepSeek 本地预算策略")}</b>
                   <label className="row">
@@ -4550,10 +4545,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     {tr("用完时自动切回本机模型")}
                   </label>
                 </div>
-              )}
+              </SettingsSection>}
             </>
           )}
-          {panel === "模型与额度" && <VersionPanel update={versionUpdate} />}
+          {panel === "模型与额度" && <SettingsSection id="version" label={tr("应用版本")}
+            value={versionUpdate.latest ? tr("有新版本") : versionUpdate.info?.current_version || tr("正在加载…")}>
+            <VersionPanel update={versionUpdate} />
+          </SettingsSection>}
           {panel === "定时任务" && (
             <>
               <div className="schedule-tabs" role="group" aria-label={tr("定时任务分类")}>
@@ -4919,7 +4917,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           )}
         </section>
       </ModalDialog>
-      {ready && inboxOpen && <PendingInboxDrawer
+      {ready && inboxOpen && <PendingInboxDrawer submitting={decisions.states}
         items={inbox.items} receipts={inbox.receipts} proposalCount={inbox.proposal_count}
         clientId={nekoClientId()}
         pluginNames={Object.fromEntries((pluginDirectory.catalog?.items ?? []).map(({ manifest }) => [manifest.id, manifest.name]))}
@@ -4935,7 +4933,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           open("Dreaming 记忆");
           setProposalJump(true);
         }} />}
-      {ready && inboxTask && <ExecutionDrawer id={inboxTask} source={queue.tasks[inboxTask]}
+      {ready && inboxTask && <ExecutionDrawer key={inboxTask} id={inboxTask} source={queue.tasks[inboxTask]}
         json={json} api={api} subscribe={subscribeEvents} blocked={changing}
         close={() => setInboxTask(undefined)} routes={allSubtaskRoutes}
         approvals={approvals.filter(item => item.subtask_id === inboxTask)} onResolveApproval={resolveApproval}
@@ -4949,6 +4947,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           read={readMarkdownArtifact} close={() => openMarkdownArtifact("")} />
       )}
       </OpenMarkdownArtifact.Provider>
+      </OpenTask.Provider>
     </div>
   );
 }

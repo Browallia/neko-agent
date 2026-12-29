@@ -149,6 +149,7 @@ export type Plugin = {
   status: "disabled" | "needs_config" | "active" | "degraded";
   trust_level: "official" | "local";
   requires_trust: boolean;
+  permission_diff?: string[];
   fingerprint: string;
   update_source: SourceKind | null;
   status_panel: StatusPanel | null;
@@ -353,6 +354,8 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
         {item.manifest.permissions?.length ? <ul>{item.manifest.permissions.map(permission =>
           <li key={permission}>{permissionLabel(permission, item.manifest.event_labels)}</li>)}</ul> : <p>{tr("无")}</p>}
       </div>
+      {!!item.permission_diff?.length && <div><strong>{tr("新增授权")}</strong>
+        <ul>{item.permission_diff.map(grant => <li key={grant}><code>{grant}</code></li>)}</ul></div>}
       <div className="plugin-trust-fingerprint">
         <span>{tr("来源：")}{item.update_source ? sourceLabels[item.update_source] : item.trust_level === "official" ? tr("内置") : tr("本地")}</span>
         <details>

@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from backend.core import events
 from backend.plugins import secrets
+from backend.plugins.manifest import AUX_HINTS, valid_auxiliary
 from backend.plugins.sdk import (
     BUILTIN_PROVIDER_IDS,
     PROVIDER_ID_RE,
@@ -161,6 +162,10 @@ class RegisteredProvider:
     models: tuple[ModelDescriptor, ...] = ()
     health: ProviderHealth = ProviderHealth(False, "unconfigured")
     refreshed_at: float = 0
+    aux_failures: int = 0
+    aux_retry_at: float = 0
+    failures: int = 0
+    retry_at: float = 0
     profiles: Any = None
     model_by_id: Mapping[str, ModelDescriptor] = field(
         default_factory=lambda: MappingProxyType({})
@@ -177,6 +182,11 @@ class _Route(BaseModel):
     available: bool
     supports_main_chat: bool
     supports_subtasks: bool
+    supports_auxiliary: bool = False
+    aux_priority: int = 0
+    aux_timeout_sec: float = 10
+    cost_class: str = "normal"
+    latency_class: str = "normal"
     execution_kind: str
     default_model: str
     models: dict[str, list[str]]  # model ID -> reasoning efforts
@@ -185,6 +195,9 @@ class _Route(BaseModel):
         capabilities = ProviderCapabilities(
             supports_main_chat=self.supports_main_chat,
             supports_subtasks=self.supports_subtasks,
+            supports_auxiliary=self.supports_auxiliary,
+            aux_priority=self.aux_priority, aux_timeout_sec=self.aux_timeout_sec,
+            cost_class=self.cost_class, latency_class=self.latency_class,
             execution_kind=self.execution_kind,
         )
         models = {
@@ -233,6 +246,9 @@ class RuntimeProviderRegistry:
                 "available": entry.health.available,
                 "supports_main_chat": caps.supports_main_chat,
                 "supports_subtasks": caps.supports_subtasks,
+                "supports_auxiliary": caps.supports_auxiliary is True and max(entry.retry_at, entry.aux_retry_at) <= time.monotonic(),
+                **({k: getattr(caps, k) for k in ("aux_priority", "aux_timeout_sec", "cost_class", "latency_class")}
+                   if caps.supports_auxiliary else {}),
                 "execution_kind": caps.execution_kind,
                 "default_model": entry.descriptor.default_model,
                 "models": {m.id: list(m.reasoning_efforts) for m in entry.models},
@@ -287,6 +303,21 @@ class RuntimeProviderRegistry:
         from backend.runtime.runners import _builtin_routes
 
         return _builtin_routes() | self.plugin_routes()
+
+    def auxiliary_routes(self, *, allow_cli=False):
+        rank = {"low": 0, "fast": 0, "high": 2, "slow": 2}
+
+        def order(item):
+            caps = item[1].descriptor.capabilities
+            return -caps.aux_priority, rank.get(caps.cost_class, 1), rank.get(caps.latency_class, 1)
+
+        return {
+            pid: [m.id for m in r.models]
+            for pid, r in sorted(self.snapshot().items(), key=order)
+            if r.health.available and r.models and max(r.retry_at, r.aux_retry_at) <= time.monotonic()
+            and getattr(r.descriptor.capabilities, "supports_auxiliary", False) is True
+            and (allow_cli or r.descriptor.capabilities.execution_kind == "api")
+        }
 
     def plugin_routes(self, *, main=False):
         return {
@@ -370,12 +401,14 @@ class RuntimeProviderRegistry:
         if len(providers) > spec.get("max_instances", 16):
             raise ValueError("too many providers")
         entries = {}
+        descriptors = {}
         for provider in providers:
             desc = provider.descriptor()
             pid = desc.provider_id
             old = self.get(pid) if isinstance(pid, str) else None
             if (
                 not isinstance(pid, str)
+                or not valid_auxiliary(asdict(desc.capabilities))
                 or desc.capabilities.execution_kind not in ("api", "codex_profile")
                 or not PROVIDER_ID_RE.fullmatch(pid)
                 or pid in BUILTIN_PROVIDER_IDS
@@ -389,6 +422,13 @@ class RuntimeProviderRegistry:
             ):
                 logging.warning("Rejected provider declaration in %s", package.id)
                 continue
+            # Manifest may restrict an instance but cannot grant consent on its behalf.
+            overrides = {k: spec[k] for k in AUX_HINTS if k in spec}
+            if spec.get("supports_auxiliary") is False:
+                overrides["supports_auxiliary"] = False
+            if overrides:
+                desc = replace(desc, capabilities=replace(desc.capabilities, **overrides))
+            descriptors[pid] = desc
             entries[pid] = (
                 old
                 if old and old.provider is provider
@@ -404,6 +444,9 @@ class RuntimeProviderRegistry:
             )
         with self._lock:
             retired = self.detach(package.id, keep=entries)
+            for pid, entry in entries.items():
+                if entry.descriptor != descriptors[pid]:
+                    entries[pid] = replace(entry, descriptor=descriptors[pid], failures=0, retry_at=0)
             self._entries.update(entries)
             initial = [pid for pid in entries if pid not in self._pollers]
             for pid in initial:
@@ -411,7 +454,7 @@ class RuntimeProviderRegistry:
         await self.close(retired)
         # A config-only change (including a rotated vault key) may reuse a provider.
         await asyncio.gather(
-            *(self.refresh_provider(pid) for pid in entries if self.get(pid))
+            *(self.refresh_provider(pid, force=True) for pid in entries if self.get(pid))
         )
         events.publish("providers", package.id)
 
@@ -421,13 +464,22 @@ class RuntimeProviderRegistry:
             await asyncio.sleep(max(1, min(3600, ttl)) if type(ttl) is int else 60)
             await self.refresh_provider(pid)
 
-    async def refresh_provider(self, pid):
+    def auxiliary_result(self, entry, ok):
+        # A static catalog may report healthy even when inference is down.
+        with self._lock:
+            current = self._entries.get(entry.provider_id)
+            if current and current.adapter is entry.adapter:
+                failures = 0 if ok else current.aux_failures + 1
+                self._entries[entry.provider_id] = replace(current, aux_failures=failures,
+                    aux_retry_at=time.monotonic() + 600 if failures >= 2 else 0)
+
+    async def refresh_provider(self, pid, *, force=False):
         entry = self.get(pid)
         if not entry:
             raise KeyError(pid)
         owner = entry.adapter.owner_loop
         if asyncio.get_running_loop() is not owner:
-            request = self.refresh_provider(pid)
+            request = self.refresh_provider(pid, force=force)
             try:
                 future = asyncio.run_coroutine_threadsafe(request, owner)
             except RuntimeError:
@@ -441,6 +493,8 @@ class RuntimeProviderRegistry:
                     raise KeyError(pid)
                 task = self._refreshes.get(pid)
                 if not task:
+                    if force:
+                        r = self._entries[pid] = replace(r, retry_at=0, failures=0, aux_failures=0, aux_retry_at=0)
                     task = self._refreshes[pid] = asyncio.create_task(
                         self._refresh(pid, r)
                     )
@@ -462,6 +516,8 @@ class RuntimeProviderRegistry:
                 # Detach cancelled the flight, not its waiter. Retry the current generation.
 
     async def _refresh(self, pid, r):
+        if r.retry_at > time.monotonic():
+            return r.health
         models = r.models
         try:
             # Discovery (5s HTTP) and an app-server cold probe (8s) run in series.
@@ -504,9 +560,14 @@ class RuntimeProviderRegistry:
                 bool(models and r.health.available), "degraded", "刷新失败"
             )
         with self._lock:
-            if self._entries.get(pid) is r:
+            current = self._entries.get(pid)
+            if current and current.adapter is r.adapter and current.descriptor == r.descriptor:
+                r = current
+                failures = 0 if health.available and health.status != "degraded" else r.failures + 1
                 self._entries[pid] = replace(
                     r,
+                    failures=failures,
+                    retry_at=time.monotonic() + 600 if failures >= 2 else 0,
                     models=models,
                     model_by_id=MappingProxyType({m.id: m for m in models}),
                     health=health,

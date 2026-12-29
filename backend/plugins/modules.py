@@ -220,7 +220,7 @@ class PluginGeneration:
         entry = runtime_registry.get(pid)
         if not self.current() or not entry or entry.plugin_id != self.package.id:
             raise ValueError("provider is not active")
-        return await runtime_registry.refresh_provider(pid)
+        return await runtime_registry.refresh_provider(pid, force=True)
 
     async def sync(self):
         if self.current() and "runtime:provider" in self.permissions:

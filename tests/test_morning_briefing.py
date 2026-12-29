@@ -436,6 +436,7 @@ def test_briefing_proposals_reconcile_with_dreaming_after_resolution_and_expiry(
     first = read(scheduled)
     assert read(manual) == first
     assert first["count"] == 3
+    assert client.get("/api/pending-decisions").json()["proposal_ids"] == [p["id"] for p in first["items"]]
     assert first["items"][0]["kind"] == "route"
     assert "发布" in first["items"][0]["text"] and "旧归类说明" not in first["items"][0]["text"]
     assert first["items"][2] == {"id": "skill", "kind": "skill", "title": "发布检查", "text": "准备发布时"}
@@ -449,8 +450,10 @@ def test_briefing_proposals_reconcile_with_dreaming_after_resolution_and_expiry(
     assert statuses["rule"] == "rejected" and statuses["pref"] == "accepted"
     remaining = {"kind": "proposals", "count": 1, "items": first["items"][2:]}
     assert read(scheduled) == read(manual) == remaining
+    assert client.get("/api/pending-decisions").json()["proposal_ids"] == ["skill"]
 
     freeze_briefing(monkeypatch, now + timedelta(days=1))
+    assert client.get("/api/pending-decisions").json()["proposal_count"] == 0
     history = client.get("/api/messages?view=history").json()["messages"]
     assert {turn["id"]: proposal_section(turn) for turn in history if turn["id"] in (scheduled, manual)} == {
         mid: {"kind": "proposals", "count": 0, "items": []} for mid in (scheduled, manual)

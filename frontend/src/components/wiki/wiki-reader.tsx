@@ -89,7 +89,8 @@ export function WikiHistoricalBody({ content }: { content: ReturnType<typeof par
   return <div className="wiki-prose"><WikiMarkdownTokens tokens={content.tokens} link={(_target, label) => <span>{label}</span>} /></div>;
 }
 
-export function WikiReader({ page, spaceName, children }: {
+export function WikiReader({ page, spaceName, children, onResolve, saving }: {
+  onResolve?: (fingerprint: string) => void; saving?: boolean;
   page: WikiPage; spaceName: string; children: React.ReactNode;
 }) {
   return <article className="wiki-paper">
@@ -109,7 +110,14 @@ export function WikiReader({ page, spaceName, children }: {
     </div>
     {page.summary && <div className="wiki-summary" aria-label={tr("摘要")}><Markdown text={page.summary} inline /></div>}
     {page.discipline_rule && <div className="wiki-callout is-tip"><strong>{tr("个人原则")}</strong><Markdown text={page.discipline_rule} inline /></div>}
-    {page.conflict_note && <div className="wiki-callout is-warning"><strong>{tr("待核对")}</strong><Markdown text={page.conflict_note} inline /></div>}
+    {page.conflict_note && <div className="wiki-callout is-warning">
+      <div className="wiki-conflict-heading">
+        <strong>{tr("待核对")}</strong>
+        {onResolve && page.guardian_fingerprint && <button type="button" disabled={saving}
+          onClick={() => onResolve(page.guardian_fingerprint!)}>{tr("已核对")}</button>}
+      </div>
+      <Markdown text={page.conflict_note} inline />
+    </div>}
     {children}
   </article>;
 }

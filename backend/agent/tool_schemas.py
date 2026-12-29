@@ -1,6 +1,8 @@
 """Function schemas for the main agent."""
 
-from backend.agent import checks, preferences
+import os
+
+from backend.agent import checks, preferences, proposals
 from backend.knowledge import echoes, wiki
 
 _DECISION_DETAIL_DISPLAY = {"type": "string", "enum": ["collapsed", "inline"]}
@@ -20,6 +22,7 @@ _DECISION_QUESTION_FIELDS = {
     "detail_display": _DECISION_DETAIL_DISPLAY,
 }
 _DECISION_OPTION_FIELDS = {
+    "action_id": {"type": "string", "enum": list(proposals.ACTIONS)},
     "id": {"type": "string"},
     "label": {"type": "string", "description": "Short title (ideally ≤12 chars)"},
     "description": {"type": "string"},
@@ -74,13 +77,14 @@ TOOLS = [
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "Default execute; design and review are read-only."
+                            "Default execute; otherwise no repo edits. "
+                            "full_access: temp files; browser use if enabled."
                         ),
                     },
                     "task_kind": {
                         "type": "string",
                         "enum": ["simple", "complex", "code"],
-                        "description": "simple for lookup or writing, complex for analysis, code for development including Git writes.",
+                        "description": "simple for lookup or writing, complex for analysis, code for development.",
                     },
                     "target_provider": {
                         "type": "string",
@@ -96,16 +100,26 @@ TOOLS = [
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "Absolute cwd. Start in the repo for local instructions. Git writes require its root and task_kind=code.",
+                        "description": (
+                            "CLI cwd (absolute repo root for worktrees); "
+                            "reuse prior cwd or omit if it was omitted."
+                        ),
                     },
                     "base_ref": {
                         "type": "string",
                         "description": "Git base: local branch or full SHA; default current branch/HEAD.",
                     },
+                    "fresh_session": {
+                        "type": "boolean",
+                        "description": (
+                            "Omit for same-role continuations unless implicit cwd changed; "
+                            "true starts a new session."
+                        ),
+                    },
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "Wait for these IDs and receive their reports. Changes are not applied to the worktree.",
+                        "description": "Await task IDs; inherit compatible checkout and closeouts.",
                     },
                     "dependency_mode": {
                         "type": "string",
@@ -379,6 +393,7 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    **proposals.SCHEMA,
                     "preference_conflict": {
                         "type": "string",
                         "description": "Brief difference; no private details",
@@ -584,8 +599,11 @@ register(
 
 register(
     "schedule_continuation",
-    "Run only user-authorized instructions in main chat after dependencies finish. Nested plans inherit the hop limit.",
+    "After dependencies finish, run authorized follow-up or summarize and call present_options in main chat. Never exceed scope. Nested plans inherit hop limits.",
     required=("wait_for_subtask_ids", "instruction"),
+    normalized_action={"type": "string", "enum": ["report", "verify", "review", "replan", "wake"]},
+    resource_key=proposals.SCHEMA["resource_key"],
+    desired_base_sha={"type": "string", "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"},
     wait_for_subtask_ids={"type": "array", "items": integer, "minItems": 1, "maxItems": 32},
     instruction=string,
     trigger_mode={"type": "string", "enum": ["all_done", "all_succeeded"], "default": "all_done"},
@@ -622,6 +640,14 @@ CORE_TOOLS = frozenset({
 
 # The API keeps its existing intent-based, per-round tool selection.
 API_CORE_TOOLS = CORE_TOOLS | {"attach_reply_image", "manage_behavior", "manage_todo"}
+
+LIGHT_TOOLS = frozenset({"search_tools", "search_memory", "read_wiki", "list_subtasks", "present_options"})
+
+
+def light_chat():
+    """Opt-in daily Q&A: change discovery breadth, never model, effort or permissions."""
+    return os.getenv("NEKO_LIGHT_CHAT") == "1"
+
 
 # Keep these tools discoverable in native MCP while routing explicit API intents.
 MCP_DISCOVERY_TOOLS = {

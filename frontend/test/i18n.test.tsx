@@ -12,7 +12,7 @@ import { WikiInspector } from "../src/components/wiki/wiki-inspector";
 import type { WikiPage } from "../src/lib/wiki/wiki-types";
 import { connectWorkbenchPort, createHostBridge, sandboxWorkbenchDocument } from "../src/plugin-views/host-bridge";
 import { LanguagePicker } from "../src/components/language-picker";
-import { ChatCoalescingSettings } from "../src/components/chat-coalescing";
+import { BudgetSettings } from "../src/components/budget-settings";
 import { WatchSchedulePanel } from "../src/components/watch-schedule-panel";
 import { ApprovalCard } from "../src/components/approval-card";
 import type { ApprovalItem } from "../src/lib/approval-types";
@@ -105,7 +105,6 @@ it("switches open settings, approvals and watches without replacing a draft or c
   function Panel() {
     useSyncExternalStore(subscribeLanguage, getLocale);
     return <><LanguagePicker save={save} />
-      <ChatCoalescingSettings value={0} busy={false} save={async () => true} />
       <ApprovalCard item={approval} onResolve={async () => {}} />
       <WatchSchedulePanel jobs={[]} loading={false} loadFailed={false} disabled={false} refresh={vi.fn()}
         save={vi.fn()} run={vi.fn()} toggle={vi.fn()} remove={vi.fn()} history={vi.fn()} /></>;
@@ -117,10 +116,10 @@ it("switches open settings, approvals and watches without replacing a draft or c
     act(() => start.click());
     const draft = host.querySelector(".watch-editor textarea") as HTMLTextAreaElement;
     expect(draft.value).toBe(watchInstruction());
+    act(() => host.querySelector<HTMLElement>("#settings-languages > summary")!.click());
     await act(async () => { host.querySelector<HTMLButtonElement>('.language-picker button:has([lang="en"]:only-child)')!.click(); });
     expect(save).toHaveBeenCalledWith({ ui_locale: "en" });
     expect(getLanguages()).toEqual(en);
-    expect(host.textContent).toContain("Group short messages");
     expect(host.textContent).toContain("Allow once");
     expect(host.textContent).toContain("我的空间");
     expect(draft.value).toBe(watchInstruction());
@@ -297,4 +296,44 @@ it("sends translated sandbox errors at boot and on each locale change until abor
   await setLanguages(zh);
   expect(bridge.locale.get()).toBe("en");
   expect(postMessage).toHaveBeenCalledTimes(2);
+});
+
+it("renders Token usage protection in both languages and permits the relaxed preset as custom", async () => {
+  const node = document.createElement("div");
+  const root = createRoot(node);
+  const save = vi.fn();
+  const settings = {
+    budget_preset: "custom",
+    budget_pipeline_tokens: "25000000", budget_pipeline_runs: "150", budget_task_steps: "1000",
+    budget_daily_tokens: "360000000", budget_daily_runs: "2400",
+    budget_dreaming_tokens: "15000000", budget_dreaming_calls: "180",
+  } as const;
+  try {
+    await act(() => root.render(<BudgetSettings settings={settings} busy={false} save={save} />));
+    const section = node.querySelector("details")!;
+    expect(section.open).toBe(false);
+    expect(section.querySelector("summary")?.textContent).toContain("自定义");
+    act(() => section.querySelector("summary")!.click());
+    expect(node.querySelector("b")?.textContent).toBe("Token 消耗保护");
+    await act(async () => { await setLanguages(en); });
+    // The global language subscription normally re-renders the settings page.
+    await act(() => root.render(<BudgetSettings settings={settings} busy={false} save={save} />));
+    expect(node.querySelector("b")?.textContent).toBe("Token usage protection");
+    expect([...node.querySelectorAll("option")].map(option => option.textContent)).toEqual([
+      "Light", "Balanced (recommended)", "Heavy use", "Custom",
+    ]);
+    await act(() => root.render(<BudgetSettings settings={{ ...settings, budget_preset: "relaxed" }} busy={false} save={save} />));
+    expect(section.open).toBe(true);
+    expect(section.querySelector("summary")?.textContent).toContain("Heavy use");
+    expect(node.textContent).toContain("Daily background work: 360,000,000 tokens, up to 2,400 runs.");
+    expect(node.textContent).toContain("Per Dreaming run: 15,000,000 tokens, up to 180 calls.");
+    await act(() => root.render(<BudgetSettings settings={settings} busy={false} save={save} />));
+    const fields = [...node.querySelectorAll<HTMLInputElement>('input[type="number"]')];
+    expect([fields[0].max, fields[3].max, fields[5].max]).toEqual(["500000000", "1000000000", "100000000"]);
+    expect(fields[3].valueAsNumber).toBe(360_000_000);
+    await act(() => { node.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ budget_preset: "custom", budget_daily_tokens: 360_000_000 }));
+  } finally {
+    await act(() => root.unmount());
+  }
 });

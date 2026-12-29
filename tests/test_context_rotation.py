@@ -20,6 +20,8 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.delenv("NEKO_CONTEXT_ROTATE_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("CODEX_CODE_AUTO_COMPACT_WINDOW", raising=False)
     monkeypatch.delenv("NEKO_CONTEXT_V2", raising=False)
     monkeypatch.delenv("NEKO_ASYNC_PRECOMPUTE", raising=False)
     storage.init()
@@ -188,13 +190,38 @@ def test_claude_multi_step_result_keeps_last_assistant_depth(home, monkeypatch):
 
 @pytest.mark.parametrize("window,expected", [
     (8192, 5734), (32000, 22400), (128000, 89600),
-    (200000, 140000), (983000, 160000), (1000000, 160000),
+    (200000, 140000), (272000, 190400), (983000, 688100), (1000000, 700000),
 ])
 def test_shared_waterline_scales_and_caps(home, monkeypatch, window, expected):
     monkeypatch.setenv("CODEX_CONTEXT_WINDOW", str(window))
     assert compaction.effective_rotate_tokens("codex", "default", storage.get_settings()) == expected
     monkeypatch.setenv("CODEX_CODE_AUTO_COMPACT_WINDOW", "10000")
     assert compaction.effective_rotate_tokens("codex", "default", storage.get_settings()) == min(expected, 9000)
+
+
+@pytest.mark.parametrize("saved,override,expected", [
+    (None, "", 190400), ("0", "-1", 190400), ("bad", "0", 190400),
+    (125000, "invalid", 125000), ("125000", "150000", 150000),
+    (None, "80000", 80000), ("300000", "", 190400),
+])
+def test_explicit_rotation_caps(monkeypatch, saved, override, expected):
+    monkeypatch.setattr(compaction, "context_window", lambda *_: 272000)
+    monkeypatch.setenv("NEKO_CONTEXT_ROTATE_MAX_TOKENS", override)
+    settings = {"context_rotate_max_tokens": saved}
+    assert compaction.effective_rotate_tokens("example", "sample", settings) == expected
+
+
+def test_rotation_cap_can_be_cleared_without_resetting_other_settings(home, monkeypatch):
+    from backend.api import settings
+
+    monkeypatch.setattr(compaction, "context_window", lambda *_: 1000000)
+    settings.update_settings(settings.SettingsPatch(context_rotate_max_tokens=125000))
+    settings.update_settings(settings.SettingsPatch(context_idle_rotate_hours=7))
+    assert compaction.effective_rotate_tokens("example", "sample", storage.get_settings()) == 125000
+    settings.update_settings(settings.SettingsPatch(context_rotate_max_tokens=None))
+    saved = storage.get_settings()
+    assert saved["context_idle_rotate_hours"] == "7"
+    assert compaction.effective_rotate_tokens("example", "sample", saved) == 700000
 
 
 def test_stateless_turn_limit_covers_every_dropped_turn(home):
@@ -345,7 +372,9 @@ def test_failed_prewrite_falls_back_then_repairs_in_background(home, monkeypatch
     assert compaction.maybe_schedule_precompute("codex", "default", 1, new_id)
     assert len(submitted) == 2
     work, args = submitted[1]
+    compaction._failures[(home, 1)] = (1, 0)
     work(*args)
+    assert (home, 1) not in compaction._failures
     with storage.database() as db:
         assert db.execute("SELECT quality FROM session_compactions WHERE status='active'").fetchone()[0] == "llm"
     assert not compaction.maybe_schedule_precompute("codex", "default", 1, new_id)
@@ -672,3 +701,66 @@ def test_staged_refresh_waits_for_window_slack_and_rotates_without_rule_fallback
     with storage.database() as db:
         counts = telemetry.event_summary(db)
     assert counts["summary_staged_adopted"] == 1 and not counts.get("summary_rule_fallback")
+
+
+def test_repair_is_not_a_backoff_bypass(home, monkeypatch):
+    ids = _turns(8)
+    _native(ids[-1])
+    _trace(ids[-1], 70000)
+    jobs = _stage(monkeypatch, ids)
+    monkeypatch.setattr(compaction.deepseek, "summarize_context", lambda *a, **k: "")
+    work, args = jobs.pop()
+    work(*args)
+    _trace(ids[-1], 95000)
+    compaction.prepare_turn_rotation(before_id=ids[-1] + 1, provider="codex", model="default")
+    for stamp, eligible in [(1, True), (2, False), (40, True), (5000, False)]:
+        monkeypatch.setattr(compaction, "monotonic", lambda now=stamp: now)
+        assert compaction.maybe_schedule_precompute("codex", "default", 1, _turns(1)[0]) is eligible
+        if eligible:
+            work, args = jobs.pop()
+            assert args[-1] is True
+            work(*args)
+
+
+def test_window_rollover_rehydrates_pending_and_decisions(home, monkeypatch):
+    monkeypatch.setenv("CODEX_CONTEXT_WINDOW", "200000")
+    ids = _turns(10)
+    with storage.database() as db:
+        db.execute(
+            """UPDATE messages SET decision='{"status":"resolved","resolution":{"summary":"retain backups"}}' WHERE id=?""",
+            (ids[0],),
+        )
+        db.execute(
+            """INSERT INTO continuation_plans(source_message_id,root_message_id,wait_for_subtask_ids,
+            trigger_mode,next_instruction,created_at,updated_at) VALUES(?,?, '[]','all_done','review rollout',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+            (ids[1], ids[1]),
+        )
+        db.execute("""INSERT INTO approvals(id,scope_type,adapter,risk_level,category,tool_name,
+            action_summary,rule_id,fingerprint,session_key,created_at,expires_at)
+            VALUES('approval-one','main_chat','test','L2','schedule_change','manage_schedule',
+            'operation','test','test','main',CURRENT_TIMESTAMP,datetime('now','+1 hour'))""")
+    _native(ids[-1])
+    # A pending approval still defers rotation until 115% of the new threshold.
+    _trace(ids[-1], 140001)
+    assert compaction.prepare_turn_rotation(ids[-1] + 1, provider="codex", model="default") is None
+    _trace(ids[-1], 161000)
+    result = compaction.prepare_turn_rotation(
+        ids[-1] + 1, provider="codex", model="default"
+    )
+    assert result["compaction"]["upto_message_id"] == ids[-5]
+    with storage.database() as db:
+        ledger = harness.active_ledger(db)
+        for item in ("approval-one", "review rollout", "retain backups"):
+            assert item in ledger
+        assert (
+            compaction.effective_rotate_tokens(
+                "codex", "default", storage.get_settings(db)
+            )
+            == 140000
+        )
+        assert (
+            compaction.effective_rotate_tokens(
+                "codex", "default", {"context_rotate_max_tokens": "125000"}
+            )
+            == 125000
+        )

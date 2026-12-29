@@ -272,6 +272,7 @@ class ToolRegistry:
                     broker.record_audit(
                         ctx=SafetyContext(
                             scope_type=ctx.scope_type,
+                            task_mode=ctx.task_mode,
                             message_id=ctx.message_id,
                             subtask_id=ctx.subtask_id,
                             subtask_attempt=ctx.subtask_attempt,
@@ -286,10 +287,11 @@ class ToolRegistry:
                         reason=decision.summary,
                     )
                     return self.sanitize(f"安全策略禁止执行：{decision.summary}")
-                if decision.level == "L2":
+                if decision.level in ("L1", "L2"):
                     broker = get_approval_broker()
                     eff_ctx = SafetyContext(
                         scope_type=ctx.scope_type,
+                        task_mode=ctx.task_mode,
                         message_id=ctx.message_id,
                         subtask_id=ctx.subtask_id,
                         subtask_attempt=ctx.subtask_attempt,
@@ -311,8 +313,11 @@ class ToolRegistry:
                         return self.sanitize(
                             f"用户拒绝执行该操作：{grant.reason or '未获批准'}"
                         )
-                    if not broker.verify_and_consume_token(
-                        grant.token, decision.fingerprint
+                    current = policy.evaluate(name, args, cwd=eff_cwd, session_key=ctx.session_key,
+                                              adapter=eff_adapter, source=spec.source, risk_hint=spec.risk_hint)
+                    if current.level == "L3" or not broker.verify_and_consume_token(
+                        grant.token, current.fingerprint, action=name, payload=args, attempt=ctx.subtask_attempt,
+                        resource=current.canonical_resource,
                     ):
                         return self.sanitize(f"{TOOL_ERROR_PREFIX}：审批一次性令牌无效或已过期")
 
@@ -602,6 +607,8 @@ class LocalTools:
         raw = Path(name).expanduser()
         candidate = raw if raw.is_absolute() else (self.base / raw)
         resolved = candidate.resolve()
+        if writing and self.git_dir and resolved == self.base / ".git":
+            raise PermissionError("禁止修改任务工作树的 Git 注册文件")
         if not resolved.is_relative_to(self.base):
             raise PermissionError("路径超出工作目录")
         if self._is_sensitive(candidate, resolved):
@@ -820,6 +827,27 @@ class LocalTools:
             raise ValueError("工作目录不存在")
         self._validate_command(command, directory)
         shell = ["/bin/bash", "--noprofile", "--norc", "-c", command]
+        if self.development and self.git_dir:
+            from backend.runtime.worktree_git import GitView
+
+            with tempfile.TemporaryDirectory(prefix="neko-git-") as tmp:
+                view = await asyncio.to_thread(GitView, self.base, self.git_dir, tmp)
+                if sys.platform == "darwin":
+                    scratch = str(view.root.parent)
+                    argv = await asyncio.to_thread(self._mac_sandbox, scratch, directory)
+                    env = {k: self.env[k] for k in (*TOOL_ROOTS, "PATH", "LANG", "LC_ALL") if k in self.env}
+                    env.update(HOME=scratch, TMPDIR=scratch)
+                else:
+                    argv = await asyncio.to_thread(self._command_sandbox)
+                    for mode, path in (("--ro-bind", view.objects), ("--bind", view.root),
+                                       ("--ro-bind", self.base / ".git")):
+                        argv.extend([mode, str(path), str(path)])
+                    argv.extend(["--chdir", str(directory), "--"])
+                    env = {k: v for k, v in self.env.items() if not k.startswith("GIT_")}
+                result = await self._spawn([*argv, *shell], directory, env | view.env, timeout, cancel_event)
+                if result[0] == 0:
+                    await asyncio.to_thread(view.publish)
+                return result
         if self.development and sys.platform == "darwin":
             with tempfile.TemporaryDirectory(prefix="neko-command-") as tmp:
                 scratch = str(await asyncio.to_thread(Path(tmp).resolve))
@@ -839,7 +867,7 @@ class LocalTools:
         profile = r"""
 (version 1)
 (deny default)
-(allow process-exec process-fork sysctl-read)
+(allow process-exec process-fork sysctl-read network-outbound)
 (allow file-read-metadata)
 (allow file-read* (literal "/") (subpath "/System") (subpath "/bin")
   (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/libexec")
@@ -864,13 +892,8 @@ class LocalTools:
             roots.append(Path(self.env["VOLTA_HOME"]).resolve() / "tools")
         if self.git_dir:
             common = self.git_dir.parent.parent
-            roots.extend([common / "objects", common / "refs", common / "info"])
-            for n, file in enumerate([
-                common, common / "HEAD", common / "packed-refs",
-                self.git_dir, *(self.git_dir / f for f in ("HEAD", "index", "commondir", "gitdir")),
-            ]):
-                argv.extend(["-D", f"GIT{n}={file}"])
-                profile += f'(allow file-read* (literal (param "GIT{n}")))\n'
+            # Only the private scratch admin view is writable.
+            roots.append(common / "objects")
         for n, root in enumerate(roots):
             if root == Path("/") or root == Path.home() or self._is_sensitive(root, root):
                 continue

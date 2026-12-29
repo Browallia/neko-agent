@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
+from base64 import b64decode, b64encode
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
@@ -41,6 +42,8 @@ from backend.runtime import app_mcp, runners
 from backend.runtime.adapters import (
     RuntimeFailure,
     RuntimeTurn,
+    agy_resident,
+    claude_resident,
     codex_resident,
     dsh_acp,
     get_adapter,
@@ -113,10 +116,14 @@ _thread_key = storage.native_thread_key
 
 def clear_native_session(provider: str = "codex") -> None:
     """Invalidate persisted native CLI thread continuity (e.g. on compaction or model switch)."""
-    if provider not in ("codex", "claude", "dsh") and not runtime_registry.is_profile(provider):
+    if provider not in storage.NATIVE_PROVIDERS and not runtime_registry.is_profile(provider):
         return
-    if provider == "dsh":
+    if provider == "agy":
+        agy_resident.retire_main_session()
+    elif provider == "dsh":
         dsh_acp.retire_main_session()
+    elif provider == "claude":
+        claude_resident.retire_main_session()
     elif provider == "codex" or runtime_registry.is_profile(provider):
         codex_resident.retire_main_session()
     try:
@@ -128,13 +135,40 @@ def clear_native_session(provider: str = "codex") -> None:
 # A legacy integer revision is a valid checkpoint. New checkpoints include
 # compact signatures of the components actually delivered to the native thread.
 CallbackSeen = dict[int, int | dict[str, Any]]
+_CALLBACK_SIGNATURES = ("body", "status", "card", "media", "report", "header")
+_NOTICE_SIGNATURES = ("body", "card", "media", "header")
+
+
+def _checkpoint_signatures(state):
+    return _NOTICE_SIGNATURES if state.get("kind") == "notice" else _CALLBACK_SIGNATURES
+
+
+def _pack_cb_state(state):
+    if not isinstance(state, dict):
+        return state
+    fields = _checkpoint_signatures(state)
+    if not all(isinstance(state.get(k), str) and len(state[k]) == 16 for k in fields):
+        return state  # A deferred entry may not have been delivered yet.
+    return {**{k: v for k, v in state.items() if k not in fields},
+            "sig": b64encode(bytes.fromhex("".join(state[k] for k in fields))).decode("ascii")}
+
+
+def _unpack_cb_state(state):
+    if not isinstance(state, dict) or "sig" not in state:
+        return state
+    fields = _checkpoint_signatures(state)
+    signatures = b64decode(state["sig"], validate=True).hex()
+    if len(signatures) != 16 * len(fields):
+        raise ValueError("Invalid callback signatures")
+    return {**{k: v for k, v in state.items() if k != "sig"},
+            **{k: signatures[i * 16:(i + 1) * 16] for i, k in enumerate(fields)}}
 
 
 def _parse_cb_revs(raw: str) -> CallbackSeen:
     if raw:
         try:
             obj = json.loads(raw)
-            return {int(k): v for k, v in obj.items() if type(v) is int or isinstance(v, dict)}
+            return {int(k): _unpack_cb_state(v) for k, v in obj.items() if type(v) is int or isinstance(v, dict)}
         except (ValueError, TypeError, AttributeError):
             pass
     return {}
@@ -179,9 +213,15 @@ def _save_native_session(
         if last_mid is not None:
             patch[_thread_key(provider, "last_mid")] = str(int(last_mid))
         if cb_revs is not None:
-            # Retain only the latest 32 tracked callback revisions to keep settings compact.
-            trimmed = dict(sorted(cb_revs.items())[-32:])
-            patch[_thread_key(provider, "cb_revs")] = json.dumps(trimmed, separators=(",", ":"))
+            # Do not evict unresolved notices just because ordinary callbacks are busy.
+            revisions = sorted(cb_revs.items())
+            trimmed = dict(revisions[-32:])
+            pending = [(mid, state) for mid, state in revisions[:-32]
+                       if isinstance(state, dict) and state.get("kind") == "notice" and state.get("pending")]
+            trimmed.update(pending[-4:])
+            patch[_thread_key(provider, "cb_revs")] = json.dumps(
+                {mid: _pack_cb_state(state) for mid, state in trimmed.items()}, separators=(",", ":"),
+            )
         if context is not None:
             patch.update({_thread_key(provider, field): value for field, value in context.items()})
             patch[_thread_key(provider, "last_active_at")] = datetime.now().astimezone().isoformat()
@@ -217,11 +257,22 @@ def _collect_pending_callbacks(
     try:
         with storage.database() as db:
             rows = [dict(row) for row in db.execute(
-                """SELECT m.id, m.reply, m.quoted_text, m.callback_subtask_id, m.callback_revision,
+                f"""SELECT m.id, m.reply, m.quoted_text, m.callback_subtask_id, m.callback_revision,
                           m.decision, m.created_at, s.report_path
                    FROM messages m LEFT JOIN subtasks s ON s.id=m.callback_subtask_id
-                   WHERE m.callback_subtask_id IS NOT NULL AND m.id < ?
+                   WHERE m.id < ?
                      AND (m.id > ? OR m.id IN (SELECT value FROM json_each(?)))
+                     AND coalesce(m.system_record,0)=0 AND m.morning_briefing IS NULL
+                     AND (m.callback_subtask_id IS NOT NULL OR (
+                         trim(coalesce(m.content,''), char(9,10,11,12,13,32))=''
+                         AND coalesce(m.capture_source,'')!='drop'
+                         AND coalesce(m.steer_status,'done') NOT IN ('queued','running')
+                         AND m.context_kind NOT IN {storage.EXCLUDED_CONTEXT_KINDS}
+                         AND NOT (m.filed=1 AND m.context_kind='filing_receipt')
+                         AND (m.context_kind='system_notice' OR CASE WHEN json_valid(m.decision) THEN
+                             json_type(m.decision,'$.budget_pause')='object'
+                             OR json_type(m.decision,'$.circuit_break')='object' END)
+                     ))
                    ORDER BY m.id DESC LIMIT ?""",
                 (current_mid, last_mid, json.dumps(list(seen_cb_revs)), 32 if baseline_only else -1),
             )]
@@ -237,9 +288,31 @@ def _collect_pending_callbacks(
         old = seen_cb_revs.get(mid, -1)
         is_new = mid > last_mid or (isinstance(old, dict) and old.get("deferred"))
         tid = row["callback_subtask_id"]
-        header = _subtasks.safe_detail(row["quoted_text"]) or f"子任务 #{tid}"
-        raw_reply = _subtasks.safe_detail((row["reply"] or "").replace("\r\n", "\n").strip())
+        raw_reply = _subtasks.safe_detail((row["reply"] or "").replace("\r\n", "\n").strip()) or ""
         image_hint = media.context_lines(callback_media.get(mid, ()))
+        body = raw_reply[:900 if compact else 1200]
+        try:
+            card = json.loads(row["decision"]) if row["decision"] else None
+            card = card if isinstance(card, dict) else None
+        except (ValueError, TypeError):
+            card = None
+        if tid is None:
+            title, hint = storage.system_notice_parts(card)
+            parts = {"body": raw_reply, "card": hint, "media": image_hint, "header": title}
+            state = {"kind": "notice", "pending": int(bool(card and card.get("status") == "pending")),
+                     **{k: context_hash(v) for k, v in parts.items()}}
+            # A merge can change which work is paused without changing the visible counts.
+            if card and isinstance(card.get("budget_pause"), dict):
+                state["card"] = context_hash(hint + json.dumps(card["budget_pause"], sort_keys=True))
+            updated_revs[mid] = state
+            prior = old if isinstance(old, dict) and not is_new else {}
+            if not baseline_only and any(state[k] != prior.get(k) for k in state):
+                label = "更新" if prior else ""
+                text = "\n".join(filter(None, (f"{storage.SYSTEM_NOTICE_PREFIX}{label} · {title}】",
+                                               body, hint, image_hint)))
+                candidates.append((True, mid, tid, text, old))
+            continue
+        header = _subtasks.safe_detail(row["quoted_text"]) or f"子任务 #{tid}"
         report = _subtasks.safe_detail(row["report_path"]) or ""
         meta = row["callback_meta"]
         risk = (meta.get("closeout") or {}).get("risk") or ""
@@ -252,7 +325,6 @@ def _collect_pending_callbacks(
         if risk:
             status_note += f"；风险：{risk}"
         try:
-            card = json.loads(row["decision"]) if row["decision"] else None
             card_hint = _subtasks.safe_detail(format_context_hint(card)) or ""
         except (ValueError, TypeError, KeyError, AttributeError):
             card, card_hint = None, ""
@@ -260,7 +332,6 @@ def _collect_pending_callbacks(
         if (card_hint and card.get("status") == "resolved" and resolution.get("summary")
                 and resolution.get("mode") not in DECISION_CLOSE_MODES):
             card_hint = "用户已确认：" + _subtasks.safe_detail(resolution["summary"])
-        body = raw_reply[:900 if compact else 1200]
         parts = {"body": raw_reply, "status": status_note, "card": card_hint,
                  "media": image_hint, "report": report, "header": header}
         state = {"rev": rev, **{k: context_hash(v) for k, v in parts.items()}}
@@ -295,7 +366,7 @@ def _collect_pending_callbacks(
         candidates.append((abnormal or bool(prior) or bool(card_hint), mid, tid, text, old))
 
     # Defer normal new deliveries on a burst; never hide a failure or a decision.
-    remaining = 3200 if compact else 4800
+    remaining = 2400 if compact else 4800
     deferred = []
     for priority, mid, tid, text, old in sorted(candidates, key=lambda item: (not item[0], item[1])):
         if not priority and len(text) > remaining and callbacks:
@@ -535,7 +606,7 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
         header, scoped, directives,
         ledger_delta,
         _WIKI_HEADING + "\n" + wiki_delta if wiki_delta else "",
-        *(str(item["content"]) for item in callbacks),
+        *dict.fromkeys(str(item["content"]) for item in callbacks),
     ))))
     seen_delta = [wiki_id for wiki_id, line in env.wiki_hits if wiki_id in new_ids and line in wiki_delta]
 
@@ -647,7 +718,9 @@ def _build_mcp_payload(
             # Fallback heuristic when DB watermark is unavailable: trailing callbacks before latest turn.
             inc_tail = [dialogue[-1]]
             for msg in reversed(dialogue[:-1]):
-                if msg.get("role") == "assistant" and str(msg.get("content") or "").startswith(storage.CALLBACK_PREFIX):
+                if msg.get("role") == "assistant" and str(msg.get("content") or "").startswith(
+                    (storage.CALLBACK_PREFIX, storage.SYSTEM_NOTICE_PREFIX)
+                ):
                     inc_tail.append(msg)
                 else:
                     break
@@ -837,18 +910,33 @@ def stream(
         steer_hook = None
         prefix_hash = ""
     is_codex = provider == "codex" or runtime_registry.is_profile(provider)
-    supports_mcp = getattr(adapter, "supports_mcp", False)
+    memory_retry = memory_retry or bool((mcp_turn_ctx or {}).get("memory_delivery_retry"))
+    agy_acp = (provider == "agy" and allow_tools and not memory_retry and mcp_turn_ctx is not None
+               and agy_resident.selected())
+    if provider == "agy" and allow_tools and not agy_acp:
+        # The legacy path doesn't advance an ACP thread. Don't resume across
+        # a gap after a memory retry or a rollback to the legacy path.
+        settings = storage.get_settings()
+        if settings.get(_thread_key("agy", "id")):
+            clear_native_session("agy")
+    supports_mcp = agy_acp or getattr(adapter, "supports_mcp", False)
     use_app_mcp = bool(supports_mcp and mcp_turn_ctx is not None)
     in_turn_session = (session_state or {}).get("session_id", "")
     in_turn_key = (session_state or {}).get("session_key", "")
     retired_session = (session_state or {}).get("retired_session", "")
     base_session_key = f"{provider}|{model}|{effort}|{prefix_hash}|mcp={int(use_app_mcp)}"
+    if provider == "claude" and allow_tools and claude_resident.enabled():
+        base_session_key += "|preferences=" + claude_resident.preferences()
     if runtime_registry.is_profile(provider):
         identity = repr(adapter.web_capability_key()).encode()
         base_session_key += "|profile=" + hashlib.sha256(identity).hexdigest()[:24]
+    full_access = allow_tools and not memory_retry and (web_settings or storage.web_search_settings()).full_access
+    if full_access:
+        base_session_key += "|access=full"
     session_key = base_session_key
-    memory_retry = memory_retry or bool((mcp_turn_ctx or {}).get("memory_delivery_retry"))
-    allow_native_tools = allow_tools and not memory_retry and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
+    allow_native_tools = allow_tools and not memory_retry and (
+        agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)
+    )
 
     active_tools = tools
     full_system = user_payload = ""
@@ -892,7 +980,7 @@ def stream(
             # Same thread identity; this internal round exposes neither web channel.
             backend, web_mcp = "off", False
         if trust_turn_id and not memory_retry and (backend in ("native", "hybrid") or
-                not backend and allow_native_tools and getattr(adapter, "native_web_search", False)):
+                not backend and allow_native_tools and not agy_acp and getattr(adapter, "native_web_search", False)):
             storage.mark_turn_tainted(trust_turn_id, "native:web_available")
         external_mcp_configured = getattr(adapter, "external_mcp_configured", None)
         mcp_snapshot = getattr(adapter, "mcp_snapshot", None) if is_codex else None
@@ -910,7 +998,7 @@ def stream(
         )
         settings = storage.get_settings() if native_prompt is not None else None
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
-        if prefix_hash and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
+        if prefix_hash and (agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
             loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
                 provider, session_key, settings=settings
             )
@@ -1074,11 +1162,14 @@ def stream(
 
     workdir = str(config.router_workspace())
 
+    async def bind_session(sid, resumed):
+        await asyncio.to_thread(storage.bind_native_session_turn, provider, sid, trust_turn_id, resuming=resumed)
+
     async def stream_bound(turn, cancel_event):
-        if turn.session_id and trust_turn_id:
-            await asyncio.to_thread(
-                storage.bind_native_session_turn, provider, turn.session_id, trust_turn_id, resuming=True,
-            )
+        if trust_turn_id and getattr(adapter, "binds_native_session_before_tools", False):
+            turn = replace(turn, on_native_session=bind_session)
+        elif turn.session_id and trust_turn_id:
+            await bind_session(turn.session_id, True)
         async with aclosing(adapter.stream(turn, cancel_event)) as events:
             async for evt in events:
                 if (trust_turn_id and turn.shell_network_enabled and evt.kind == "step"
@@ -1087,6 +1178,8 @@ def stream(
                 if (
                     allow_tools and trust_turn_id and evt.kind == "session"
                     and isinstance(evt.value, str) and evt.value != turn.session_id
+                    and not (agy_acp and evt.meta.get("bound_before_tools"))
+                    and not (provider == "claude" and "resident_reused" in evt.meta)
                 ):
                     # Bind the real ID before allowing more tool events, including
                     # when stream_with_web buffers the public session event.
@@ -1106,15 +1199,15 @@ def stream(
                 model=model or "default",
                 workdir=workdir,
                 effort=effort,
-                sandbox="read-only",
+                sandbox="danger-full-access" if full_access else "read-only",
                 allow_native_tools=allow_native_tools,
                 auxiliary=not allow_tools,
                 web_backend="" if allow_tools else "off",
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
-                idle_timeout=180.0 if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
+                idle_timeout=180.0 if (agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
-                main_session=allow_tools and (provider == "dsh" or is_codex),
+                main_session=allow_tools and (provider == "dsh" or is_codex or (provider in ("agy", "claude") and not memory_retry)),
                 networked_read_only_shell=bool(
                     allow_native_tools and is_codex and not memory_retry
                     and (mcp_turn_ctx or {}).get("turn", {}).get("_non_user_turn") is False
@@ -1198,10 +1291,14 @@ def stream(
                 safety_hook_url = ""
 
         loop = None
-        if provider == "dsh":
+        if provider == "agy" and allow_tools and (agy_acp or agy_resident.has_slot()):
+            loop = agy_resident.main_loop()
+        elif provider == "dsh":
             loop = dsh_acp.main_loop()
         elif is_codex and allow_tools and (codex_resident.enabled() or codex_resident.has_slot()):
             loop = codex_resident.main_loop()
+        elif provider == "claude" and allow_tools and (claude_resident.enabled() or claude_resident.has_slot()):
+            loop = claude_resident.main_loop()
         runtime_events = run_async_stream(factory, event_loop=loop) if loop else run_async_stream(factory)
         for evt, event_session_key, event_cb_revs, snapshots in runtime_events:
             if cancel_token is not None and cancel_token.is_cancelled:
@@ -1247,8 +1344,11 @@ def stream(
                     _, crossed = _collect_pending_callbacks(
                         last_mid=native_last_mid or 0, current_mid=latest, seen_cb_revs={},
                     )
-                    for callback_id in crossed:
-                        next_cb_revs.setdefault(callback_id, -1)
+                    for callback_id, state in crossed.items():
+                        if isinstance(state, dict) and state.get("kind") == "notice":
+                            next_cb_revs.setdefault(callback_id, {**state, "deferred": True})
+                        else:
+                            next_cb_revs.setdefault(callback_id, -1)
                     native_last_mid = latest
                     if native_prompt is None:
                         _save_native_session(
@@ -1287,10 +1387,10 @@ def stream(
                     telemetry.record_event(f"thread_rebuilt_{reason}")
             elif evt.kind == "done":
                 native_done = True
-            elif evt.kind == "meta" and (ready := evt.meta.get("codex_ready")):
+            elif evt.kind == "meta" and (ready := evt.meta.get("runtime_ready") or evt.meta.get("codex_ready")):
                 # The async bridge runs on a different thread/loop; record
                 # here, where the current chat Trace is in scope.
-                telemetry.record_codex_ready(*ready)
+                telemetry.record_runtime_ready(*ready)
             elif evt.kind == "usage":
                 if isinstance(evt.value, int):
                     reported_tokens = evt.value
@@ -1345,7 +1445,7 @@ def stream(
                         last_status = _ACTIVE_STATUS
                         yield {"status": last_status}
                 elif use_app_mcp and not explicit_reply_body and (
-                    phase == "final_answer" or (phase is None and provider in ("claude", "codex", "dsh"))
+                    phase == "final_answer" or (phase is None and provider in ("agy", "claude", "codex", "dsh"))
                 ):
                     # True streaming: in MCP mode text is never JSON tool calls, so forward live.
                     streamed_live = True

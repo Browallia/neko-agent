@@ -21,6 +21,26 @@ def _entry(row, size):
             "content": topics.brief(row["content"], size)}
 
 
+def decision_source(db, mid):
+    # Selection replies need not have reply_to; the validated card stores the reverse link.
+    return db.execute(
+        """SELECT * FROM messages WHERE id<? AND decision IS NOT NULL
+           AND CASE WHEN json_valid(decision) THEN json_extract(decision,'$.resolution.reply_message_id') END=?
+           ORDER BY id DESC LIMIT 1""", (mid, mid),
+    ).fetchone()
+
+
+def continuation_sources(db, mid):
+    # Use the persisted plan relation, not a marker that can appear in ordinary user text.
+    return db.execute(
+        """SELECT DISTINCT m.* FROM continuation_plans p
+           JOIN json_each(CASE WHEN json_valid(p.wait_for_subtask_ids) THEN p.wait_for_subtask_ids ELSE '[]' END) dep
+           JOIN subtasks s ON s.id=dep.value
+           JOIN messages m ON m.id=coalesce(s.anchor_message_id,s.message_id)
+           WHERE p.message_id=? AND m.id<? ORDER BY m.id DESC LIMIT 3""", (mid, mid),
+    )
+
+
 def routing_context(db, turn):
     mid = turn["id"]
     context = {"recent_turns": [], "continuation": []}
@@ -29,25 +49,10 @@ def routing_context(db, turn):
         if row and topics.safe_turn(row):
             context["quote"] = _entry(row, 200)
 
-    # Selection replies need not have reply_to; the validated card stores the reverse link.
-    source = db.execute(
-        """SELECT * FROM messages WHERE id<? AND decision IS NOT NULL
-           AND CASE WHEN json_valid(decision) THEN json_extract(decision,'$.resolution.reply_message_id') END=?
-           ORDER BY id DESC LIMIT 1""", (mid, mid),
-    ).fetchone()
+    source = decision_source(db, mid)
     if source and topics.safe_turn(source):
         context["decision_source"] = _entry(source, 200)
-
-    # Use the persisted plan relation, not a marker that can appear in ordinary user text.
-    for row in db.execute(
-        """SELECT DISTINCT m.* FROM continuation_plans p
-           JOIN json_each(CASE WHEN json_valid(p.wait_for_subtask_ids) THEN p.wait_for_subtask_ids ELSE '[]' END) dep
-           JOIN subtasks s ON s.id=dep.value
-           JOIN messages m ON m.id=coalesce(s.anchor_message_id,s.message_id)
-           WHERE p.message_id=? AND m.id<? ORDER BY m.id DESC LIMIT 3""", (mid, mid),
-    ):
-        if topics.safe_turn(row):
-            context["continuation"].append(_entry(row, 200))
+    context["continuation"] = [_entry(row, 200) for row in continuation_sources(db, mid) if topics.safe_turn(row)]
 
     for row in db.execute(
         """SELECT m.*,t.status AS topic_status FROM messages m LEFT JOIN space_topics t ON t.id=m.topic_id

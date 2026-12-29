@@ -82,6 +82,8 @@ def test_pin_parallel_tasks_and_report_workspace(project):
     )
     assert ok, result
     ids = [first["id"], result["subtask_id"]]
+    # An unrelated branch may advance; the requested main must remain pinned.
+    git(repo, "switch", "-c", "unrelated")
     (repo / "app").write_text("later")
     git(repo, "commit", "-am", "later")
     (repo / "app").write_text("user")
@@ -181,3 +183,74 @@ def test_isolated_sandbox_never_widens(monkeypatch, configured, expected):
     monkeypatch.setattr(config, "CODEX_SANDBOX", configured)
     assert subtasks.runners.subtask_sandbox({"_isolated_checkout": True}) == expected
     assert subtasks.runners.subtask_sandbox({}) == configured
+
+
+def test_changed_requested_branch_blocks_runner_and_delivers_replan(project):
+    repo, calls = project
+    task = subtasks.enqueue(subtasks.Dispatch(prompt="A", workdir=str(repo), task_kind="code"))
+    (repo / "app").write_text("advanced")
+    git(repo, "commit", "-am", "advanced")
+    assert subtasks.claim() is None
+    assert not calls
+    with storage.database() as db:
+        mid = db.execute("SELECT result_message_id FROM subtasks WHERE id=?", (task['id'],)).fetchone()[0]
+        card = storage.fetch_turn(db, mid)['decision']
+        assert card['intent'] == 'replan' and '基线变化' in card['questions'][0]['prompt']
+
+
+def test_same_main_serializes_while_different_repositories_run(project):
+    repo, _ = project
+    other = repo.parent / 'other'
+    git(repo, 'clone', str(repo), str(other))
+    a,b,c = [subtasks.enqueue(subtasks.Dispatch(prompt='test',workdir=str(path),task_kind='code'))
+             for path in (repo,repo,other)]
+    first = subtasks.claim()
+    assert first['id'] == a['id']
+    assert subtasks.claim()['id'] == c['id']
+    assert subtasks.claim() is None
+    asyncio.run(subtasks.execute(first))
+    assert subtasks.claim()['id'] == b['id']
+
+
+def test_git_view_imports_verified_repack(project, tmp_path, monkeypatch):
+    import os
+
+    from backend.runtime import task_workspace, worktree_git
+
+    repo, _ = project
+    binding = task_workspace.prepare(str(repo), 79)
+    path = Path(binding['path'])
+    view = worktree_git.GitView(path, Path(binding['git_dir']), tmp_path)
+    (path/'added').write_text('packed')
+    for args in [('add', 'added'), ('commit', '-m', 'sample'), ('repack', '-ald')]:
+        subprocess.run(['git', *args], cwd=path, env=os.environ | view.env, check=True)
+    with monkeypatch.context() as restricted:
+        restricted.setattr(worktree_git, 'MAX_IMPORT', 2)
+        with pytest.raises(PermissionError):
+            view.publish()
+    pack = next((view.root / "objects/pack").glob("*.pack"))
+    count = int.from_bytes(pack.read_bytes()[8:12], "big")
+    duplicate = pack.with_name("duplicate.pack")
+    duplicate.write_bytes(pack.read_bytes())
+    with monkeypatch.context() as restricted:
+        restricted.setattr(worktree_git, "MAX_OBJECTS", count)
+        with pytest.raises(PermissionError, match="object count"):
+            view.publish()
+        duplicate.unlink()
+        subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"extra loose blob", cwd=path,
+                       env=os.environ | view.env, capture_output=True, check=True)
+        with pytest.raises(PermissionError, match="object count"):
+            view.publish()
+    ref = view.root / view.ref
+    new = ref.read_text().strip()
+    ref.unlink()
+    with pytest.raises(PermissionError):
+        view.publish()
+    packed = view.root / "packed-refs"
+    packed.write_text(f"{new} unrelated {view.ref}\n")
+    with pytest.raises(PermissionError):
+        view.publish()
+    packed.write_text(f"{new} {view.ref}\n")
+    view.publish()
+    assert git(path, 'show', 'HEAD:added') == 'packed'
+    assert git(repo, 'log','-1','--format=%s') == 'initial'

@@ -35,6 +35,7 @@ test("Chinese boot, lazy English, cross-tab updates and independent replies", as
   const composer = b.getByRole("textbox", { name: "消息", exact: true });
   await composer.fill("保存 drafts {0}");
   await a.locator(".sidebar-settings").click();
+  await a.locator("#settings-languages > summary").click();
   const picker = a.locator(".language-picker");
   await picker.getByText("界面语言").waitFor();
   assert.deepEqual(chunks, []);

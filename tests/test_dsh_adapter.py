@@ -84,6 +84,13 @@ def test_readonly_patch_blocks_native_writes_and_shell(monkeypatch, tmp_path):
     assert by_id["tool-subagent"]["disabled"] is True
     assert by_id["session-persistence-jsonl"]["config"]["root"].startswith(str(tmp_path / "read-only"))
     assert "danger-full-access" not in json.dumps(rows)
+    full = _turn(sandbox="danger-full-access", allow_native_tools=True)
+    assert not dsh_config.readonly(full)
+    assert dsh_config.env(full)["DSH_PERMISSION_MODE"] == full.sandbox
+    policy = {row.get("id"): row for row in dsh_config.patch(full, "headless")}
+    assert policy["sandbox-policy"]["config"]["mode"] == full.sandbox
+    assert policy["permission"]["config"]["defaultPreset"] == full.sandbox
+    assert dsh_config.readonly(_turn(sandbox="danger-full-access", allow_native_tools=False))
     no_native = dsh_config.patch(_turn(sandbox="workspace-write", allow_native_tools=False, app_mcp_context="/tmp/context"), "headless")
     assert next(row for row in no_native if row.get("id") == "sandbox-policy")["config"]["mode"] == "read-only"
     assert not any(row.get("insert") for row in no_native)
@@ -553,6 +560,7 @@ def test_key_unbind_retires_acp_connection(monkeypatch, tmp_path):
 
     retired = []
     monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path / "checkout")
     monkeypatch.setattr(config, "read_secrets", lambda: {providers.KEY: "old-key"})
     monkeypatch.setattr(config, "activate_deepseek", lambda value: setattr(config, "DEEPSEEK_API_KEY", value))
     monkeypatch.setattr(providers.quotas, "invalidate", lambda: None)
@@ -563,10 +571,12 @@ def test_key_unbind_retires_acp_connection(monkeypatch, tmp_path):
 
 def test_aux_dsh_uses_isolated_workdir_and_replace_text(monkeypatch):
     class Adapter:
+        supports_auxiliary_cli = True
+
         async def stream(self, turn, cancel):
             assert turn.workdir != "/"
             assert await asyncio.to_thread(Path(turn.workdir).is_dir)
-            assert turn.sandbox == "read-only" and not turn.allow_native_tools
+            assert turn.sandbox == "read-only" and not turn.allow_native_tools and turn.isolated_auxiliary
             assert "user" in turn.user_text
             yield RuntimeEvent("delta", "draft")
             yield RuntimeEvent("replace_text", "final")
@@ -675,8 +685,7 @@ def test_main_connection_idle_expiry_and_shutdown(monkeypatch):
         monkeypatch.setattr(dsh_acp.dsh_config, "binary", lambda: "dsh")
         monkeypatch.setattr(dsh_acp, "Connection", FakeConnection)
         monkeypatch.setattr(dsh_acp, "IDLE_SECONDS", 0.01)
-        dsh_acp.bind_main_loop()
-        pool = dsh_acp._main_connection
+        pool = dsh_acp.bind_main_loop()
         async with pool.lease(_turn(main_session=True), None):
             pass
         await asyncio.wait_for(closed.wait(), 1)

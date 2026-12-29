@@ -1,10 +1,14 @@
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
 import tempfile
+import time
+from collections.abc import Callable
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import date
 from pathlib import Path
 
@@ -55,9 +59,10 @@ PROFILE_HEADING = "# 个人画像"
 BEHAVIOR_HEADING = "# 交互行为规则"
 LEGACY_CHAT_DOMAIN = "仅聊天"
 CALLBACK_PREFIX = "【后台子任务回传"
+SYSTEM_NOTICE_PREFIX = "【系统通知"
 SUMMARY_HEADING = "## Conversation summary"
 
-NATIVE_PROVIDERS = ("codex", "claude", "dsh")
+NATIVE_PROVIDERS = ("codex", "claude", "dsh", "agy")
 NATIVE_SESSION_FIELDS = (
     "id", "key", "last_mid", "cb_revs", "ledger_hash", "seen_wikis", "last_active_at", "scope",
     "behavior_hash", "skills_hash",
@@ -81,6 +86,7 @@ CONTEXT_TURN_FILTER = f"""
     AND NOT (filed=1 AND context_kind='filing_receipt')
 """
 
+RETIRED_CHAT_SETTING = "chat_coalesce_window_ms"
 DEFAULT_SETTINGS = {
     **i18n.DEFAULT_SETTINGS,
     "default_subtask_provider": "auto",
@@ -94,11 +100,10 @@ DEFAULT_SETTINGS = {
     "codex_effort": "",
     "codex_effort_model": "",
     "post_subtask_review": "auto",
-    "context_rotate_max_tokens": "160000",
+    "context_rotate_max_tokens": "",
     "main_context_trace_floor": "0",
     "main_context_epoch": "0",
     "context_idle_rotate_hours": "4",
-    "chat_coalesce_window_ms": "0",
     **{
         f"{provider}_main_thread_{field}": ""
         for provider in NATIVE_PROVIDERS for field in NATIVE_SESSION_FIELDS
@@ -120,6 +125,12 @@ class Connection(sqlite3.Connection):
     wiki_exports: list[tuple[str, str]]
     preference_paths: dict[Path, str | None]
 
+    _after_commit: list[Callable[[], None]]
+
+    def after_commit(self, callback: Callable[[], None]):
+        """Queue best-effort work for successful exit from database()."""
+        self._after_commit.append(callback)
+
     def notify(self, kind: str, subject: int | None = None):
         self.notifications.add((kind, subject))
 
@@ -135,6 +146,9 @@ class Connection(sqlite3.Connection):
             return
         state = message_state(mid, card)
         if state["status"] != "pending" or row["filed"]:
+            from backend.safety.broker import get_approval_broker
+
+            get_approval_broker().revoke_message(self, mid)
             self.notify("briefing")
         self.decision_notifications[mid] = {
             **state,
@@ -146,8 +160,40 @@ class Connection(sqlite3.Connection):
         self.domain_notifications.append((event, data))
 
 
+def begin_scheduler_write(db):
+    """Retry only lock acquisition, never replay side effects or a partial claim."""
+    previous = db.execute("PRAGMA busy_timeout").fetchone()[0]
+    db.execute("PRAGMA busy_timeout=400")
+    try:
+        for attempt in range(5):
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                if attempt:
+                    telemetry.record_event("sqlite_scheduler_busy", db)
+                return True
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                logger.warning("sqlite_scheduler_busy attempt=%d", attempt + 1)
+                if attempt < 4:
+                    time.sleep(random.uniform(0.04, 0.08) * 2**attempt)
+        return False
+    finally:
+        db.execute(f"PRAGMA busy_timeout={previous}")
+
+
+stage_deadline = ContextVar("stage_deadline", default=None)
+
+
+def check_stage_deadline():
+    deadline = stage_deadline.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError
+
+
 @contextmanager
 def database():
+    check_stage_deadline()
     with closing(sqlite3.connect(ROOT / "agent.sqlite3", timeout=15, factory=Connection)) as db:
         db.notifications = set()
         db.decision_notifications = {}
@@ -157,10 +203,12 @@ def database():
         db.wiki_raw_paths = []
         db.wiki_exports = []
         db.preference_paths = {}
+        db._after_commit = []
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
             yield db
+            check_stage_deadline()
             db.commit()
         except BaseException:
             # Keep the SQLite writer lock while removing originals created by this transaction.
@@ -195,8 +243,7 @@ def database():
             from backend.knowledge import wiki
 
             try:
-                db.execute("BEGIN IMMEDIATE")
-                wiki.publish_mirror(db, db.wiki_exports)
+                wiki.reconcile_mirror(db, db.wiki_exports)
             except Exception:
                 logger.exception("Wiki 数据已提交，Markdown 镜像发布失败，下次导出将重建镜像")
             finally:
@@ -212,6 +259,11 @@ def database():
             events.publish(*briefing)
         for event, data in db.domain_notifications:
             events.emit_domain_event(event, data)
+        for callback in db._after_commit:
+            try:
+                callback()
+            except Exception:
+                logger.exception("Post-commit callback failed")
 
 @contextmanager
 def readonly_database(root=None, *, timeout=0.05, immutable=False):
@@ -348,18 +400,23 @@ def _migrate_continuation_budget_state(db):
     definition = db.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='continuation_plans'"
     ).fetchone()[0]
-    if "'paused_budget'" in definition:
+    # The old text-only constraint rejects the same instruction on distinct
+    # resources/bases. Under BEGIN IMMEDIATE the v5 chain key replaces it.
+    legacy = r"(?i),\s*UNIQUE\s*\(\s*source_message_id,\s*wait_for_subtask_ids,\s*trigger_mode,\s*next_instruction\s*\)"
+    definition, removed = re.subn(legacy, "", definition)
+    if "'paused_budget'" in definition and not removed:
         return
     indexes = db.execute(
         "SELECT sql FROM sqlite_master WHERE tbl_name='continuation_plans' AND type='index' AND sql IS NOT NULL"
     ).fetchall()
     definition = "CREATE TABLE continuation_plans_new(" + definition.partition("(")[2]
-    definition = re.sub(
-        r"(?i)(CHECK\s*\(\s*status\s+IN\s*\()",
-        r"\1'paused_budget',",
-        definition,
-        count=1,
-    )
+    if "'paused_budget'" not in definition:
+        definition = re.sub(
+            r"(?i)(CHECK\s*\(\s*status\s+IN\s*\()",
+            r"\1'paused_budget',",
+            definition,
+            count=1,
+        )
     db.execute(definition)
     db.execute("INSERT INTO continuation_plans_new SELECT * FROM continuation_plans")
     db.execute("DROP TABLE continuation_plans")
@@ -527,6 +584,67 @@ def _backfill_context_kinds(db):
     ))
 
 
+def _migrate_approval_levels(db):
+    sql = db.execute("SELECT sql FROM sqlite_master WHERE name='approvals'").fetchone()[0]
+    if "'L1'" in sql:
+        return
+    indexes = db.execute("""SELECT sql FROM sqlite_master WHERE tbl_name='approvals'
+                            AND type IN ('index','trigger') AND sql IS NOT NULL""").fetchall()
+    # Keep FK enforcement on: DROP cascades to tokens, so restore them in this transaction.
+    db.execute("CREATE TEMP TABLE saved_actions AS SELECT * FROM action_tokens")
+    definition = re.sub(r"(?i)risk_level\s+IN\s*\(", "risk_level IN ('L1',", sql.partition("(")[2], count=1)
+    db.execute("CREATE TABLE approvals_new(" + definition)
+    db.execute("INSERT INTO approvals_new SELECT * FROM approvals")
+    db.execute("""UPDATE approvals_new SET risk_level='L1' WHERE risk_level='L2'
+                  AND CASE WHEN json_valid(impact_scope) THEN json_extract(impact_scope,'$.confirmation')='L1' END""")
+    db.execute("DROP TABLE approvals")
+    db.execute("ALTER TABLE approvals_new RENAME TO approvals")
+    db.execute("INSERT INTO action_tokens SELECT * FROM saved_actions")
+    db.execute("DROP TABLE saved_actions")
+    for (statement,) in indexes:
+        db.execute(statement)
+
+
+def _init_dag(db):
+    # Keep legacy rows unbound; no rewriting of message history or task prompts.
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuation_chain ON continuation_plans(chain_key)")
+    db.execute("""CREATE TABLE IF NOT EXISTS plan_edges(
+        plan_id INTEGER NOT NULL, upstream_node_id TEXT NOT NULL, downstream_node_id TEXT NOT NULL,
+        policy TEXT NOT NULL, PRIMARY KEY(plan_id,upstream_node_id,downstream_node_id))""")
+    db.execute("CREATE INDEX IF NOT EXISTS plan_downstream ON plan_edges(downstream_node_id)")
+    db.execute("""CREATE TABLE IF NOT EXISTS delivery_outbox(
+        id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+        terminal_revision INTEGER NOT NULL, kind TEXT NOT NULL, dedupe_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'pending', message_id INTEGER, created_at TEXT NOT NULL,
+        emitted_at TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS resource_locks(
+        resource_key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER)""")
+    db.execute("CREATE INDEX IF NOT EXISTS resource_owner ON resource_locks(owner)")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS forget_task_receipts AFTER DELETE ON subtasks
+        BEGIN DELETE FROM delivery_outbox WHERE task_id=OLD.id;
+        DELETE FROM plan_edges WHERE downstream_node_id='task:' || OLD.id; END""")
+    db.execute("""CREATE TABLE IF NOT EXISTS approved_changes(
+        proposal_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, expires_at INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS message_revisions(
+        revision INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL)""")
+    for kind in ("INSERT", "UPDATE"):
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS revision_{kind} AFTER {kind} ON messages
+            BEGIN INSERT INTO message_revisions(message_id) VALUES (NEW.id);
+            DELETE FROM message_revisions WHERE revision<=last_insert_rowid()-2048; END""")
+    db.execute("DROP TRIGGER IF EXISTS unlock_chat")
+    for table, prefix, condition in (
+        ("messages", "chat", "NEW.steer_status IN ('done','merged')"),
+        ("subtasks", "task", "NEW.status NOT IN ('running','waiting_approval')"),
+        ("continuation_plans", "wake", "NEW.status!='triggered' OR NEW.completed_at IS NOT NULL"),
+    ):
+        column = "steer_status" if table == "messages" else "status"
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS unlock_{prefix} AFTER UPDATE ON {table}
+            WHEN ({condition}) AND (OLD.{column} IS NOT NEW.{column} OR '{prefix}'='wake')
+            BEGIN DELETE FROM resource_locks WHERE owner='{prefix}:' || NEW.id; END""")
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS drop_lock_{prefix} AFTER DELETE ON {table}
+            BEGIN DELETE FROM resource_locks WHERE owner='{prefix}:' || OLD.id; END""")
+
+
 def init():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     for folder in ("topics", "archive", "dreams", "raw", "wiki"):
@@ -550,6 +668,8 @@ def init():
         CREATE TABLE IF NOT EXISTS plugins(
             id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0,
             approved_digest TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS plugin_grants(
+            id TEXT PRIMARY KEY REFERENCES plugins(id) ON DELETE CASCADE, surface TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS plugin_delivery_log(
             plugin_id TEXT NOT NULL, channel_id TEXT NOT NULL, dedup_key TEXT NOT NULL,
             state TEXT NOT NULL, stamp REAL NOT NULL,
@@ -662,8 +782,7 @@ def init():
           no_progress_streak INTEGER NOT NULL DEFAULT 0,
           progress_snapshot TEXT,
           halt_reason TEXT,
-          budget_checkpoint TEXT,
-          UNIQUE(source_message_id,wait_for_subtask_ids,trigger_mode,next_instruction)
+          budget_checkpoint TEXT
         );
         CREATE INDEX IF NOT EXISTS continuation_plans_status
           ON continuation_plans(status,completed_at,id);
@@ -711,6 +830,11 @@ def init():
           keywords TEXT DEFAULT '',sort_order INTEGER DEFAULT 0,archived INTEGER DEFAULT 0,
           builtin INTEGER DEFAULT 0,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS space_redirects(source TEXT PRIMARY KEY,target TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wiki_mirror_revisions(
+          revision INTEGER PRIMARY KEY, git_sha TEXT, state TEXT NOT NULL DEFAULT 'pending',
+          created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wiki_mirror_deletes(
+          space_slug TEXT NOT NULL, slug TEXT NOT NULL, PRIMARY KEY(space_slug,slug));
         CREATE TABLE IF NOT EXISTS wiki_pages(
           id INTEGER PRIMARY KEY AUTOINCREMENT,space_slug TEXT REFERENCES spaces(slug),slug TEXT,
           title TEXT,summary TEXT,conclusions TEXT,discipline_rule TEXT DEFAULT '',
@@ -719,6 +843,10 @@ def init():
           source TEXT NOT NULL DEFAULT 'manual',
           pinned INTEGER NOT NULL DEFAULT 0,
           UNIQUE(space_slug,slug));
+        CREATE TABLE IF NOT EXISTS wiki_guardian_state(
+          page_id INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+          fingerprint TEXT NOT NULL, shown_at INTEGER, confirmed_at INTEGER,
+          PRIMARY KEY(page_id,fingerprint));
         CREATE TABLE IF NOT EXISTS decision_echoes(
           id INTEGER PRIMARY KEY AUTOINCREMENT,message_id INTEGER REFERENCES messages(id),
           space_slug TEXT DEFAULT 'daily' REFERENCES spaces(slug),
@@ -779,7 +907,7 @@ def init():
           subtask_id INTEGER REFERENCES subtasks(id) ON DELETE SET NULL,
           subtask_attempt INTEGER,
           adapter TEXT NOT NULL,
-          risk_level TEXT NOT NULL CHECK(risk_level IN ('L2','L3')),
+          risk_level TEXT NOT NULL CHECK(risk_level IN ('L1','L2','L3')),
           category TEXT NOT NULL,
           tool_name TEXT NOT NULL,
           action_summary TEXT NOT NULL,
@@ -798,6 +926,17 @@ def init():
           resolved_at TEXT,
           consumed_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS action_tokens(
+          token_id TEXT PRIMARY KEY REFERENCES approvals(id) ON DELETE CASCADE,
+          nonce TEXT, action TEXT NOT NULL, canonical_resource TEXT NOT NULL,
+          scope TEXT NOT NULL CHECK(scope IN ('main','worker','plugin')), attempt INTEGER,
+          payload_sha256 TEXT NOT NULL, expiry REAL NOT NULL, max_uses INTEGER DEFAULT 1 CHECK(max_uses=1),
+          state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','active','in_flight','used','revoked'))
+        );
+        CREATE TRIGGER IF NOT EXISTS revoke_action AFTER UPDATE OF status ON approvals
+        WHEN NEW.status IN ('cancelled','denied','expired') BEGIN
+          UPDATE action_tokens SET state='revoked',nonce=NULL WHERE token_id=NEW.id AND state!='used';
+        END;
         CREATE INDEX IF NOT EXISTS approvals_status_idx ON approvals(status, created_at DESC);
         CREATE INDEX IF NOT EXISTS approvals_subtask_idx ON approvals(subtask_id, status);
         CREATE INDEX IF NOT EXISTS approvals_message_idx ON approvals(message_id, status);
@@ -943,6 +1082,8 @@ def init():
                 )
             """)
         for name, definition in {
+            "chain_key": "TEXT", "root_plan_id": "INTEGER", "resource_key": "TEXT",
+            "desired_base_sha": "TEXT", "superseded_by": "INTEGER", "cancelled_at": "TEXT",
             "no_progress_streak": "INTEGER NOT NULL DEFAULT 0",
             "progress_snapshot": "TEXT",
             "halt_reason": "TEXT",
@@ -960,6 +1101,7 @@ def init():
             " WHERE wait_for_event IS NOT NULL"
         )
 
+        _migrate_approval_levels(db)
         approval_cols = {r["name"] for r in db.execute("PRAGMA table_info(approvals)")}
         for name, definition in {
             "version": "INTEGER NOT NULL DEFAULT 1",
@@ -996,6 +1138,7 @@ def init():
             "ui_cards": "TEXT",
             "mentions_json": "TEXT",
             "memory_refs": "TEXT",
+            "turn_outcome": "TEXT CHECK(turn_outcome IN ('answered','needs_decision','dispatched','blocked'))",
             "steer_status": "TEXT",
             "merged_into_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
         }.items():
@@ -1083,14 +1226,21 @@ def init():
             "result_message_id": "INTEGER REFERENCES messages(id)",
             "last_activity_at": "TEXT",
             "native_session_id": "TEXT",
+            "fresh_session": "INTEGER NOT NULL DEFAULT 0",
+            "resume_from_subtask_id": "INTEGER",
+            "workspace_owner_id": "INTEGER",
             "retry_context": "TEXT",
             "depends_on_json": "TEXT",
             "on_dep_fail": "TEXT NOT NULL DEFAULT 'fail'",
             "dependency_mode": "TEXT NOT NULL DEFAULT 'queue'",
+            "plan_id": "INTEGER", "node_key": "TEXT", "resource_key": "TEXT", "base_sha": "TEXT",
+            "recovery_mode": "TEXT",
             "pipeline_key": "TEXT",
         }.items():
             if name not in sub_cols:
                 db.execute(f"ALTER TABLE subtasks ADD COLUMN {name} {definition}")
+        db.execute("""CREATE INDEX IF NOT EXISTS subtask_native_session
+                      ON subtasks(target_provider,native_session_id) WHERE native_session_id IS NOT NULL""")
         db.execute("CREATE INDEX IF NOT EXISTS subtask_by_anchor ON subtasks(anchor_message_id,id)")
         if db.execute("PRAGMA user_version").fetchone()[0] < 3:
             _backfill_context_kinds(db)
@@ -1191,6 +1341,9 @@ def init():
         wiki_engine.ensure_schema(db)
         _ensure_message_search(db)
         embeddings.ensure_schema(db)
+        from backend.knowledge import job_runs
+
+        job_runs.ensure_schema(db)
         telemetry.ensure_schema(db)
         memory_review.ensure_schema(db)
         if "source_message_id" not in {r[1] for r in db.execute("PRAGMA table_info(friction_signals)")}:
@@ -1219,6 +1372,7 @@ def init():
         db.execute("""DELETE FROM owned_outbox
                     WHERE status IN ('done','failed','archived','expired','absorbed','cancelled')
                       AND julianday(updated_at)<julianday('now','-30 days')""")
+        _init_dag(db)
         db.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
 
 
@@ -1363,7 +1517,8 @@ def get_settings(db=None):
         rows = {
             r["key"]: r["value"]
             for r in conn.execute(
-                "SELECT key,value FROM settings WHERE key!=? AND key NOT GLOB 'internal:topic-backfill:*'", (MORNING_MANUAL_DAY_KEY,)
+                "SELECT key,value FROM settings WHERE key NOT IN (?, ?) AND key NOT GLOB 'internal:topic-backfill:*'",
+                (MORNING_MANUAL_DAY_KEY, RETIRED_CHAT_SETTING),
             )
         }
         settings = {**DEFAULT_SETTINGS, **web_search_config.configured_defaults(), **rows}
@@ -1475,7 +1630,7 @@ def _hydrate_callbacks(db, turns):
 
 def _hydrate_continuations(db, turns, placeholders, ids):
     plans = db.execute(
-        f"""SELECT id,message_id,wait_for_subtask_ids,trigger_mode,hop_count,max_hops,status,completed_at,
+        f"""SELECT id,root_plan_id,message_id,wait_for_subtask_ids,trigger_mode,hop_count,max_hops,status,completed_at,
                    dependency_context,no_progress_streak,halt_reason,wait_for_event
             FROM continuation_plans WHERE message_id IN ({placeholders})""",
         ids,
@@ -1506,6 +1661,7 @@ def _hydrate_continuations(db, turns, placeholders, ids):
             for item in continuations.delivery_items(plan):
                 plan_items[item["id"]] = item
             turn["continuation_meta"] = {
+                "root_plan_id": plan["root_plan_id"] or plan["id"],
                 "plan_id": plan["id"], "trigger_mode": plan["trigger_mode"],
                 "hop_count": plan["hop_count"], "max_hops": plan["max_hops"],
                 "status": plan["status"], "completed_at": plan["completed_at"],
@@ -1524,6 +1680,7 @@ def _hydrate_continuations(db, turns, placeholders, ids):
 def hydrate_turns(db, rows):
     from backend.core import attention
     from backend.knowledge.mentions import stored_refs
+    from backend.runtime import pipeline
 
     turns = [dict(r) for r in rows]
     if not turns:
@@ -1538,6 +1695,7 @@ def hydrate_turns(db, rows):
     _hydrate_callbacks(db, turns)
     placeholders = ",".join("?" for _ in ids)
     _hydrate_continuations(db, turns, placeholders, ids)
+    pipeline.hydrate(db, turns)
     attachments_by_msg: dict[int, list[dict]] = {}
     for row in db.execute(
         f"SELECT message_id,id,name,mime FROM attachments WHERE message_id IN ({placeholders}) ORDER BY id",
@@ -1763,6 +1921,13 @@ def hydrate_turns(db, rows):
         t.update(attachment=first.get("name"), mime=first.get("mime"), attachments=attachments)
         if t.get("callback_subtask_id") and t.get("report_path") == "":
             t["report_path"] = None
+        elif not t.get("callback_subtask_id") and t.get("report_path") and t.get("reply"):
+            from backend.agent.reply_sanitizer import (
+                CHAT_REPORT_PREVIEW_LIMIT,
+                summarize_main_reply,
+            )
+
+            t["reply_preview"] = summarize_main_reply(t["reply"], limit=CHAT_REPORT_PREVIEW_LIMIT)
         if t.get("guardian"):
             t["guardian"] = json.loads(t["guardian"])
         if t.get("topic"):
@@ -1920,6 +2085,30 @@ def _relevant_profile(text: str, budget: int) -> str:
     return "\n".join(part for _, part in sorted(selected))
 
 
+def system_notice_parts(card):
+    """Return a redacted title and compact decision state for both context paths."""
+    from backend.agent.decisions import DECISION_CLOSE_MODES, format_context_hint
+
+    card = card if isinstance(card, dict) else {}
+    title = card.get("title")
+    title = redact_secrets(title.strip()) if isinstance(title, str) else ""
+    try:
+        hint = format_context_hint(card)
+        resolution = card.get("resolution") or {}
+        if (card.get("status") == "resolved" and resolution.get("summary")
+                and resolution.get("mode") not in DECISION_CLOSE_MODES):
+            hint = "用户已确认：" + resolution["summary"]
+        pause = card.get("budget_pause")
+        if card.get("status") == "pending" and isinstance(pause, dict):
+            tasks = len(pause.get("paused_subtask_ids") or [])
+            plans = len(pause.get("paused_plan_ids") or [])
+            if tasks or plans:
+                hint += f"\n等待确认：{tasks} 项子任务、{plans} 条自动续跑。"
+    except (ValueError, TypeError, KeyError, AttributeError):
+        hint = ""
+    return title or "系统通知", redact_secrets(hint)
+
+
 def context_messages(
     db,
     system,
@@ -1952,7 +2141,7 @@ def context_messages(
     ).fetchone()
 
     history_sql = f"""SELECT id, content, reply, quoted_role, quoted_text,
-                             callback_subtask_id, decision, mentions_json,
+                             callback_subtask_id, decision, mentions_json, context_kind,
                              (SELECT report_path FROM subtasks WHERE id=callback_subtask_id) AS report_path
                       FROM messages
                       WHERE id > ? AND id < ? AND merged_into_id IS NOT ?
@@ -2044,36 +2233,44 @@ def context_messages(
     messages = [{"role": "system", "content": system}]
     # Native bootstrap budgets whole turns instead of pre-slicing each message.
     turn_limit = max_turn_chars if cold_background is None else None
+    full_callbacks = {row["id"] for row in recent[:4] if row["callback_subtask_id"]}
     for row in reversed(recent):
         raw_content = (row["content"] or "").strip()
         raw_reply = (row["reply"] or "").strip()
         raw_dec_str = row["decision"]
-        is_circuit_break = False
+        decision = None
         dec_hint = ""
         if raw_dec_str:
             try:
                 decision = json.loads(raw_dec_str)
                 dec_hint = format_context_hint(decision)
-                is_circuit_break = isinstance(decision, dict) and bool(decision.get("circuit_break"))
-            except (json.JSONDecodeError, TypeError):
+            except (ValueError, TypeError, KeyError, AttributeError):
                 dec_hint = ""
         raw_content = redact_secrets(raw_content)
         raw_reply = redact_secrets(raw_reply)
         dec_hint = redact_secrets(dec_hint)
         image_hint = media.context_lines(recent_media.get(row["id"], ()))
         quoted = redact_secrets(row["quoted_text"] or "")
-        if not raw_content and is_circuit_break:
+        is_system_notice = row["context_kind"] == "system_notice" or (
+            isinstance(decision, dict) and any(isinstance(decision.get(key), dict)
+                                               for key in ("budget_pause", "circuit_break"))
+        )
+        if not raw_content and row["callback_subtask_id"] is None and is_system_notice:
             # Keep the user's resolution even when a long delivery digest is clipped.
-            hint = dec_hint[:max_turn_chars]
+            title, hint = system_notice_parts(decision)
+            header = f"{SYSTEM_NOTICE_PREFIX} · {title}】"
+            hint = hint[:max_turn_chars]
             body = raw_reply[:max(0, max_turn_chars - len(hint) - 1)]
-            messages.append({"role": "assistant", "content": "\n".join(filter(None, (body, hint, image_hint)))})
+            messages.append({"role": "assistant", "content": "\n".join(filter(None, (header, body, hint, image_hint)))})
             continue
         if not raw_content and row["callback_subtask_id"]:
             # Subtask delivery callback turn
             if raw_reply or image_hint:
                 callback_limit = min(900, max_turn_chars) if cold_background is not None else max_turn_chars
-                pointer = f"报告：{redact_secrets(row['report_path'])}" if cold_background is not None and row["report_path"] else ""
-                body = "\n".join(filter(None, (raw_reply[:callback_limit], pointer, image_hint)))
+                if row["id"] not in full_callbacks and not dec_hint:
+                    callback_limit = min(callback_limit, 160)
+                pointer = f"报告：{redact_secrets(row['report_path'])}" if row["report_path"] else ""
+                body = "\n".join(filter(None, (raw_reply[:callback_limit], pointer, dec_hint, image_hint)))
                 header = quoted or f"子任务 #{row['callback_subtask_id']}"
                 messages.append(
                     {

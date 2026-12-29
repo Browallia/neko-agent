@@ -148,6 +148,7 @@ class DshAdapter:
     supports_mcp = True
     native_web_search = False
     probe_health = staticmethod(dsh_config.probe_health)
+    supports_auxiliary_cli = True
 
     def is_configured(self) -> bool:
         # Routing is synchronous and hot. The full probe runs when a turn starts
@@ -163,7 +164,7 @@ class DshAdapter:
         worker_profile = dsh_config.dsh_catalog.options().get(
             "worker_profile", "headless"
         )
-        use_acp = turn.main_session or worker_profile == "acp"
+        use_acp = not turn.isolated_auxiliary and (turn.main_session or worker_profile == "acp")
         current = turn
         async with turn.timeout_context():
             while True:
@@ -201,7 +202,7 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
     control = turn.control
     sid, prompt = turn.session_id, turn.user_text
     message_id = control.initial_message_id if control else None
-    mode = "read-only" if dsh_config.readonly(turn) else "workspace-write"
+    mode = dsh_config.permission_mode(turn)
     total_tokens = 0
     steered_restart = False
     with dsh_config.temporary_patch(dsh_config.patch(turn, "headless")) as path:

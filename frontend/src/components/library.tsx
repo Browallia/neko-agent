@@ -194,27 +194,31 @@ export function BriefingDetails({
   );
 }
 
-export function GuardianBanner({
-  turn,
-  visit,
-}: {
-  turn: Turn;
-  visit: Visit;
-}) {
+export function GuardianBanner({ turn, visit, request }: Actions & { turn: Turn }) {
+  const [pending, setPending] = useState(false);
+  const [dismissed, setDismissed] = useState<string>();
   const guard = turn.guardian;
   if (!guard) return null;
-  const wikiPage = guard.wiki_page_id;
-  return wikiPage ? (
-    <button
-      title={guard.title}
-      className="guard"
-      onClick={() => visit({ wikiPage })}
-    >
+  const { wiki_page_id: wikiPage, fingerprint } = guard;
+  if (!wikiPage) return <div className="guard">{guard.message}</div>;
+  // Old, unversioned reminders must never resolve a newer conflict.
+  if (!fingerprint || dismissed === `${wikiPage}:${fingerprint}`) return null;
+  return <div className="guard guard-wiki">
+    <button type="button" title={guard.title} onClick={() => visit({ wikiPage })}>
       {guard.message} ↗
     </button>
-  ) : (
-    <div className="guard">{guard.message}</div>
-  );
+    <button type="button" disabled={pending} onClick={async () => {
+      setPending(true);
+      try {
+        const saved = await request(`wiki/${wikiPage}/resolve-conflict`, "POST", {
+          fingerprint, ...(guard.kind === "rule" && { mute_rule: true }),
+        });
+        if (saved) setDismissed(`${wikiPage}:${fingerprint}`);
+      } finally {
+        setPending(false);
+      }
+    }}>{guard.kind === "rule" ? tr("不再提醒") : tr("已核对")}</button>
+  </div>;
 }
 
 export function TurnToolbar({
@@ -261,7 +265,7 @@ export function TurnToolbar({
 
   return (
     <>
-      {role === "assistant" && <GuardianBanner turn={turn} visit={visit} />}
+      {role === "assistant" && <GuardianBanner turn={turn} visit={visit} request={request} />}
       <div className="turn-toolbar">
         {leftSlot}
         <div className="actions turn-actions">

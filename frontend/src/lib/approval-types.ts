@@ -30,7 +30,7 @@ export type ApprovalItem = {
   subtask_id?: number | null;
   subtask_attempt?: number | null;
   adapter: string;
-  risk_level: "L2" | "L3";
+  risk_level: "L1" | "L2" | "L3";
   category: string;
   tool_name: string;
   action_summary: string;

@@ -304,7 +304,7 @@ def test_p0_07_real_incident_execute_pipeline_review_queue_execute(harness, monk
 @pytest.mark.parametrize("upstream_mode", ["review", "design"])
 @pytest.mark.parametrize("outcome", ["done", "failed", "blocked", "waiting_auth"])
 @pytest.mark.parametrize("with_plan", [False, True])
-def test_p0_07_gate_modes_reject_pipeline_suppression(harness, upstream_mode, outcome, with_plan):
+def test_p0_07_only_completed_gates_defer_to_pipeline(harness, upstream_mode, outcome, with_plan):
     parent = harness.dispatch(task_mode=upstream_mode)
     child = harness.dispatch(depends_on=[parent], dependency_mode="pipeline", on_dep_fail="continue")
     plan = harness.plan(parent) if with_plan else None
@@ -315,12 +315,16 @@ def test_p0_07_gate_modes_reject_pipeline_suppression(harness, upstream_mode, ou
         text = "等待用户授权" if outcome == "waiting_auth" else closeout_text(outcome)
         harness.finish(parent, 1, "done", text, auto_fallback=False)
     assert subtasks.delivery_status(harness.row(parent)) == outcome
-    harness.check.gate_not_deferred_by_downstream(parent)
+    if outcome == "done":
+        assert metadata(harness.row(parent))["delivery_deferred_by_downstream"] == [child]
+        assert not harness.callbacks(parent)
+    else:
+        harness.check.gate_not_deferred_by_downstream(parent)
     taken_over = with_plan and outcome in ("done", "failed")
     if taken_over:
         assert metadata(harness.row(parent))["delivery_deferred_by_plans"] == [plan]
         assert not harness.callbacks(parent)
-    else:
+    elif outcome != "done":
         callback, = harness.check.delivery_unique(parent)
         if outcome == "failed":
             assert json.loads(callback["decision"])["status"] == "pending"
@@ -329,13 +333,13 @@ def test_p0_07_gate_modes_reject_pipeline_suppression(harness, upstream_mode, ou
     if with_plan:
         if taken_over:
             assert not harness.callbacks(parent)
-            assert not metadata(harness.row(parent)).get("deferred_delivery_completed")
+            assert bool(metadata(harness.row(parent)).get("deferred_delivery_completed")) == (outcome == "done")
         ready = asyncio.run(harness.step_continuation())
         assert ready[0] == plan
         assert harness.plan_row(plan)["completed_at"]
-    assert len(harness.check.delivery_unique(parent)) == (0 if taken_over else 1)
+    assert len(harness.check.delivery_unique(parent)) == (0 if taken_over or outcome == "done" else 1)
     delivered_ids = [item["id"] for item in continuations.delivery_items(harness.plan_row(plan))] if with_plan else []
-    assert delivered_ids == ([parent] if taken_over else [])
+    assert delivered_ids == ([parent] if taken_over and outcome != "done" else [])
     assert len(harness.check.delivery_unique(child)) == 1
 
 
@@ -429,8 +433,8 @@ def test_p0_07_mixed_fanout_and_fanin_ownership(harness, queue_terminal):
     for tid in (upstream, gate):
         assert subtasks.claim()["id"] == tid
         harness.finish(tid, 1, "done", closeout_text(), auto_fallback=False)
-    gate_callback, = harness.check.delivery_unique(gate)
-    harness.check.gate_not_deferred_by_downstream(gate)
+    assert not harness.callbacks(gate)
+    assert metadata(harness.row(gate))["delivery_deferred_by_downstream"] == [pipeline]
     assert metadata(harness.row(upstream))["delivery_deferred_by_downstream"] == [pipeline]
 
     if queue_terminal == "done":
@@ -444,7 +448,7 @@ def test_p0_07_mixed_fanout_and_fanin_ownership(harness, queue_terminal):
     subtasks.cancel(pipeline)
     assert len(harness.check.delivery_unique(upstream)) == 1
     assert not metadata(harness.row(upstream)).get("deferred_delivery_completed")
-    assert harness.check.delivery_unique(gate)[0]["id"] == gate_callback["id"]
+    assert len(harness.check.delivery_unique(gate)) == 1
 
 
 @P0
@@ -486,3 +490,51 @@ def test_dependency_gate_explains_actual_verification_downgrade(harness, declara
     assert "partial / code" in row["error"]
     assert "pytest 4 failed" in row["error"]
     assert "缓存键已经更新" not in row["error"]
+
+
+@P0
+def test_execute_stage_gate_with_continuation_has_no_callback_review(harness, monkeypatch):
+    reviews = []
+    monkeypatch.setattr(subtask_review, "submit", lambda *args, **kwargs: reviews.append(args))
+    tid = harness.dispatch(task_mode="execute")
+    plan = harness.plan(tid, mode="all_succeeded")
+    harness.finish(tid, subtasks.claim()["attempt"], "done", (
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nverified: pytest 12 passed\n"
+        "next: 开发常驻适配器\n</closeout>"
+    ))
+    assert harness.plan_row(plan)["status"] == "triggered"
+    assert not harness.callbacks(tid) and not reviews
+    assert asyncio.run(harness.step_continuation())[0] == plan
+    assert harness.plan_row(plan)["completed_at"]
+    assert not harness.callbacks(tid) and not reviews
+
+
+@P0
+@pytest.mark.parametrize("outcome", ["done", "failed", "cancelled"])
+def test_pipeline_only_reviews_final_delivery_or_releases_all_on_failure(harness, monkeypatch, outcome):
+    reviews = []
+    monkeypatch.setattr(subtask_review, "submit", lambda tid, *a, **kw: reviews.append(tid))
+    ids = [harness.dispatch(task_mode="design")]
+    for mode in ("execute", "review", "execute"):
+        ids.append(harness.dispatch(task_mode=mode, depends_on=ids[-1:], dependency_mode="pipeline"))
+    for index, tid in enumerate(ids[:-1]):
+        assert subtasks.claim()["id"] == tid
+        harness.finish(tid, 1, "done", closeout_text(), auto_fallback=False)
+        with storage.database() as db:
+            subtasks.recover_deferred_callbacks(db)
+            assert [row["id"] for row in subtasks.dependency_delivery_rows(db, [tid])] == ids[:index + 1]
+        assert not reviews and not any(harness.callbacks(mid) for mid in ids)
+    if outcome == "cancelled":
+        subtasks.cancel(ids[-1])
+    else:
+        assert subtasks.claim()["id"] == ids[-1]
+        harness.finish(ids[-1], 1, outcome, "汇总" if outcome == "done" else None,
+                       error="失败" if outcome == "failed" else None, auto_fallback=False)
+    with storage.database() as db:
+        subtasks.recover_deferred_callbacks(db)
+    for tid in ids[:-1]:
+        assert len(harness.check.delivery_unique(tid)) == (0 if outcome == "done" else 1)
+        assert reviews.count(tid) == (0 if outcome == "done" else 1)
+    if outcome == "done":
+        assert len(harness.check.delivery_unique(ids[-1])) == 1
+        assert reviews == ids[-1:]

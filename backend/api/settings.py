@@ -1,9 +1,8 @@
 import os
 from typing import Literal
 
-from anyio import from_thread
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.agent import compaction, preferences
 from backend.core import config, delivery_gate, i18n, storage, web_search_config
@@ -52,6 +51,7 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
     public.pop("codex_effort_model", None)
     public.pop("main_context_trace_floor", None)
     public.pop("main_context_epoch", None)
+    public.pop("budget_limits_version", None)
     for provider_key in storage.NATIVE_PROVIDERS:
         for field in storage.NATIVE_SESSION_FIELDS:
             public.pop(f"{provider_key}_main_thread_{field}", None)
@@ -150,7 +150,6 @@ class SettingsPatch(BaseModel):
     codex_model: str | None = None
     claude_model: str | None = None
     dsh_model: str | None = None
-    chat_coalesce_window_ms: Literal[0, 2500, 4000] | None = None
     context_rotate_max_tokens: int | None = Field(None, ge=4096)
     context_idle_rotate_hours: int | None = Field(None, ge=0, le=8760)
     main_effort: str | None = Field(None, max_length=32)
@@ -166,14 +165,17 @@ class SettingsPatch(BaseModel):
     delivery_suppress_when_web_active: bool | None = None
     budget_enabled: bool | None = None
     budget_preset: Literal["strict", "balanced", "relaxed", "custom"] | None = None
-    budget_pipeline_tokens: int | None = Field(None, ge=1, le=100_000_000)
+    budget_pipeline_tokens: int | None = Field(None, ge=1, le=500_000_000)
     budget_pipeline_runs: int | None = Field(None, ge=1, le=10_000)
     budget_task_steps: int | None = Field(None, ge=1, le=10_000)
-    budget_daily_tokens: int | None = Field(None, ge=1, le=100_000_000)
+    budget_daily_tokens: int | None = Field(None, ge=1, le=1_000_000_000)
     budget_daily_runs: int | None = Field(None, ge=1, le=10_000)
     budget_dreaming_tokens: int | None = Field(None, ge=1, le=100_000_000)
     budget_dreaming_calls: int | None = Field(None, ge=1, le=10_000)
     budget_dreaming_cloud_fallback: bool | None = None
+    execution_permission_mode: Literal["standard", "full_access"] | None = None
+    intranet_access: Literal["off", "allowlist", "allow_all"] | None = None
+    intranet_allowlist: str | None = Field(None, max_length=4096)
     web_search_mode: web_search_config.SearchMode | None = None
     web_search_provider: web_search_config.SearchProvider | None = None
     web_search_searxng_base_url: str | None = Field(None, max_length=2048)
@@ -187,13 +189,13 @@ class SettingsPatch(BaseModel):
     deepseek_model: str | None = Field(None, max_length=80)
     post_subtask_review: Literal["off", "auto", "always"] | None = None
 
-
-    @field_validator("chat_coalesce_window_ms", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _coalesce_milliseconds(cls, value):
-        if value is not None and type(value) is not int:
-            raise ValueError("请选择 0、2500 或 4000 毫秒")
-        return value
+    def ignore_retired_setting(cls, data):
+        # Older clients may still submit this key. Keep extra="forbid" for all others.
+        if isinstance(data, dict) and storage.RETIRED_CHAT_SETTING in data:
+            return {key: value for key, value in data.items() if key != storage.RETIRED_CHAT_SETTING}
+        return data
 
 
 def _effective_auto_provider() -> str:
@@ -223,10 +225,11 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
 @router.patch("/api/settings")
 @router.put("/api/settings")
 def update_settings(body: SettingsPatch, request: Request = None):
-    if (body.stt_base_url is not None or body.stt_model is not None) and (
+    if (body.stt_base_url is not None or body.stt_model is not None or
+        body.model_fields_set.intersection({"execution_permission_mode", "intranet_access", "intranet_allowlist"})) and (
         request is not None and not request.app.state.authorize_update(request)
     ):
-        raise HTTPException(403, "请在主机上修改语音服务设置")
+        raise HTTPException(403, "请在主机上修改受保护设置")
     with preferences.ROUTE_LOCK:
         with storage.preference_transaction() as db:
             updated, chosen, override, routes, auto_provider, handoff, changed = _update_settings(body, db)
@@ -237,9 +240,6 @@ def update_settings(body: SettingsPatch, request: Request = None):
             "handoff": handoff,
             "context_state": compaction.context_state(),
         }
-    if request is not None and body.chat_coalesce_window_ms is not None:
-        if scheduler := getattr(request.app.state, "chat_scheduler", None):
-            from_thread.run_sync(scheduler.reconfigure)
     return result
 
 
@@ -288,7 +288,10 @@ def _update_settings(body, db):
                 raise HTTPException(400, '未知或不可用的模型')
         selected.update(body.provider_models)
         patch.update({'provider_model:' + pid: value for pid, value in body.provider_models.items()})
-    for key in (*i18n.DEFAULT_SETTINGS, "context_rotate_max_tokens", "context_idle_rotate_hours", "chat_coalesce_window_ms"):
+    # Omission preserves the saved cap; explicit null restores automatic rotation.
+    if "context_rotate_max_tokens" in body.model_fields_set:
+        patch["context_rotate_max_tokens"] = body.context_rotate_max_tokens or ""
+    for key in (*i18n.DEFAULT_SETTINGS, "context_idle_rotate_hours"):
         if (value := getattr(body, key)) is not None:
             patch[key] = value
     for key in web_search_config.DEFAULTS:
@@ -296,6 +299,11 @@ def _update_settings(body, db):
         if value is None:
             continue
         value = value.strip()
+        if key == "intranet_allowlist":
+            try:
+                value = ", ".join(web_search_config.trusted_hosts(value))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         if value and key == "web_search_searxng_base_url":
             try:
                 value = web_search_config.searxng_url(value)

@@ -7,6 +7,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 from threading import Lock
+from time import monotonic
 
 import httpx
 
@@ -131,13 +132,22 @@ def _legacy_native_limit(window: int) -> int:
 
 
 def is_native(provider):
+    if provider == "agy":
+        from backend.runtime.adapters import agy_resident
+
+        return agy_resident.selected()
     return provider in storage.NATIVE_PROVIDERS or runtime_registry.is_profile(provider)
 
 
 def effective_rotate_tokens(provider: str, model: str, settings: dict) -> int:
     window = context_window(provider, model)
-    maximum = os.getenv("NEKO_CONTEXT_ROTATE_MAX_TOKENS", settings.get("context_rotate_max_tokens", "160000"))
-    limits = [window * 70 // 100, int(maximum) if maximum.isdecimal() and int(maximum) > 0 else 160_000]
+    limits = [window * 70 // 100]
+    # A valid environment override takes precedence over the saved cap.
+    for value in (os.getenv("NEKO_CONTEXT_ROTATE_MAX_TOKENS"), settings.get("context_rotate_max_tokens")):
+        raw = str(value).strip()
+        if raw.isdecimal() and (maximum := int(raw)) > 0:
+            limits.append(maximum)
+            break
     if is_native(provider):
         cli = "codex" if runtime_registry.is_profile(provider) else provider
         cli_limit = os.getenv(f"{cli.upper()}_CODE_AUTO_COMPACT_WINDOW", "")
@@ -607,9 +617,11 @@ def compact_session(
     _refresh_summary_mirror()
     # Codex rotates the thread in the same process: _advance_epoch clears
     # persisted native IDs. ACP still requires a full retirement.
-    from backend.runtime.adapters import dsh_acp
+    from backend.runtime.adapters import agy_resident, claude_resident, dsh_acp
 
     dsh_acp.retire_main_session()
+    claude_resident.retire_main_session()
+    agy_resident.retire_main_session()
     return {
         "compacted": True,
         "message": f"已压缩 {len(rows)} 轮对话（累计覆盖 {comp['source_count']} 轮）",
@@ -740,9 +752,11 @@ def prepare_turn_rotation(
         _refresh_summary_mirror()
     # Codex rotates the thread in the same process: _advance_epoch clears
     # persisted native IDs. ACP still requires a full retirement.
-    from backend.runtime.adapters import dsh_acp
+    from backend.runtime.adapters import agy_resident, claude_resident, dsh_acp
 
     dsh_acp.retire_main_session()
+    claude_resident.retire_main_session()
+    agy_resident.retire_main_session()
     return {"compacted": bool(result), "compaction": result}
 
 
@@ -765,6 +779,23 @@ def _legacy_auto_compact(before_id, *, provider, model, input_chars):
 
 
 _precompute_lock = Lock()
+_failures = {}
+
+
+def _prewrite_failed(key):
+    with _precompute_lock:
+        count = _failures.get(key, (0, 0))[0] + 1
+        _failures[key] = (count, monotonic() + min(900, 30 * 2 ** min(count - 1, 5)))
+    telemetry.record_event("summary_prewrite_failed")
+    if count == 2:
+        telemetry.record_event("summary_prewrite_circuit_open")
+
+
+def _blocked(key, repair):
+    count, deadline = _failures.get(key, (0, 0))
+    return monotonic() < deadline or (repair and count >= 2)
+
+
 _precomputing = set()
 _last_attempt = {}
 
@@ -808,10 +839,13 @@ def maybe_schedule_precompute(provider, model, epoch, mid):
     if not repair and (not above_soft or count < _prewrite_interval(state, staged)):
         return False
     if not aux_llm.routes():
+        logger.debug("上下文摘要预写跳过：没有可用的 HTTP 辅助模型")
         return False
     key = (storage.ROOT, epoch)
     with _precompute_lock:
-        if key in _precomputing or _last_attempt.get(storage.ROOT) == (epoch, mid):
+        for stale in [k for k in _failures if k[0] == key[0] and k[1] < epoch]:
+            del _failures[stale]
+        if _blocked(key, repair) or key in _precomputing or _last_attempt.get(storage.ROOT) == (epoch, mid):
             return False
         _precomputing.add(key)
         _last_attempt[storage.ROOT] = (epoch, mid)
@@ -849,7 +883,7 @@ def _precompute(key, mid, repair):
             rows = _summary_input(db, rows)
         summary = _llm_summary(prev["summary"] if prev else "", rows, staged=True)
         if not summary:
-            telemetry.record_event("summary_prewrite_failed")
+            _prewrite_failed(key)
             return
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -863,10 +897,12 @@ def _precompute(key, mid, repair):
                     db, epoch, _metadata(prev, rows), summary, mode="auto", quality="llm", reason="soft_limit", status="staged",
                 )
                 telemetry.record_event("summary_staged_ready", db)
+        with _precompute_lock:
+            _failures.pop(key, None)
         if repair:
             _refresh_summary_mirror()
     except Exception:
-        telemetry.record_event("summary_prewrite_failed")
+        _prewrite_failed(key)
         logger.exception("后台上下文摘要预写失败")
     finally:
         with _precompute_lock:
@@ -927,10 +963,17 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model, db=None) -
 
 
 def finish_handoff():
-    from backend.runtime.adapters import codex_resident, dsh_acp
+    from backend.runtime.adapters import (
+        agy_resident,
+        claude_resident,
+        codex_resident,
+        dsh_acp,
+    )
 
     dsh_acp.retire_main_session()
     codex_resident.retire_main_session()
+    claude_resident.retire_main_session()
+    agy_resident.retire_main_session()
     _refresh_summary_mirror()
 
 

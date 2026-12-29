@@ -1406,3 +1406,20 @@ def test_p2_3_telemetry_records_harness_health_metrics(isolated_env):
     assert row["app_tool_rounds"] == 1
     assert row["sanitizer_hits"] == 1
     assert row["native_session_resumes"] == 1
+
+
+def test_continuation_routing_preserves_static_prompt_and_tool_budgets(isolated_env):
+    prefix = harness.build_static_prefix(behavior="")
+    assert harness.CORE_RULES in prefix
+    # Baseline CORE_RULES is 2230 chars; continuation routing may add at most 72.
+    assert len(harness.CORE_RULES) <= 2302
+    routing = next(line for line in prefix.splitlines() if line.startswith("- Chain dependencies"))
+    assert all(term in routing for term in (
+        "schedule_continuation", "authorized multi-step", "all_succeeded", "fan-in synthesis",
+        "single checks awaiting next-step approval", "callback review cards",
+    ))
+    schema = next(entry["function"] for entry in tool_schemas.TOOLS if entry["function"]["name"] == "schedule_continuation")
+    description = schema["description"]
+    # Baseline is 113 chars; allow at most 45 for the fan-in clarification.
+    assert len(description) <= 158
+    assert all(term in description for term in ("authorized follow-up", "call present_options", "Never exceed scope"))

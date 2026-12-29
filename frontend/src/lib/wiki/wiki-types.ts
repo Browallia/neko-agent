@@ -90,6 +90,7 @@ export function graphCategory(node?: Pick<WikiLocalNode, "title" | "entities" | 
 }
 export type WikiLink = { id: number; title: string; relation_label?: string | null };
 export type WikiPage = WikiCatalogPage & {
+  guardian_fingerprint?: string;
   conclusions: string;
   discipline_rule: string;
   conflict_note: string;

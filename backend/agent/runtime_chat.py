@@ -1,6 +1,7 @@
 """Translate RuntimeAdapter events to the main conversation's round protocol."""
 
 import asyncio
+import re
 from contextlib import aclosing, closing
 from dataclasses import replace
 
@@ -14,8 +15,24 @@ from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
+_PROTOCOL = re.compile(r"<think|<closeout|```\s*(?:decision|options)", re.IGNORECASE)
+_MARKERS = ("<think", "<closeout", "```decision", "```options")
+
+
+def _split_marker_tail(text):
+    # Only hold the short suffix that can still become an internal protocol marker.
+    for size in range(min(16, len(text)), 0, -1):
+        if text[-size] not in "<`":
+            continue
+        tail = re.sub(r"^```\s*", "```", text[-size:].lower())
+        if any(marker.startswith(tail) for marker in _MARKERS):
+            return text[:-size], text[-size:]
+    return text, ""
+
 
 def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None, memory_retry=False, trust_turn_id=None, ref_context=None):
+    telemetry.prompt(messages, tools)
+
     async def reserve(prepared_messages, checkpoint):
         if budget_pipeline:
             return await asyncio.to_thread(
@@ -68,19 +85,25 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
 
     async def stream_metered(prepared, cancel):
         reservation = await reserve(prepared.messages, messages)
-        reported = None
+        round_tokens = None
+        round_usage = {}
         output = []
         try:
             async with aclosing(adapter.stream(prepared, cancel)) as events:
                 async for event in events:
                     if event.kind == "usage":
-                        reported = event.value
+                        round_tokens = (round_tokens or 0) + event.value
+                        for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+                            if type(value := event.meta.get(key)) is int:
+                                round_usage[key] = round_usage.get(key, 0) + value
                     elif event.kind == "delta":
                         output.append(event.value)
                     yield event
         finally:
             if reservation is not None:
-                await asyncio.to_thread(budget_guard.settle_call, reservation, reported, "".join(output))
+                await asyncio.to_thread(
+                    budget_guard.settle_call, reservation, round_tokens, "".join(output), usage=round_usage,
+                )
 
     def stream(cancel):
         run = stream_metered if budget_pipeline else adapter.stream
@@ -89,6 +112,11 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
         return stream_with_web(adapter, turn, web_settings, cancel, prepare=prepare, run=run)
 
     chunks = []
+    buffered = []
+    prefix_size = 0
+    tail = ""
+    streamed = False
+    held = False
     calls = []
     reported = None
     reason = None
@@ -96,7 +124,36 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
         with closing(run_async_stream(stream)) as events:
             for event in events:
                 if event.kind == "delta":
-                    chunks.append(event.value)
+                    if event.meta.get("phase") in ("analysis", "commentary", "reasoning"):
+                        continue
+                    chunk = event.value
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    if held or calls:
+                        continue
+                    # Do not commit to live output based on whitespace or a partial marker.
+                    if not streamed:
+                        buffered.append(chunk)
+                        prefix_size += len(chunk.strip())
+                        if prefix_size < 40:
+                            continue
+                        chunk = "".join(buffered)
+                        buffered.clear()
+                        if reply_sanitizer.sanitize_reply(chunk) != chunk.strip():
+                            held = True
+                            continue
+                    chunk = tail + chunk
+                    if _PROTOCOL.search(chunk):
+                        held = True
+                        continue
+                    chunk, tail = _split_marker_tail(chunk)
+                    if chunk:
+                        streamed = True
+                        yield {"delta": chunk, "live": True}
+                elif event.kind == "replace_text":
+                    chunks[:] = [event.value]
+                    held = True
                 elif event.kind == "tool_calls":
                     calls = event.value
                 elif event.kind == "usage":
@@ -142,13 +199,24 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
                 )
         calls = valid_calls
     content = "".join(chunks)
+    if streamed and tail and not held and not calls:
+        yield {"delta": tail, "live": True}
+    if streamed and held:
+        yield {"round_reset": True}
+        streamed = False
     if not calls and not tool_errors:
+        from backend.runtime.closeout import extract_closeout
+
+        content = re.sub(r"(?is)<think(?:\s[^>]*)?>.*?(?:</think>|$)", "", content)
+        closeout, visible = extract_closeout(content)
+        content = visible or (closeout or {}).get("answer", "")
         content = reply_sanitizer.sanitize_reply(content)
-        if content:
+        if content and not streamed and not re.search(r"```\s*(?:decision|options)", content, re.IGNORECASE):
             yield {"delta": content}
     yield {
         "round_end": {
             "content": content,
+            "streamed": streamed,
             "tool_calls": calls,
             "tool_errors": tool_errors,
             "finish_reason": reason,

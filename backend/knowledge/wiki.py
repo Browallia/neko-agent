@@ -1,10 +1,12 @@
-"""Local compilation and Markdown mirrors. Writers share SQLite's write lock."""
+"""SQLite owns Wiki state. A serialized post-commit publisher maintains its Markdown mirror."""
 
+import fcntl
 import hashlib
 import json
 import logging
 import re
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import PurePosixPath
 from typing import Annotated
@@ -350,6 +352,7 @@ def page(db, pid):
     graph = wiki_engine.neighbors(db, pid)
     item["links"] = graph["outgoing"]
     item["backlinks"] = graph["incoming"]
+    item["guardian_fingerprint"] = guardian_fingerprint(item["discipline_rule"], item["conflict_note"])
     return item
 
 
@@ -368,8 +371,8 @@ class RollbackBody(Body):
 def rollback_wiki(body: RollbackBody):
     from backend.knowledge import wiki_engine
 
-    with database() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with mirror_lock(), database() as db:
+        expected = revision(db)
         repo = wiki_engine.WikiGitRepo()
         try:
             previous_head = repo.prepare_rollback(body.sha)
@@ -379,23 +382,31 @@ def rollback_wiki(body: RollbackBody):
             logger.exception("无法为 Wiki 回滚至 %s 准备恢复快照", body.sha)
             raise HTTPException(500, "无法保存 Wiki 回滚前的快照，请检查本地 Wiki 仓库后重试。") from exc
         try:
-            repo.rollback(body.sha)
-            count = wiki_engine.restore_db_from_vault(db)
-            export(db)
-            new_head = repo.snapshot("同步 Wiki 回滚镜像")
-            if not new_head:
-                raise RuntimeError("无法保存回滚后的 Wiki 镜像")
+            target, restored = repo.stage_rollback(db, body.sha)
+            db.execute("BEGIN IMMEDIATE")
+            if expected != revision(db):
+                raise HTTPException(409, "Wiki 已更新，请重试")
+            # Preserve deletion intent if the process exits after commit but
+            # before checkout. The publisher excludes all surviving paths.
+            db.execute("INSERT OR IGNORE INTO wiki_mirror_deletes SELECT space_slug,slug FROM wiki_pages")
+            count = wiki_engine.restore_db_from_vault(db, restored)
+            export(db, "同步 Wiki 回滚镜像")
             db.commit()
+        except HTTPException:
+            raise
         except Exception as exc:
-            logger.exception("Wiki 回滚至 %s 失败，尝试恢复至 %s", body.sha, previous_head)
-            try:
-                repo.rollback(previous_head)
-                db.rollback()
-                wiki_engine.export_notes_index(db)
-            except Exception:
-                logger.exception("Wiki 回滚补偿失败，恢复快照 %s", previous_head)
-                raise HTTPException(500, f"Wiki 回滚失败，请从快照 {previous_head} 恢复镜像并核对数据库。") from exc
+            db.rollback()
+            logger.exception("Wiki 回滚失败，保留快照 %s", previous_head)
             raise HTTPException(500, f"Wiki 回滚失败，已恢复至操作前的快照 {previous_head}。") from exc
+        entries, db.wiki_exports = db.wiki_exports, []
+        try:
+            repo.rollback(target)
+            new_head = _publish_revision(db, entries)
+            if not new_head:
+                raise RuntimeError("snapshot unavailable")
+        except Exception as exc:
+            logger.exception("Wiki 数据已恢复，镜像需要对账，恢复前快照 %s", previous_head)
+            raise HTTPException(500, "Wiki 数据已恢复，镜像仍待对账，请重试导出。") from exc
     from backend.core import events as _events
     _events.publish("briefing")
     return {"rolled_back_to": body.sha, "head": new_head, "pages": count}
@@ -523,14 +534,17 @@ def restore_page(page_id: int, body: RollbackBody):
 
     if not wiki_engine._SHA_RE.fullmatch(body.sha.lower()):
         raise HTTPException(400, "无效的快照版本编号")
-    with database() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with database() as db, mirror_lock():
+        expected = revision(db)
         page(db, page_id)  # Only restore an existing page, never claim a deleted ID.
         old = _historical_page(db, page_id, body.sha)
         if not old.get("found"):
             raise HTTPException(404, "该历史快照中没有此页")
         if not wiki_engine.WikiGitRepo().snapshot(f"恢复专页 #{page_id} 前"):
             raise HTTPException(409, "无法保存恢复前的 Wiki 快照")
+        db.execute("BEGIN IMMEDIATE")
+        if expected != revision(db):
+            raise HTTPException(409, "Wiki 已更新，请重试")
         # Keep the current identity and location so other pages' links remain valid.
         patch = {key: old[key] for key in (
             "title", "summary", "conclusions", "discipline_rule", "conflict_note", "source", "pinned",
@@ -647,7 +661,43 @@ def terms(text):
     }
 
 
-def export(db, event=None, *, after_commit=False, before=""):
+@contextmanager
+def mirror_lock():
+    # Cross-process lock. Never wait for this lock while holding a DB writer.
+    with (storage.MEM / ".wiki-mirror.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def revision(db):
+    return db.execute("SELECT coalesce(max(revision),0) FROM wiki_mirror_revisions").fetchone()[0]
+
+
+def reconcile_mirror(db, entries=()):
+    with mirror_lock():
+        return _publish_revision(db, entries or [("", "Wiki mirror reconciliation")])
+
+
+def _publish_revision(db, entries):
+    # Pin a WAL reader only. Writers can continue while Git is running.
+    db.execute("BEGIN")
+    try:
+        rev = revision(db)
+        deleted = list(db.execute("SELECT space_slug,slug FROM wiki_mirror_deletes"))
+        sha = publish_mirror(db, entries, deleted=deleted)
+    finally:
+        db.rollback()
+    if sha and rev:
+        db.execute("UPDATE wiki_mirror_revisions SET state='published',git_sha=? WHERE revision=?", (sha, rev))
+        db.execute("UPDATE wiki_mirror_revisions SET state='superseded' WHERE revision<? AND state='pending'", (rev,))
+        if revision(db) == rev:
+            db.execute("DELETE FROM wiki_mirror_deletes")
+        db.commit()
+    return sha
+
+
+def export(db, event=None, *, after_commit=True, before=""):
+    """Sync DB indexes now; all mirror I/O is post-commit, including legacy callers."""
     from backend.knowledge import wiki_engine
 
     all_pages = {
@@ -659,13 +709,12 @@ def export(db, event=None, *, after_commit=False, before=""):
         links = graph[pid]["outgoing"]
         if links != p["links"]:
             db.execute("UPDATE wiki_pages SET links_json=? WHERE id=?", (dump(links), pid))
-    if after_commit:
-        db.wiki_exports.append((before, event))
-    else:
-        publish_mirror(db, [(before, event)] if event else [], all_pages=all_pages, graph=graph)
+    if event or all_pages or revision(db):
+        db.execute("INSERT INTO wiki_mirror_revisions(created_at) VALUES(?)", (now(),))
+    db.wiki_exports.append((before, event or ""))
 
 
-def publish_mirror(db, entries, *, all_pages=None, graph=None):
+def publish_mirror(db, entries, *, deleted=()):
     from backend.knowledge import wiki_engine
 
     root = storage.MEM / "wiki"
@@ -673,9 +722,12 @@ def publish_mirror(db, entries, *, all_pages=None, graph=None):
     # Capture any uncommitted mirror changes before overwriting the previous version.
     if before := next((before for before, _ in entries if before), ""):
         repo.snapshot(before)
-    if all_pages is None:
-        all_pages = {r["id"]: unpack(r) for r in db.execute("SELECT * FROM wiki_pages ORDER BY id")}
-        graph = wiki_engine.mirror_links(db, all_pages)
+    all_pages = {r["id"]: unpack(r) for r in db.execute("SELECT * FROM wiki_pages ORDER BY id")}
+    graph = wiki_engine.mirror_links(db, all_pages)
+    live = {path(p) for p in all_pages.values()}
+    for row in deleted:
+        if path(row) not in live:
+            path(row).unlink(missing_ok=True)
     by_space = defaultdict(list)
     for p in all_pages.values():
         by_space[p["space_slug"]].append(p)
@@ -692,12 +744,16 @@ def publish_mirror(db, entries, *, all_pages=None, graph=None):
 
     write(root / "index.md", "\n".join(index) + "\n")
     wiki_engine.export_notes_index(db)
-    if entries:
+    if entries := [(before, event) for before, event in entries if event]:
         log = root / "log.md"
         old = log.read_text(encoding="utf8") if log.exists() else "# Wiki Log\n\n"
         write(log, old + "".join(f"- {now()} · {event}\n" for _, event in entries))
-        if not repo.snapshot(entries[-1][1]) and repo.available:
-            logger.warning("无法保存 Wiki 镜像快照")
+        sha = repo.snapshot(entries[-1][1])
+        if not sha and repo.available:
+            logger.warning("无法保存 Wiki 镜像快照，等待下次对账")
+        return sha
+    if repo.available and (all_pages or (root / ".git").exists()):
+        return repo.snapshot("Wiki mirror reconciliation")
 
 
 def contrary(old, text):
@@ -722,6 +778,21 @@ def contrary(old, text):
 
 def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def guardian_fingerprint(rule, note):
+    return digest(dump([" ".join((v or "").split()) for v in (rule, note)]))
+
+
+def active_conflict(db, pid, rule, note):
+    """Only newly detected, unconfirmed conflicts belong on the live page."""
+    note = (note or "").strip()
+    if note and pid and db.execute(
+        """SELECT 1 FROM wiki_guardian_state WHERE page_id=? AND fingerprint=?
+           AND confirmed_at IS NOT NULL""", (pid, guardian_fingerprint(rule, note)),
+    ).fetchone():
+        return ""
+    return note
 
 
 def heading(text):
@@ -788,6 +859,48 @@ class Edit(Body):
         return self
 
 
+class ResolveConflict(Body):
+    mute_rule: bool = False
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{16}$")
+
+
+@api.post("/wiki/{page_id}/resolve-conflict")
+def resolve_conflict(page_id: int, body: ResolveConflict):
+    from backend.core import i18n
+
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = page(db, page_id)
+        if current["guardian_fingerprint"] != body.fingerprint:
+            if db.execute("""SELECT 1 FROM wiki_guardian_state WHERE page_id=? AND fingerprint=?
+                             AND confirmed_at IS NOT NULL""", (page_id, body.fingerprint)).fetchone():
+                return current
+            raise HTTPException(409, "The page changed. Review the latest version." if i18n.ui_locale(db) == "en"
+                                else "专页已更新，请核对最新内容。")
+        fingerprints = {body.fingerprint}
+        if body.mute_rule and current["discipline_rule"]:
+            # Clearing the note changes the composite fingerprint. Keep the explicit
+            # rule opt-out, but never mute a rule just because its note was reviewed.
+            fingerprints.add(guardian_fingerprint(current["discipline_rule"], ""))
+        db.executemany(
+            """INSERT INTO wiki_guardian_state(page_id,fingerprint,confirmed_at)
+               VALUES(?,?,unixepoch()) ON CONFLICT(page_id,fingerprint) DO UPDATE SET
+               confirmed_at=coalesce(confirmed_at,excluded.confirmed_at)""",
+            [(page_id, value) for value in fingerprints],
+        )
+        if current["conflict_note"]:
+            # Acknowledgement is not a body edit, including for already protected pages.
+            update(db, "wiki_pages", "id", page_id, {"conflict_note": "", "updated_at": now()})
+            export(db, f"核对 #{page_id}")
+        for row in db.execute("""UPDATE messages SET guardian=NULL WHERE guardian IS NOT NULL
+                AND CASE WHEN json_valid(guardian) THEN json_extract(guardian,'$.wiki_page_id')=? END
+                RETURNING id""", (page_id,)):
+            db.notify("message", row[0])
+        db.notify("wiki", page_id)
+        db.notify("briefing")
+        return page(db, page_id)
+
+
 @api.put("/wiki/{page_id}")
 def edit_page(page_id: int, body: Edit):
     from backend.knowledge.wiki_engine import _demote_headings
@@ -824,6 +937,31 @@ def edit_page(page_id: int, body: Edit):
         return page(db, page_id)
 
 
+def move_page(page_id: int, space_slug: str, *, expected_space: str | None = None):
+    """Move one stable page ID through the standard Wiki index/mirror transaction."""
+    from backend.knowledge import wiki_engine
+
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        old = page(db, page_id)
+        require_space(db, space_slug, active=True)
+        if old["space_slug"] == space_slug:
+            return old
+        if expected_space is not None and old["space_slug"] != expected_space:
+            raise HTTPException(409, "专页已移动，请重新核对当前空间")
+        if db.execute("SELECT 1 FROM wiki_pages WHERE space_slug=? AND slug=?", (space_slug, old["slug"])).fetchone():
+            raise HTTPException(409, "目标空间已有同名路径")
+        update(db, "wiki_pages", "id", page_id, {"space_slug": space_slug, "updated_at": now()})
+        moved = dict(old, space_slug=space_slug)
+        wiki_engine.redirect_wikilinks(db, old, moved, qualified_only=True)
+        db.execute("UPDATE decision_echoes SET space_slug=? WHERE wiki_page_id=?", (space_slug, page_id))
+        db.execute("INSERT OR IGNORE INTO wiki_mirror_deletes VALUES(?,?)", (old["space_slug"], old["slug"]))
+        export(db, f"移动 Wiki #{page_id} → {space_slug}")
+        db.notify("wiki", page_id)
+        db.notify("briefing")
+        return page(db, page_id)
+
+
 def delete_wiki_page(db, page_id: int, *, event: str | None = None, reexport: bool = True):
     """Delete a wiki page cleanly while preserving immutable memory/raw/ originals."""
     from backend.knowledge import wiki_engine
@@ -831,11 +969,9 @@ def delete_wiki_page(db, page_id: int, *, event: str | None = None, reexport: bo
     old = page(db, page_id)
     db.execute("DELETE FROM wiki_pages WHERE id=?", (page_id,))
     wiki_engine.delete_page_fts(db, page_id)
-    path(old).unlink(missing_ok=True)
+    db.execute("INSERT OR IGNORE INTO wiki_mirror_deletes VALUES(?,?)", (old["space_slug"], old["slug"]))
     if reexport:
         export(db, event or f"删除 #{page_id}")
-    else:
-        wiki_engine.export_notes_index(db)
     return old
 
 
@@ -875,7 +1011,7 @@ def merge_wiki_pages(
         "raw_refs_json": dump(legacy_refs(sources)),
         "source": "manual" if "manual" in (dst["source"], src["source"]) else dst["source"],
         "pinned": int(bool(dst["pinned"] or src["pinned"])), "updated_at": stamp,
-        "conflict_note": merged["conflict_note"] or dst["conflict_note"],
+        "conflict_note": active_conflict(db, target_id, merged["discipline_rule"], merged.get("conflict_note")),
     })
 
     # Re-point decision echoes before the source page is removed.

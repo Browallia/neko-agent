@@ -1,6 +1,6 @@
 # 部署与运维进阶指南
 
-本指南面向需要接入系统服务托管、反向代理、自定义重启/回滚策略、或排查更新事务的运维与进阶用户。常规安装与日常启动请直接查看主文档 [`README.md`](../README.md)。
+本指南面向需要接入系统服务托管、反向代理、自定义重启/回滚策略、或排查更新事务的运维与进阶用户。常规安装与日常启动请直接查看主文档 [`README.zh-CN.md`](../README.zh-CN.md)。
 
 ---
 
@@ -10,6 +10,8 @@
 - [托管模式与重启策略](#托管模式与重启策略)
 - [检查、无感更新与回滚机制](#检查无感更新与回滚机制)
 - [环境变量与配置加载优先级](#环境变量与配置加载优先级)
+- [后台每日额度与夜间整理预算](#后台每日额度与夜间整理预算)
+- [声明式盯梢与本机事件](#声明式盯梢与本机事件)
 - [常见更新问题排查](#常见更新问题排查)
 - [版本发布流程（维护者）](#版本发布流程维护者)
 
@@ -25,15 +27,23 @@
 ### 健康探针 `GET /api/health`
 
 - **正常状态**：返回 HTTP `200` 与 `{"status":"ok"}`。
-- **等待平滑重启**：健康探针继续返回 HTTP `200`，详细信息包含 `draining_for_restart: true`。正在执行的工作可以收尾，审批与取消操作仍可用，新工作留在队列。
+- **等待平滑重启**：`restart_pending` 期间不关闭接单，新消息自动推迟重启。仅最终空闲检查期间 `draining_for_restart: true`，租约最多 15 秒。等待审批的子任务不占计算槽；更新事务仍等待审批。子任务只能建议重启，需由有权限的用户操作。
 - **优雅关机中**：仍可接收的探针返回 HTTP `503` 与 `{"status":"draining"}`。
-- **详细信息**：本机回环直连或携带有效令牌的请求还会返回版本、PID、启动时间、主聊活跃状态与在途子任务数。
-- **反向代理提示**：经由反代转发请求时请透传 `Host` 以及 `Forwarded` 或 `X-Forwarded-For`，便于服务端区分代理请求与本机回环直连。
+- **详细信息**：持有效主令牌的请求，或符合 `local_bypass_allowed` 的本机回环直连探针（例如无主令牌，或自动令牌模式下 `NEKO_LOCAL_NO_AUTH=0`），会返回版本、PID、主聊/子任务活动与 `codex_resident` / `claude_resident` 槽位状态；更新验证未放行时不发送 `X-Neko-Build`，其余时候详情与该响应头一起返回。不符合条件的请求只返回 `status`，不发送该响应头。
+- **反向代理提示**：经由反代转发请求时请透传 `Host` 以及 `Forwarded` 或 `X-Forwarded-For`，以免被误判为本机回环直连。
+
+### Claude Code 主聊常驻
+
+同一会话、同一配置下复用 CLI 与本机 HTTP MCP 进程。每轮发放独立的回环 Bearer，轮尾由宿主撤销；静态指令或偏好变化会开启新会话，切换会话或工具配置会重启 CLI。后台子任务、Lead 与辅助轮次不占用主聊槽位。
+
+常驻要求 CLI 支持 `stream-json` SDK 控制与动态 HTTP MCP。握手不通过时，在提交用户请求前自动退回原有 stdio 冷启；提交后失去响应时不自动重放。需要排障或回退时可设置 `NEKO_CLAUDE_RESIDENT=0`。
+
+AGY 主聊默认在只读规划模式下复用一个 ACP 进程。每轮重新挂载宿主管理的环回 HTTP MCP，恢复或新建会话后显式设置 `plan`；只允许当前挂载的宿主工具，自动联网使用宿主内置工具。授权在轮次结束或中止时由宿主撤销，不依赖客户端 `session/close`。需要支持 ACP v1、HTTP MCP、会话恢复与 `systemPrompt.append` 的已登录 AGY CLI；不兼容时设置 `NEKO_AGY_RESIDENT=0` 后重启，恢复原有逐轮执行路径。后台与辅助轮不使用此槽。
 
 ### 常用控制命令
 
 ```sh
-# 等待空闲后安全重启（默认最多等待 900 秒）
+# 等待空闲后安全重启（默认最多等待 45 秒）
 .venv/bin/python -m backend.ops.server_ctl restart
 
 # 取消尚在等待的重启
@@ -50,10 +60,10 @@
 
 | 参数 | 说明 |
 | --- | --- |
-| `--wait-idle <秒>` | 等待主聊与后台子任务稳定空闲的最长时间（默认 `900` 秒，超时记录 `deferred_busy` 并恢复调度） |
-| `--delay <秒>` | 延后检查是否空闲的时间，期间暂停领取新任务 |
+| `--wait-idle <秒>` | 等待主聊与后台子任务稳定空闲的最长时间（默认 `45` 秒，超时记录 `deferred_busy` 并恢复调度） |
+| `--delay <秒>` | 延后检查是否空闲的时间，期间继续接单 |
 | `--force` | 跳过空闲等待，直接触发重启 |
-| `--detach` | 异步提交重启申请（在后台子任务内会自动异步提交） |
+| `--detach` | 异步提交重启申请（后台子任务只能建议，不能自行重启） |
 | `--timeout <秒>` | 分别限制停止旧实例与探活新实例的超时上限（默认 `30` 秒） |
 | `--force-kill` | 停止超时后强制结束旧进程（需 Linux `pidfd` 支持） |
 
@@ -145,6 +155,8 @@ bash install.sh --service runit
 - 更新事务状态与日志存放在数据目录的 `runtime/` 下（重启状态在 `runtime/restart_status.json`、`runtime/restart.log`，更新日志在 `runtime/update.log`）。
 - 若更新过程意外中断，先用 `updater status` 查看当前事务状态，再执行 `updater rollback` 恢复切换。
 - 从 1.6.0 升级至 1.7.0 前，停止服务并备份整个 `$AGENT_HOME`（包括数据库、插件与配置）。首次启动会自动将数据库 v3 迁至 v4，现有任务仍可读取。原版 1.6.0 无法打开 v4 数据库。
+- **从 1.7.0 / 1.8.0 升级到 1.8.1（v4 → v5）**：先排空任务、停服并备份整个 `$AGENT_HOME`，同时记录旧程序版本和插件版本。首次启动自动迁移，增加 DAG 依赖、提案状态与回执、后台整理阶段日志。核对会话、Wiki、待处理计划和插件授权后再恢复任务。1.7.0 / 1.8.0 不能直接打开 v5 库；回滚须使用迁移前的 v4 快照和匹配的旧程序、插件。
+- **升级保留已存设置**：`context_rotate_max_tokens` 不会自动清空。在「上下文管理」中恢复自动后，默认按模型窗口的 70% 轮转；同时检查环境变量和原生 CLI 限制。`delivery_urgent_reserve` 也保留旧值（如 3），若想采用新默认值 9，请在通知设置中调整。
 - 手动回滚时，先停止服务并另存升级后数据，移走新版目录，使用原版程序恢复升级前的完整备份。不要手改 `user_version` 或混用两个版本的 SQLite 日志。重新启动后核对版本、会话、任务和插件状态。回滚后新增数据不会自动合入旧库。
 - 当回滚涉及已升级的数据库 schema 时，系统会先将当前数据库快照备份到 `$AGENT_HOME/backups/pre-rollback-*.sqlite3`，再恢复升级前的数据库快照，避免升级后产生的新数据丢失。
 - 如果更新前 Git 已在目标提交，更新器没有旧版源码可自动回退。新版验证失败后会恢复原前端产物和升级前的数据库快照，解除更新门禁，并提示管理员手动切回旧提交、准备前端产物和依赖后按部署方式重启。原地切换成功后执行 `updater rollback` 会在停止服务前拒绝操作。
@@ -203,10 +215,18 @@ bash install.sh --service runit
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | 空 | Claude Code `--bare` 使用的 API Key 与可选自定义 API 地址 |
 | `DSH_BIN` / `DSH_DEFAULT_MODEL` | `dsh` / `deepseek-chat` | DeepSeek Harness 可执行文件与默认模型 |
 | `DSH_API_KEY` | 空 | DeepSeek Harness 的专用 API Key，可覆盖共用的 `DEEPSEEK_API_KEY` |
+| `NEKO_LIGHT_CHAT` | `0` | 设为 `1` 缩小日常问答的首轮工具清单，不改变模型、推理强度或权限 |
+| `NEKO_CONTEXT_ROTATE_MAX_TOKENS` | 空 | 正整数额外限制轮转阈值，优先于同名设置；原生 CLI 若配置自动压缩窗口，仍受其 90% 上限约束 |
+| `NEKO_CLAUDE_RESIDENT` | `1` | 只读 Claude Code 主聊单槽常驻；设为 `0` 恢复逐轮冷启 |
+| `NEKO_AGY_RESIDENT` | `1` | AGY ACP 主聊单槽常驻；设为 `0` 恢复原有逐轮执行 |
 | `PERSONAL_AGENT_CODEX_HOME` | 自动解析 | 指定 Codex 配置目录，优先于 `config.toml` 与 `CODEX_HOME` |
 | `CODEX_SANDBOX` | `danger-full-access` | 普通执行任务的 Codex 沙箱设置，另可选 `workspace-write` 或 `read-only`。只读任务与独立工作树的限制见下文 |
 | `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |
 | `PERSONAL_AGENT_PLUGIN_REGISTRY` | 官方 `neko-plugins` 索引 | 自定义插件市场 HTTPS 索引地址或本地索引路径 |
+| `NEKO_PLUGIN_SANDBOX_IMAGE` | 空 | `python_process` 默认使用 Linux bubblewrap；指定本地可信 Python 镜像后用 Podman 或 Docker 隔离，不自动拉取。隔离不可用时不会退回普通 Python |
+| `NEKO_PLUGIN_ALLOW_ENV_PROXY` | `0` | 设为 `1` 允许插件 HTTP 客户端使用环境代理；也可对单个插件授权，不授予额外网络权限 |
+| `NEKO_STRICT_PLUGIN_SDK` | `0` | 设为 `1` 时，存在 SDK 导入边界审计警告的插件不能加载 |
+| `NEKO_PAIRED_DEVICE_RESTART` | `when_pending` | 已配对设备默认仅可处理待重启状态；`never` 禁止、`always` 允许主动重启。该项不授予更新权限，优先于 `server.paired_device_restart` |
 | `GRACEFUL_SHUTDOWN_TIMEOUT` | `15` | HTTP 优雅关机等待上限（秒） |
 | `NEKO_RESTART_CMD` | 空 | 外部重启 Hook 命令（优先于 `config.toml` 的 `server.restart_cmd`） |
 | `NEKO_RESTART_MODE` | `auto` | 可选 `auto` / `supervised` / `standalone` |
@@ -217,14 +237,15 @@ bash install.sh --service runit
 
 ### 让子任务使用本机开发工具
 
-只有写代码的子任务（`code` + `execute`）会优先使用本机已配置的 Java、Go、Cargo 和 Volta 工具目录。普通任务（`simple`、`complex`）沿用原有环境。调研、设计和评审任务保持只读。
+只有写代码的子任务（`code` + `execute`）会优先使用本机已配置的 Java、Go、Cargo 和 Volta 工具目录。普通任务（`simple`、`complex`）沿用原有环境。
 
 任务使用本轮分配的目录。重试时不会自行切回原仓库。
 
 - 各执行器沿用自己的登录方式和代理设置。不会加载终端启动脚本或复制整份本机环境。登录模型服务不代表已登录代码托管服务。
-- Codex 执行任务沿用 `CODEX_SANDBOX` 设置。独立工作树沿用宿主已有的隔离规则，即使设置为 `danger-full-access` 也最多使用 `workspace-write`。显式 `read-only` 始终生效。保留已有联网限制。需要在沙箱外执行命令时，请核对命令、账号和影响范围，确认仅对本次命令生效。其他命令行执行器使用各自的权限机制。
+- 在「联网搜索」设置中选择执行权限（`execution_permission_mode`）。默认 `standard` 对隔离工作树最多给予 `workspace-write`，L1 可轻确认并记住相同参数，L2 只批准一次，L3 拒绝。`full_access` 仅限可信设备，由宿主管理员启用；主聊与子任务可使用执行器支持的本机工具权限。它不扩大插件授权、转发宿主密钥或取消宿主 L3 检查。外部 CLI 自己执行的操作仍受其原生权限实现约束。
+- 聊天和任务默认联网。内置网页工具的 `intranet_access` 可选 `off`、`allowlist` 或 `allow_all`；未设置时标准模式默认关闭，完全访问默认允许。`intranet_allowlist` 接受精确域名或 IP 地址，逗号分隔。每次重定向会重新校验并固定解析结果。支持代理 Fake-IP 网段 `198.18.0.0/15`；元数据、链路本地地址始终禁止。此设置不改变定时网页盯梢或插件的网络权限，也不是对外部 CLI 的系统防火墙。
 - 使用 API 模型时，Linux 命令使用 bubblewrap，macOS 代码任务使用系统沙箱和独立临时目录。沙箱内可用的依赖可能少于终端。隔离工作目录不能保证远端账号只读。
-- 调研、设计和评审任务按只读模式运行。API 模型在这些任务中无法调用内置命令和文件写入工具。
+- `standard` 下调研、设计和评审保持只读，API 模型无法调用内置命令和文件写入工具。`full_access` 下这些任务可在 `/tmp` 生成临时脚本、截图和报告；不改仓库、不提交推送、不重启服务由任务契约约束，而非物理只读沙箱。联网时优先用原生或内置工具，需完整 HTML/CSS、渲染截图或抓取结果被截断时可在授权范围内用本机工具。关闭联网时不得用脚本绕过。
 
 ### Codex 子任务的项目约定与技能
 
@@ -238,7 +259,9 @@ Codex 启动时按工作目录发现项目约定。已知目标仓库时，给�
 
 ### 会话图片存储
 
-助手附图与后台任务回传的图片会复制到 `$AGENT_HOME/media/`。每条回复最多 4 张，每张最多 10 MiB，支持 PNG、JPEG、WebP 和 GIF。备份历史图片时请同时备份媒体目录和 SQLite。
+每条消息最多 5 件附件，每件最多 30 MiB。浏览器会尝试缩小超过 4 MiB 的 JPEG/PNG 并提示；不支持压缩时仍按原大小检查。Codex 的单帧读取上限为 96 MiB，提供方仍可能限制图片数量、总请求大小或回显帧长度。
+
+助手附图与后台任务回传的图片会复制到 `$AGENT_HOME/media/`。每条回复最多 4 张，每张最多 30 MiB，支持 PNG、JPEG、WebP 和 GIF。备份历史图片时请同时备份媒体目录和 SQLite。
 
 默认来源包括仓库工作目录、系统临时目录和 `$AGENT_HOME` 下的 `outputs`、`reports`、`uploads`、`router_workspace`。临时目录的图片必须属于服务进程的用户。可在 `$AGENT_HOME/config.toml` 中追加具体的绝对来源目录。启动时和之后每天回收孤儿文件，并在超出软上限时清理最旧的图片文件。聊天记录保留原文字及图片占位。将 `max_bytes` 设为 `0` 会在清理时回收所有已交付图片文件。仍待交付的图片保留至交付结算。图片缓存重用前会通过 Bearer 鉴权重新验证。
 
@@ -250,11 +273,23 @@ max_bytes = 1073741824
 
 ---
 
+## 后台每日额度与夜间整理预算
+
+在「模型与额度」中选择保护档位，或用 `/api/settings` 设置 `budget_preset: "custom"`。后台每日额度按本地午夜重置，主聊天不计入。Dreaming 的单次限额覆盖 Wiki 整理等阶段，计费 Token 同时受后台每日总额保护，调用次数单独计算。
+
+| 档位 | 每日后台 Token / 运行次数 | 每次 Dreaming Token / 调用次数 |
+| --- | ---: | ---: |
+| 轻量省用 | 10,000,000 / 100 | 500,000 / 15 |
+| 日常默认 | 120,000,000 / 900 | 4,500,000 / 90 |
+| 重度开发 | 360,000,000 / 2,400 | 15,000,000 / 180 |
+
+自定义项依次为 `budget_daily_tokens`、`budget_daily_runs`、`budget_dreaming_tokens`、`budget_dreaming_calls`。升级保留自定义数值。提高上限可能增加按量付费，第三方服务配额不变；`budget_dreaming_cloud_fallback` 默认仍关闭。单任务链与单次执行防循环限制不变。
+
 ## 声明式盯梢与本机事件
 
 - 通过 `POST /api/schedules` 或 `manage_schedule` 新建 `kind: "custom_watch"`。在 `watch` 中提供 `name`、`instruction`、`gate_type` 和 `gate_config`，例如 `gate_type: "json_field"` 配合 `gate_config: {"url":"https://example.org/status.json","json_path":"/status"}`。`daily` / `weekly` 使用 `at`，`weekly` 还需指定 `watch.weekdays`（周一为 0）；`interval` 提供 `watch.interval_minutes`（15–1440）。`POST /api/schedules/{id}/run` 手动检查，`GET /api/schedules/{id}/runs` 查看回执。
-- 网页盯梢只访问公开地址；支持简单 CSS 选择器或 JSON Pointer。默认首轮只建基线，304、同哈希及条件未命中不调用模型。只有宿主管理员通过 `HUB_CLI_CHECKS` 批准的固定探针可以运行；不能在盯梢参数中填写命令或任意参数。语义判定和触发分析使用已配置的无工具 HTTP 模型（内置 Ollama 或 DeepSeek 兼容接口），不会退回到可继承本机工具的 CLI。
-- `/api/settings` 的 `delivery_*` 项统一配置免打扰（默认本地时间 `23:00`–`08:00`）、24 小时去重和每日额度（默认 10 条，`custom` 可自定义）。`push_now` 仍受宿主门禁约束；安全审批不受免打扰和配额限制。延后项由已启用的定时晨报消费，手动预览不消费。
+- 网页盯梢只访问公开地址；支持简单 CSS 选择器或 JSON Pointer。新建盯梢每项每天默认最多调用 AI 18 次（`max_llm_runs_per_day` 可设 1–24，已有盯梢不变）。默认首轮只建基线，304、同哈希及条件未命中不调用模型。只有宿主管理员通过 `HUB_CLI_CHECKS` 批准的固定探针可以运行；不能在盯梢参数中填写命令或任意参数。语义判定和触发分析使用已配置的无工具 HTTP 模型（内置 Ollama 或 DeepSeek 兼容接口），不会退回到可继承本机工具的 CLI。
+- `/api/settings` 的 `delivery_*` 项统一配置免打扰（默认本地时间 `23:00`–`08:00`）、24 小时去重和每日推送额度（`delivery_daily_preset` 克制 5 条、日常默认 30 条、宽松 60 条，`custom` 可用 `delivery_daily_limit` 自定义），普通名额用完后另有 `delivery_urgent_reserve` 紧急名额（默认 9 条）。`push_now` 仍受宿主门禁约束；安全审批不受免打扰和配额限制。延后项由已启用的定时晨报消费，手动预览不消费。
 
 本机定时脚本可自行运行，再把已产生的结果传给 Neko，默认 `notify` 不调用模型：
 
@@ -294,7 +329,7 @@ sudo apt update && sudo apt install -y python3-venv
 
 ## 版本发布流程（维护者）
 
-1. 同步更新 `backend/version.py`、`pyproject.toml`、`frontend/package.json` 和 `frontend/package-lock.json` 的版本号，并在 `CHANGELOG.md` 添加变更记录。
+1. 同步更新 `backend/version.py`、`pyproject.toml`、`frontend/package.json` 和 `frontend/package-lock.json` 的版本号，并在 `CHANGELOG.md` 对应的 `## [X.Y.Z]` 标题下添加变更记录。`Unreleased` 不会被提取。应用内清单最多展示 5 条更新要点，每条最多 140 个字符。
 2. 执行 `python -m scripts.build_release --check --tag vX.Y.Z` 校验版本号与构建清单。
 3. 推送对应的 annotated tag 后，GitHub Actions Release 工作流会自动运行前后端检查、打包预构建归档，从 `CHANGELOG.md` 提取当版正文用作 Release 说明，并发布 `SHA256SUMS.txt`、含更新要点的 `release-manifest.json` 与 `install.sh`。
 4. 如需提前演练，可在 GitHub Actions 页面手动触发工作流并下载构建制品验证。

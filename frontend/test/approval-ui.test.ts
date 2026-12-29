@@ -141,6 +141,7 @@ test("ApprovalCard shows the permanent rule scope before approval and while savi
 
   const label = "允许写入目录 /workspace/shared";
   const item = makeItem({
+    risk_level: "L1",
     category: "out_of_workspace",
     action_summary: "写入 /workspace/shared/notes.txt",
     command_preview: null,
@@ -150,6 +151,9 @@ test("ApprovalCard shows the permanent rule scope before approval and while savi
   });
   const saving = Promise.withResolvers<void>();
   const onResolve = t.mock.fn((_id: string, _payload: ReturnType<typeof buildResolvePayload>) => saving.promise);
+  const strong = makeItem({ ...item, risk_level: "L2" });
+  await act(async () => root.render(createElement(ApprovalCard, { item: strong, onResolve })));
+  assert.doesNotMatch(container.textContent, /本会话放行|以后同类操作不再询问/);
   const native = { ...item, tool_name: "native_command" };
   await act(async () => root.render(createElement(ApprovalCard, { item: native, onResolve })));
   assert.match(container.textContent, /批准一次/);

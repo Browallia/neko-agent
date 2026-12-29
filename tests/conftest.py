@@ -1,3 +1,8 @@
+import os
+import shutil
+import subprocess
+import sys
+
 import pytest
 
 from backend.core import config
@@ -59,3 +64,20 @@ def memory_trust_home(monkeypatch, tmp_path):
     monkeypatch.setattr(storage, "MEM", home / "memory")
     storage.init()
     return home
+
+
+@pytest.fixture(scope="session")
+def require_bwrap():
+    """An installed bwrap may still be blocked by the runner's namespace policy."""
+    binary = shutil.which("bwrap")
+    if sys.platform != "linux" or not binary:
+        pytest.skip("Linux bubblewrap unavailable")
+    probe = subprocess.run(
+        [binary, "--unshare-all", "--ro-bind", "/", "/", "--", "true"],
+        capture_output=True, text=True, timeout=10, env={**os.environ, "LC_ALL": "C"},
+    )
+    if probe.returncode:
+        reason = probe.stderr.strip()
+        if any(msg in reason.lower() for msg in ("operation not permitted", "permission denied", "no permissions to create")):
+            pytest.skip(f"runner denies bubblewrap namespaces: {reason}")
+        pytest.fail(f"bubblewrap probe failed ({probe.returncode}): {reason}")

@@ -15,6 +15,7 @@ import "./pending-inbox.css";
 type ApprovalPayload = { decision: ApprovalDecisionScope; reason: string };
 
 type Props = {
+  submitting?: Record<number, { phase: string }>;
   items: PendingItem[];
   focusApprovalId?: string;
   receipts: Record<string, DecisionUpdate>;
@@ -97,7 +98,8 @@ function InboxRow({ item, live, receipt, clientId, held, hoverBlocked, onCollaps
   );
 }
 
-function DecisionRowActions({ item, onSubmit, onDismiss }: {
+function DecisionRowActions({ item, onSubmit, onDismiss, busy }: {
+  busy?: boolean;
   item: Extract<PendingItem, { kind: "decision" }>;
   onSubmit: Props["onSubmit"];
   onDismiss: Props["onDismissDecision"];
@@ -121,7 +123,7 @@ function DecisionRowActions({ item, onSubmit, onDismiss }: {
   }
   return <>
     <DecisionCard key={item.state_version} inbox turnId={item.message_id}
-      decision={item.decision} submitting={submitting}
+      decision={item.decision} submitting={submitting || busy}
       onSubmit={(text, reply) => void send(() => onSubmit(item, text, reply))}
       onDismiss={mode => void send(() => onDismiss(item, mode))} />
     {error && <p className="decision-inbox-error" role="alert">{error}</p>}
@@ -233,7 +235,7 @@ export function PendingInboxDrawer(props: Props) {
           </div>
           {item.kind === "approval"
             ? <ApprovalCard item={item.approval} compact inbox onResolve={(_, payload) => props.onApproval(item, payload)} />
-            : <DecisionRowActions item={item} onSubmit={props.onSubmit} onDismiss={props.onDismissDecision} />}
+            : <DecisionRowActions busy={props.submitting?.[item.message_id]?.phase === "accepting"} item={item} onSubmit={props.onSubmit} onDismiss={props.onDismissDecision} />}
         </article>
       </InboxRow>
     );

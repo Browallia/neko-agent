@@ -30,6 +30,7 @@ LEASE = 180
 FAILURE_LIMIT = 5
 WEBHOOK_WINDOW = 60
 BRIEFING_TIMEOUT = 3.0
+BRIEFING_REFRESH_TIMEOUT = 12.0  # bounded late fill; never on the publication path
 PLUGIN_HOST_PREFS_PREFIX = "plugin_host_prefs:"
 
 
@@ -65,6 +66,8 @@ class Package:
     config: dict
     secrets: dict = field(repr=False)
     approved: bool = False
+    added_grants: list[str] = field(default_factory=list)
+    escalation: bool = False
     instance: PluginBase | None = None
     modules: PackageModules | None = None
     services: ServiceSupervisor | None = None

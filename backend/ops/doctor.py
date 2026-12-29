@@ -340,6 +340,15 @@ def _diagnostic_material(root, *, cli=False):
         for pattern, event in _LOG_EVENTS
         if re.fullmatch(pattern, line)
     ]
+    try:
+        with _readonly_database(root, cli=cli) as db:
+            for name, count in db.execute("""SELECT event,sum(count) FROM runtime_event_counts
+                    WHERE day>=date('now','-29 days') AND (event='proposal_missing'
+                    OR event GLOB 'card_validation_failed*') GROUP BY event"""):
+                if re.fullmatch(r"proposal_missing|card_validation_failed(?:_[a-z_]{1,32})?", name):
+                    lines.append(f"{name}: {int(count)}")
+    except (sqlite3.Error, OSError, ValueError):
+        pass
     return exact, lines[-15:]
 
 

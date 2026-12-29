@@ -51,6 +51,28 @@ def test_bearer_credentials_stay_redacted(phrase):
     assert "[已隐藏]" in step_summary.redact_sensitive(phrase)
 
 
+@pytest.mark.parametrize("alias", ["actions", "next_actions", "action", "后续动作", "可执行动作"])
+def test_closeout_aliases_actions_and_next_actions_to_next(alias):
+    actions = "开发常驻适配器；补测缓存过期路径"
+    data, _ = closeout.extract_closeout(f"<closeout>\n{alias}: {actions}\n</closeout>")
+    assert data == {"next": actions}
+    assert subtask_review._extract_actions(data) == ["开发常驻适配器", "补测缓存过期路径"]
+
+
+@pytest.mark.parametrize(("mode", "guidance"), [
+    ("execute", "阶段性验证/冒烟/PoC/试跑"),
+    ("research", "纯知识检索或已完成问答"),
+    ("review", "可合入或存在明确的 P0/P1 待修项"),
+])
+def test_worker_mode_contract_describes_stage_gate_next(mode, guidance):
+    contract = runners.task_mode_contract(mode)
+    assert guidance in contract and "省略 next" in contract
+    if mode in ("research", "review"):
+        assert "描述本任务报告是否交付完整" in contract
+    assert "需用户拍板推进" in closeout.CLOSEOUT_PROMPT_CONTRACT
+    assert "任务已完全闭环则省略" in closeout.CLOSEOUT_PROMPT_CONTRACT
+
+
 @pytest.mark.parametrize("next_step", ["", "无", "[已隐藏]", "查看完整报告与改动细节", "继续推进"])
 def test_successful_review_without_action_has_no_options(next_step):
     assert subtask_review._default_options({"status": "done"}, {"next": next_step}) is None
@@ -399,7 +421,8 @@ def test_harness_prompt_enforces_router_worker_layering_and_purity(monkeypatch, 
     _init_env(monkeypatch, tmp_path)
     static = harness.build_static_prefix()
     routing = static.split("## Routing\n", 1)[1].split("\n## ", 1)[0]
-    assert "150–500 chars for routine replies" in routing
+    assert "150–250 chars for routine replies" in routing
+    assert "linked Markdown report" in static
     assert "Native tools are read-only by default" in routing
     assert "immediately call `dispatch_subtask` for any code edit, repo write, build, test suite" in routing
     shared = harness.build_shared_rules(can_delegate=True)
@@ -413,12 +436,12 @@ def test_harness_prompt_enforces_router_worker_layering_and_purity(monkeypatch, 
 
 
 @pytest.mark.parametrize("with_decision", [False, True])
-def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_summary(
+def test_main_chat_long_reply_archives_to_memory_reports_and_preserves_markdown(
     monkeypatch, tmp_path, with_decision
 ):
     root = _init_env(monkeypatch, tmp_path, token="main-report-token")
 
-    long_clean = (_RESEARCH_ANSWER + "\n### 安装体验\n\n" + "安装入口随后可从菜单访问。" * 100).strip()
+    long_clean = (_RESEARCH_ANSWER + "\n### 安装体验\n\n" + "安装入口随后可从菜单访问。" * 400 + "\n\n|项目|结果|\n|---|---|\n|验证|通过|\n\n```txt\n完整代码\n```\n尾声").strip()
     leaked_long = _RESEARCH_DRAFT + long_clean
     assert len(long_clean) > reply_sanitizer.MAIN_CHAT_REPORT_LIMIT
     args = {
@@ -475,14 +498,8 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_
     assert report_file.exists()
     assert report_file.read_text(encoding="utf8") == long_clean
 
-    # Reply stored in DB & returned on done is a concise structured summary without self-talk or ellipsis
-    assert "非常清晰完整了" not in turn["reply"]
-    assert "不需要调用其他应用工具" not in turn["reply"]
-    assert "…" not in turn["reply"]
-    assert len(turn["reply"]) <= reply_sanitizer.MAIN_CHAT_SUMMARY_LIMIT + 40
-    assert "- **`/manifest.webmanifest` 核心配置**：安装后以独立窗口打开。" in turn["reply"]
-    assert "{" not in turn["reply"]
-    assert "HTML 示例" in turn["reply"]
+    assert turn["reply"] == long_clean
+    assert 0 < len(turn["reply_preview"]) <= 250
     frames = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
     assert [frame["delta"] for frame in frames if "delta" in frame] == [turn["reply"]]
     assert turn["decision"] == card
@@ -845,3 +862,11 @@ def test_repaired_closeout_resets_risk_without_losing_chronological_evidence():
     assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == "done"
     assert not closeout.verification_failed(merged)
     assert closeout.verification_failed(closeout.merge_closeouts([failure, repair, failure]))
+
+
+def test_main_report_thresholds_keep_short_markdown_but_archive_details():
+    headings = "## A\n## B\n## C\n"
+    assert not reply_sanitizer.should_archive_main_reply((headings + "正文" * 150)[:250])
+    assert reply_sanitizer.should_archive_main_reply((headings + "正文" * 200)[:375])
+    assert not reply_sanitizer.should_archive_main_reply("文" * 400)
+    assert reply_sanitizer.should_archive_main_reply("文" * 500)

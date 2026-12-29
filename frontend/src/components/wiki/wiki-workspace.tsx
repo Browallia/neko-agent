@@ -444,16 +444,17 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     refreshData(saved);
     changed();
   }
-  async function write(method: "PUT" | "DELETE", patch?: object, after?: () => void) {
+  async function write(method: "PUT" | "DELETE" | "POST", patch?: object, after?: () => void) {
     if (!page || pending.current) return;
     pending.current = true;
     setSaving(true);
     setOperationError("");
     try {
-      const result = await wikiRequest<WikiPage>(api, `wiki/${page.id}`, method, patch);
+      const path = `wiki/${page.id}` + (method === "POST" ? "/resolve-conflict" : "");
+      const result = await wikiRequest<WikiPage>(api, path, method, patch);
       pending.current = false;
       detailRequest.current?.abort();
-      if (method === "PUT") {
+      if (method !== "DELETE") {
         dirty.current = false;
         setDetail({ id: page.id, page: result });
       } else {
@@ -468,7 +469,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
         rememberPage();
       }
       after?.();
-      refresh(method === "PUT" ? result : undefined);
+      refresh(method !== "DELETE" ? result : undefined);
     } catch (error) {
       setOperationError((error as Error).message);
     } finally {
@@ -601,7 +602,8 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
                 <WikiBody content={parseWikiMarkdown(draft.conclusions, "wiki-preview")} {...bodyProps} />
               </WikiReader>} />
           </Suspense> : <>
-            <WikiReader key={page.id} page={page} spaceName={spaceName ?? page.space_slug}>
+            <WikiReader key={page.id} page={page} spaceName={spaceName ?? page.space_slug} saving={saving}
+              onResolve={fingerprint => void write("POST", { fingerprint }, () => notify(tr("已核对")))}>
               {page.conclusions && <WikiBody content={content} {...bodyProps} />}
               {mobile && <div className="wiki-inline-inspector"><WikiInspector page={page} nodes={index.byId}
                 edges={(graph ?? emptyGraph).edges} toc={content.toc} active={activeHeading} jump={jump} openPage={openPage}

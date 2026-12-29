@@ -811,7 +811,7 @@ def test_outbound_plugin_tools_request_approval_by_tool(
     root, monkeypatch, name, metadata, approval_required, permission,
 ):
     if permission == "network:loopback":
-        approval_required = metadata["risk_level"] == "L2"
+        approval_required = metadata["risk_level"] == "L2" or metadata.get("side_effect") == "external_write"
     qualified_name = f"plugin__neko-post-reader__{name}"
     package = SimpleNamespace(
         official=False, manifest={"permissions": [permission]},

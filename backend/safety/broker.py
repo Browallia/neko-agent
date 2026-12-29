@@ -1,17 +1,14 @@
-"""In-flight approval broker: dual async/sync waiters, one-time HMAC tokens, audit log, and crash recovery."""
+"""In-flight approval broker: dual async/sync waiters, one-time action tokens, audit log, and crash recovery."""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
 import json
 import logging
 import os
 import secrets
 import sqlite3
 import threading
-import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
@@ -21,6 +18,7 @@ from typing import Any, Literal
 
 from backend.core import config, decision_state, events
 from backend.core.storage import database, reply_anchor
+from backend.safety import action_tokens
 from backend.safety.policy import (
     PolicyDecision,
     PolicyEngine,
@@ -119,7 +117,6 @@ class ApprovalBroker:
         self._waiters: dict[str, _Waiter] = {}
         # (turn_key, fingerprint) -> consecutive denial count in the same turn
         self._turn_denials: dict[tuple[str, str], int] = {}
-        self._token_secret = secrets.token_bytes(32)
         self._hook_secret = secrets.token_urlsafe(32)
         # Optional subtask lifecycle callbacks wired by backend.runtime.subtasks
         self._on_subtask_enter_wait: Callable[[int, int, str, str], None] | None = None
@@ -145,44 +142,12 @@ class ApprovalBroker:
         self._on_subtask_exit_wait = on_exit
         self._on_subtask_keepalive = on_keepalive
 
-    # --- One-time Anti-Replay HMAC Token ---
-
-    def _sign_token_mac(self, approval_id: str, fingerprint: str, expires_ts: int) -> str:
-        msg = f"{approval_id}|{fingerprint}|{expires_ts}".encode()
-        return hmac.new(self._token_secret, msg, hashlib.sha256).hexdigest()
-
-    def issue_token(self, approval_id: str, fingerprint: str, ttl_sec: int = 120) -> str:
-        expires_ts = int(time.time()) + max(10, ttl_sec)
-        mac = self._sign_token_mac(approval_id, fingerprint, expires_ts)
-        return f"{approval_id}.{expires_ts}.{mac}"
-
-    def verify_and_consume_token(self, token: str | None, expected_fingerprint: str) -> bool:
-        """Verify HMAC signature, expiry, fingerprint binding, and atomically mark consumed_at."""
-        if not token or not isinstance(token, str):
-            return False
-        parts = token.split(".")
-        if len(parts) != 3:
-            return False
-        approval_id, exp_str, mac = parts
-        if not exp_str.isdecimal():
-            return False
-        expires_ts = int(exp_str)
-        if time.time() > expires_ts:
-            return False
-        expected_mac = self._sign_token_mac(approval_id, expected_fingerprint, expires_ts)
-        if not hmac.compare_digest(mac, expected_mac):
-            return False
+    def verify_and_consume_token(self, token, expected_fingerprint, **binding) -> bool:
         try:
             with database() as db:
-                cur = db.execute(
-                    """UPDATE approvals
-                       SET consumed_at=?
-                       WHERE id=? AND status='approved' AND fingerprint=? AND consumed_at IS NULL""",
-                    (_now_iso(), approval_id, expected_fingerprint),
-                )
-                return cur.rowcount == 1
+                return action_tokens.consume(db, token, expected_fingerprint, _now_iso(), **binding)
         except sqlite3.Error:
-            logger.warning("Failed to consume approval token %s", approval_id)
+            logger.warning("Failed to consume approval token")
             return False
 
     # --- Audit Logging (SQLite + JSONL) ---
@@ -295,11 +260,13 @@ class ApprovalBroker:
         *,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
+        if decision.level not in ("L1", "L2"):
+            raise ValueError("仅 L1/L2 操作可发起审批")
         approval_id = approval_id or str(uuid.uuid4())
         created = _now_iso()
         expires = _expires_iso(ttl_sec)
         safe_preview = redact_preview(decision.preview, max_len=4000)
-        impact_json = json.dumps(decision.impact_scope or {}, ensure_ascii=False)
+        impact_json = json.dumps(dict(decision.impact_scope or {}, confirmation=decision.level), ensure_ascii=False)
         suggested_json = (
             json.dumps(decision.suggested_rule, ensure_ascii=False)
             if decision.suggested_rule
@@ -330,7 +297,7 @@ class ApprovalBroker:
                     ctx.subtask_id,
                     ctx.subtask_attempt,
                     ctx.adapter,
-                    "L3" if decision.level == "L3" else "L2",
+                    decision.level,
                     decision.category,
                     tool_name,
                     decision.summary,
@@ -344,6 +311,7 @@ class ApprovalBroker:
                     expires,
                 ),
             ).fetchone()
+            action_tokens.pending(db, row, decision)
         events.emit_domain_event("approval.required", {
             "approval_id": approval_id, "tool_name": tool_name,
             "summary": decision.summary, "scope_type": ctx.scope_type,
@@ -418,6 +386,8 @@ class ApprovalBroker:
             if not row:
                 raise KeyError("审批请求不存在")
             existing = _row_to_dict(row)
+            if existing["risk_level"] == "L3" and decision_scope != "deny":
+                raise ValueError("禁止批准 L3 操作")
             if existing["tool_name"] == "native_command" and decision_scope not in ("once", "deny"):
                 raise ValueError("此命令只能批准一次或拒绝")
             if existing["session_key"].startswith("lead:") and decision_scope == "rule":
@@ -427,6 +397,8 @@ class ApprovalBroker:
                 compatible_replay=decision_scope == row["decision_scope"],
             ):
                 return existing
+            if existing["risk_level"] == "L2" and decision_scope not in ("once", "deny"):
+                raise ValueError("高风险操作只能批准一次或拒绝")
             resolved_at = _now_iso()
             expires_at = datetime.fromisoformat(row["expires_at"])
             if expires_at.tzinfo is None:
@@ -449,6 +421,7 @@ class ApprovalBroker:
                     (new_status, decision_scope, clean_reason or None, resolved_at,
                      guard.idempotency_key, client_id, approval_id, existing["version"]),
                 ).fetchone()
+                token = action_tokens.activate(db, approval_id) if new_status == "approved" else None
                 record = _row_to_dict(updated)
                 db.notify("briefing")
                 suggested = existing.get("suggested_rule") or {}
@@ -465,11 +438,6 @@ class ApprovalBroker:
             match_key = suggested.get("match_key") or f"fp:{existing['tool_name']}:{existing['fingerprint']}"
             self._policy.allow_for_session(existing["session_key"], match_key)
 
-        token = (
-            self.issue_token(approval_id, record["fingerprint"])
-            if new_status == "approved"
-            else None
-        )
         grant = ApprovalGrant(
             approved=(new_status == "approved"),
             status=new_status,
@@ -494,7 +462,7 @@ class ApprovalBroker:
         row = db.execute(
             """UPDATE approvals
                SET status=?, decision_reason=?, resolved_at=?, version=version+1
-               WHERE id=? AND status='pending'
+               WHERE id=? AND (status='pending' OR (status='approved' AND consumed_at IS NULL))
                RETURNING *""",
             (status, reason, resolved_at, approval_id),
         ).fetchone()
@@ -519,6 +487,9 @@ class ApprovalBroker:
 
     def cancel_for_subtask(self, subtask_id: int, reason: str = "子任务已取消", *, attempt: int | None = None) -> int:
         with database() as db:
+            db.execute("""UPDATE approvals SET status='cancelled',decision_reason=?,version=version+1
+                          WHERE subtask_id=? AND status='approved' AND consumed_at IS NULL AND (? IS NULL OR subtask_attempt=?)""",
+                       (reason, subtask_id, attempt, attempt))
             rows = db.execute(
                 "SELECT id FROM approvals WHERE subtask_id=? AND status='pending' "
                 "AND (? IS NULL OR subtask_attempt=? OR subtask_attempt IS NULL)",
@@ -530,8 +501,23 @@ class ApprovalBroker:
                 count += 1
         return count
 
+    def revoke_message(self, db, message_id):
+        reason = "确认卡已关闭或被替代"
+        db.execute("""UPDATE approvals SET status='cancelled', decision_reason=?,version=version+1
+                      WHERE message_id=? AND status='approved' AND consumed_at IS NULL""", (reason, message_id))
+        rows = db.execute("SELECT id FROM approvals WHERE message_id=? AND status='pending'",
+                          (message_id,)).fetchall()
+        for (aid,) in rows:
+            record = self._write_terminal(db, aid, "cancelled", reason, _now_iso())
+            if record:
+                grant = ApprovalGrant(approved=False, status="cancelled", approval_id=aid, reason=reason)
+                db.after_commit(lambda r=record, g=grant: self._release_waiter(r, g))
+
     def cancel_for_message(self, message_id: int, reason: str = "用户停止了当前回复") -> int:
         with database() as db:
+            db.execute("""UPDATE approvals SET status='cancelled',decision_reason=?,version=version+1
+                          WHERE message_id=? AND status='approved' AND consumed_at IS NULL""",
+                       (reason, message_id))
             rows = db.execute(
                 "SELECT id FROM approvals WHERE message_id=? AND status='pending'",
                 (message_id,),
@@ -553,7 +539,7 @@ class ApprovalBroker:
             rows = db.execute(
                 """UPDATE approvals
                    SET status='expired', decision_reason='服务重启，原挂起操作已取消', resolved_at=?, version=version+1
-                   WHERE status='pending'
+                   WHERE status='pending' OR (status='approved' AND consumed_at IS NULL)
                    RETURNING id""",
                 (resolved_at,),
             ).fetchall()
@@ -683,11 +669,11 @@ class ApprovalBroker:
             if cancel_task is not None:
                 wait_set.add(cancel_task)
             done, _ = await asyncio.wait(wait_set, timeout=ttl, return_when=asyncio.FIRST_COMPLETED)
-            if future in done:
-                grant = future.result()
-            elif cancel_task is not None and (cancel_task in done or (cancel_event and cancel_event.is_set())):
+            if (cancel_task is not None and cancel_task in done) or (token is not None and token.is_cancelled):
                 await asyncio.to_thread(self._finalize_terminal, approval_id, "cancelled", "任务已取消")
                 grant = ApprovalGrant(approved=False, status="cancelled", approval_id=approval_id, reason="任务已取消")
+            elif future in done:
+                grant = future.result()
             else:
                 timeout_msg = "审批超时未响应，按安全策略自动拒绝"
                 await asyncio.to_thread(self._finalize_terminal, approval_id, "expired", timeout_msg)

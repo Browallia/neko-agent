@@ -98,6 +98,13 @@ function RestartBanner({ update, showRestart = true }: { update: VersionUpdate; 
       <div className="release-actions">
         {update.canDismissRestart && <button type="button" className="pill"
           onClick={update.dismissRestart}>{tr("忽略")}</button>}
+        {update.canCancelRestart && <>
+          <button type="button" className="pill" disabled={Boolean(update.busy)}
+            onClick={() => void update.action("deferRestart")}>{tr("继续聊天并推迟重启")}</button>
+          <button type="button" className="pill" disabled={Boolean(update.busy)} onClick={() => {
+            if (window.confirm(tr("暂停领取新任务，等待正在执行的任务安全结束后重启？"))) void update.action("checkpoint");
+          }}>{tr("安全暂停任务并重启")}</button>
+        </>}
         {update.canCancelRestart && <button type="button" className="pill"
           disabled={Boolean(update.busy)} onClick={() => void update.action("cancelRestart")}>{tr("取消重启")}</button>}
         {showRestart && update.restartLabel && <button type="button" className="pill update-primary"

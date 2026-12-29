@@ -1,6 +1,8 @@
 """Portable web-search configuration shared by settings and runtime tools."""
 
+import ipaddress
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Literal, get_args
 from urllib.parse import urlsplit
@@ -11,12 +13,34 @@ SearchMode = Literal["auto", "native", "builtin", "off"]
 SearchProvider = Literal["duckduckgo", "searxng", "tavily", "brave"]
 
 DEFAULTS = dict(
+    execution_permission_mode="standard",
+    intranet_access="",
+    intranet_allowlist="",
     web_search_mode="auto",
     web_search_provider="duckduckgo",
     web_search_searxng_base_url="",
     web_search_tavily_api_key="",
     web_search_brave_api_key="",
 )
+
+
+def trusted_hosts(value: str) -> tuple[str, ...]:
+    hosts = []
+    for item in re.split(r"[,，\s]+", value.strip()):
+        if not item:
+            continue
+        try:
+            host = (str(ipaddress.IPv6Address(item[1:-1])) if item.startswith("[") and item.endswith("]")
+                    else str(ipaddress.ip_address(item)))
+            if "%" in host:
+                raise ValueError
+        except ValueError:
+            host = item.rstrip(".").encode("idna").decode().lower()
+            if len(host) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                                          for part in host.split(".")):
+                raise ValueError("请输入完整域名或 IP 地址，不含协议、端口或通配符") from None
+        hosts.append(host)
+    return tuple(dict.fromkeys(hosts))
 
 
 def searxng_url(value: str) -> str:
@@ -42,6 +66,14 @@ class WebSearchConfig:
     tavily_api_key: str = field(default="", repr=False)
     brave_api_key: str = field(default="", repr=False)
 
+    execution_permission_mode: str = "standard"
+    intranet_access: str = "off"
+    intranet_allowlist: tuple[str, ...] = ()
+
+    @property
+    def full_access(self):
+        return self.execution_permission_mode == "full_access"
+
     @classmethod
     def parse(cls, settings: dict) -> "WebSearchConfig":
         def string(key: str) -> str:
@@ -50,7 +82,16 @@ class WebSearchConfig:
 
         mode = string("web_search_mode")
         provider = string("web_search_provider")
+        full = string("execution_permission_mode") == "full_access"
+        access = string("intranet_access") or ("allow_all" if full else "off")
+        try:
+            hosts = trusted_hosts(string("intranet_allowlist"))
+        except ValueError:
+            hosts = ()
         return cls(
+            execution_permission_mode="full_access" if full else "standard",
+            intranet_access=access if access in ("off", "allowlist", "allow_all") else "off",
+            intranet_allowlist=hosts,
             mode=mode if mode in get_args(SearchMode) else "auto",
             provider=provider if provider in get_args(SearchProvider) else "duckduckgo",
             searxng_base_url=string("web_search_searxng_base_url"),

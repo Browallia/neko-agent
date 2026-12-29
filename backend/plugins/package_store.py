@@ -19,6 +19,8 @@ from backend.plugins.manifest import (
     PLUGIN_ID,
     load_manifest,
     markdown_path,
+    permission_diff,
+    permission_surface,
     version_key,
     workbench_asset_limit,
     workbench_asset_path,
@@ -149,6 +151,20 @@ async def registry(location, *, packages):
     return items
 
 
+def _approve_surface(db, package):
+    db.execute("INSERT OR REPLACE INTO plugin_grants VALUES (?,?)",
+               (package.id, json.dumps(permission_surface(package.manifest))))
+
+
+def _check_surface(db, package):
+    row = db.execute("SELECT surface FROM plugin_grants WHERE id=?", (package.id,)).fetchone()
+    if not row and (package.approved or package.official):
+        _approve_surface(db, package)
+        return
+    package.added_grants = permission_diff(json.loads(row[0]) if row else [], package.manifest)
+    package.escalation = bool(row and package.added_grants)
+
+
 async def external(
     kind,
     location,
@@ -192,7 +208,7 @@ async def external(
         async with lock:
             if previous and packages.get(plugin_id) is not previous:
                 raise PluginError("插件在下载期间已变更，请重试", 409)
-            package = read_package(source)
+            package = await asyncio.to_thread(read_package, source)
             destination = directory / package.id
             if not previous and (destination.exists() or destination.is_symlink()):
                 raise PluginError("插件已安装或目录被占用", 409)
@@ -213,6 +229,7 @@ async def external(
                         "UPDATE plugins SET enabled=0, approved_digest='' WHERE id=?",
                         (package.id,),
                     )
+                    _check_surface(db, package)
                     if previous:
                         destination.rename(backup)
                     source.rename(destination)
@@ -343,7 +360,7 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
 
 async def discover(plugin_id, *, read_package, directory, packages, load):
     try:
-        package = read_package(directory / plugin_id)
+        package = await asyncio.to_thread(read_package, directory / plugin_id)
         with storage.database() as db:
             db.execute("INSERT OR IGNORE INTO plugins (id) VALUES (?)", (plugin_id,))
             row = db.execute(
@@ -354,12 +371,13 @@ async def discover(plugin_id, *, read_package, directory, packages, load):
                 row["approved_digest"],
                 row["builtin_digest"],
             )
-            if package.official and not row["approved_digest"]:
+            _check_surface(db, package)
+            if package.official and not package.escalation and not row["approved_digest"]:
                 db.execute(
                     "UPDATE plugins SET builtin_digest=? WHERE id=?",
                     (package.fingerprint, plugin_id),
                 )
-            package.enabled = bool(row["enabled"]) and (
+            package.enabled = bool(row["enabled"]) and not package.escalation and (
                 package.official or package.approved
             )
             if row["enabled"] and not package.enabled:
@@ -615,12 +633,14 @@ def prepare_config(package, patch, clear, validate_values):
 def persist_enabled(package, enabled, fingerprint, *, confirm):
     plugin_id = package.id
     if enabled and (
-        (fingerprint is not None and fingerprint != package.fingerprint)
+        (package.escalation and fingerprint != package.fingerprint)
+        or (fingerprint is not None and fingerprint != package.fingerprint)
         or (confirm and not (package.official or package.approved) and not fingerprint)
     ):
         raise PluginError("请确认当前插件指纹后启用", 409)
     with storage.database() as db:
         if enabled:
+            _approve_surface(db, package)
             db.execute(
                 "UPDATE plugins SET enabled=1, approved_digest=? WHERE id=?",
                 ("" if package.official else package.fingerprint, plugin_id),
@@ -629,6 +649,8 @@ def persist_enabled(package, enabled, fingerprint, *, confirm):
             db.execute("UPDATE plugins SET enabled=0 WHERE id=?", (plugin_id,))
     if enabled:
         package.approved = True
+        package.escalation = False
+        package.added_grants = []
     package.enabled = enabled
 
 
@@ -647,6 +669,7 @@ def record_uninstall(plugin_id):
             "UPDATE plugins SET enabled=0, approved_digest='' WHERE id=?",
             (plugin_id,),
         )
+        db.execute("DELETE FROM plugin_grants WHERE id=?", (plugin_id,))
         db.execute("DELETE FROM plugin_delivery_log WHERE plugin_id=?", (plugin_id,))
         storage.delete_plugin_briefing_sections(db, plugin_id)
         db.execute(

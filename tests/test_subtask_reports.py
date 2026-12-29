@@ -141,6 +141,22 @@ def test_short_reply_keeps_inline_result(monkeypatch, tmp_path):
     assert not (root / "reports").exists()
 
 
+def test_medium_report_keeps_details_out_of_callback(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    storage.init()
+    tid = _task()
+    answer = "推荐按批次迁移，抽样核对 42 条记录。"
+    report = f"## 结论\n\n{answer}\n\n## 核验明细\n\n" + "每个阶段都记录结果和证据。\n" * 40
+    subtasks.finish(tid, 1, "done", result=report)
+    with storage.database() as db:
+        task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        reply = storage.fetch_turn(db, task["result_message_id"])["reply"]
+    assert answer in reply and len(reply) <= 250
+    assert (tmp_path / "reports" / task["report_path"]).read_text() == report.strip()
+
+
 @pytest.fixture
 def delivery_root(monkeypatch, tmp_path):
     root = tmp_path / "agent"

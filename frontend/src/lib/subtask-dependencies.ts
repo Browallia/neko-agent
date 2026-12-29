@@ -17,7 +17,7 @@ export function readDependencies(task: TaskDependencies): number[] {
 }
 
 /** Group and order the supplied tasks, keeping external references on their rows. */
-export function groupSubtaskDependencies<T extends TaskDependencies>(tasks: readonly T[]) {
+export function groupSubtaskDependencies<T extends TaskDependencies>(tasks: readonly T[], groupKey?: (task: T) => string | null | undefined) {
   const byId = new Map(tasks.map(task => [task.id, { task, dependencies: readDependencies(task) }]));
   const upstream = new Map<number, number[]>();
   const downstream = new Map<number, number[]>();
@@ -31,6 +31,15 @@ export function groupSubtaskDependencies<T extends TaskDependencies>(tasks: read
     }
   }
 
+  // A shared pipeline groups rows visually without inventing dependency edges.
+  const peers = new Map<string, number[]>();
+  for (const task of tasks) {
+    const key = groupKey?.(task);
+    if (key) {
+      if (!peers.has(key)) peers.set(key, []);
+      peers.get(key)!.push(task.id);
+    }
+  }
   const seen = new Set<number>();
   const groups = [];
   // The first encountered member is the component's minimum ID, not necessarily its root task.
@@ -39,7 +48,10 @@ export function groupSubtaskDependencies<T extends TaskDependencies>(tasks: read
     const members = [id];
     seen.add(id);
     for (const node of members) {
-      for (const neighbor of [...upstream.get(node)!, ...(downstream.get(node) ?? [])]) {
+      const key = groupKey?.(byId.get(node)!.task);
+      const related = key && peers.get(key);
+      if (key) peers.delete(key);
+      for (const neighbor of [...upstream.get(node)!, ...(downstream.get(node) ?? []), ...(related || [])]) {
         if (seen.has(neighbor)) continue;
         seen.add(neighbor);
         members.push(neighbor);

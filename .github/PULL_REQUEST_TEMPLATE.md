@@ -9,8 +9,9 @@
 <!-- Paste the exact commands run and their results / 粘贴实际执行的验证命令与结果 -->
 
 - [ ] `.venv/bin/ruff check backend neko_plugin_sdk tests scripts` —
+- [ ] `.venv/bin/python -m scripts.check_guardrails` —
 - [ ] `.venv/bin/python -m pytest -q` (and targeted tests / 及定向测试) —
-- [ ] `(cd frontend && npx tsc --noEmit && npm run build && npm test)` —
+- [ ] `(cd frontend && npm ci && node scripts/check-plugin-ids.mjs && npx tsc --noEmit && npm test && npx vitest run && npm run build)` —
 - [ ] UI screenshots attached if applicable (Desktop + 390px mobile, light & dark) / 如涉及 UI 改动已附桌面端与 390px 移动端（浅/深色）截图
 
 ## Self-Review Checklist / 提 PR 前自我评审清单

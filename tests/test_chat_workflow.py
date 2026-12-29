@@ -1524,7 +1524,7 @@ def test_agy_text_permissions(monkeypatch, auxiliary, web, expected):
      {"input_tokens": 120, "output_tokens": 0, "context_tokens": 120}),
     ("", {}, None, {"context_tokens": 210}),
 ])
-def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, usage_data, total, meta):
+def test_agy_image_reply_emits_session_and_usage(monkeypatch, tmp_path, auxiliary, text, usage_data, total, meta):
     from base64 import b64encode
     from contextlib import asynccontextmanager
 
@@ -1536,11 +1536,15 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, u
     @asynccontextmanager
     async def fake_proc(*args, **kwargs):
         cmd = args[0]
-        assert cmd[-2:] == ["acp", "--sandbox"]
         if auxiliary:
             assert cmd[1] == "--settings"
             assert set(json.loads(cmd[2])["permissions"]["deny"]) == AGY_DENY
+            assert cmd[3:] == [
+                "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false",
+                "--log-file", str(tmp_path / "acp.log"), "--cli-log-file", str(tmp_path / "cli.log"),
+            ]
         else:
+            assert cmd[-2:] == ["acp", "--sandbox"]
             assert "--settings" not in cmd
         yield object()
 
@@ -1562,6 +1566,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, u
             if method == "initialize":
                 return {"agentCapabilities": {"promptCapabilities": {"image": True}}}
             if method == "session/new":
+                assert params["mcpServers"] == []
                 return {
                     "sessionId": "acp-sess-123",
                     "modes": {"currentModeId": "plan", "availableModes": [{"id": "plan"}]},
@@ -1588,7 +1593,8 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, u
     async def verify():
         turn = RuntimeTurn(
             messages=[{"role": "user", "content": text}],
-            auxiliary=auxiliary, allow_native_tools=False,
+            auxiliary=auxiliary, isolated_auxiliary=auxiliary, allow_native_tools=False,
+            workdir=str(tmp_path),
             images=[("image/png", PNG), ("image/jpeg", JPEG)],
         )
         events = [e async for e in agy.AgyAdapter().stream(turn)]
@@ -2168,3 +2174,19 @@ def test_pending_inbox_reaches_old_cards_and_replays_one_reply(agent_home, monke
     asyncio.run(verify())
     with storage.database() as db:
         assert db.execute("SELECT count(*) FROM messages WHERE content='选择复核'").fetchone()[0] == 1
+
+
+def test_large_attachment_and_codex_frame(agent_home, monkeypatch):
+    from backend.core import media
+    from backend.runtime.adapters.codex import CODEX_LINE_LIMIT
+
+    limit = 30 << 20
+    assert media.MAX_IMAGE_BYTES == media.MAX_ATTACHMENT_BYTES == limit
+    assert CODEX_LINE_LIMIT > 2 * (limit * 4 // 3)
+    monkeypatch.setattr(web, 'respond', lambda *args, **kw: {'sizes': [len(item[2]) for item in args[5]]})
+
+    async def verify():
+        async with _client() as client:
+            response = await client.post('/api/chat/upload', files={'file': ('image.png', PNG.ljust(limit, b'x'), 'image/png')})
+            assert response.json() == {'sizes': [limit]}
+    asyncio.run(verify())

@@ -1,3 +1,4 @@
+import { SettingsSection } from "./settings-section";
 import { tr } from "../i18n/index.ts";
 import { useState } from "react";
 import type { AppApi } from "../lib/batch-a";
@@ -24,8 +25,7 @@ export function VoiceSettings({ api, configured, onChange }: { api: AppApi; conf
         ? tr("请检查转写服务地址和识别方式。") : tr("暂时没能保存，请重试。"));
     } finally { setWorking(false); }
   }
-  return <details className="card batch-voice-settings">
-    <summary>{tr("语音速记 ·")} {configured ? tr("已接入转写服务") : tr("优先使用浏览器听写")}</summary>
+  const form = <div className="card batch-voice-settings">
     <p>{tr("浏览器不能听写时，可用你接入的语音服务把录音转成文字。只有主机可以更改。")}</p>
     {window.isSecureContext ? <form onSubmit={event => {
       event.preventDefault();
@@ -39,5 +39,8 @@ export function VoiceSettings({ api, configured, onChange }: { api: AppApi; conf
       </div>
     </form> : <p>{tr("请使用加密连接，或在主机上修改。")}</p>}
     {notice && <p role="status">{notice}</p>}
-  </details>;
+  </div>;
+  return <SettingsSection id="voice" label={tr("语音速记")} value={configured ? tr("已接入转写服务") : tr("优先使用浏览器听写")}>
+    {form}
+  </SettingsSection>;
 }

@@ -87,7 +87,7 @@ def test_upgrade_preserves_every_column_index_and_both_directions_of_foreign_key
     assert storage.schema_version() == previous_schema
     for _ in range(2):
         storage.init()
-        assert storage.schema_version() == DB_SCHEMA_VERSION == 4
+        assert storage.schema_version() == DB_SCHEMA_VERSION == 5
         with storage.database() as db:
             assert dict(db.execute("SELECT * FROM subtasks").fetchone()) == {
                 **old, "owner": "main", "dispatch_key": None,
@@ -241,20 +241,20 @@ def test_owned_worker_contract_is_shared_by_cli_api_and_fresh_followup(mode):
     cli = runners.build_cli_prompt(task, messages)
     followup = runners.build_followup_prompt(task, [], "继续")
     for text in [messages[0]["content"], cli, followup]:
-        assert text.count("<closeout>") == 1
+        assert text.count("<closeout>\nstatus:") == 1
         assert "blocker_kind:" in text and "answer:" in text and "verified:" in text
-        assert "向用户汇报" not in text and "Executive summary" not in text and "平滑重启" not in text
+        assert "Executive summary" not in text and "以 Neko 的口吻" not in text
         assert ("只读" in text) == (mode != "execute")
-        assert "未经授权" in text
+        assert text.count(runners.task_mode_contract(mode)) == 1
     assert "核实范围" in followup and "继续" in followup
-    assert "向用户汇报" in runners.build_cli_prompt({**task, "owner": "main"}, [])
+    assert "Executive summary" in runners.build_cli_prompt({**task, "owner": "main"}, [])
 
 
 def test_owned_resume_with_no_completed_reply_keeps_assignment_and_user_limits():
     task = dict(owner=A, title="核查", prompt="核对本地变更", task_mode="review",
                 native_session_id="started", _followup_prompt="继续")
     prompt, _, _ = runners._native_worker_prompt(task, [])
-    assert "核对本地变更" in prompt and "继续" in prompt and "只读评审" in prompt
+    assert "核对本地变更" in prompt and "继续" in prompt and runners.task_mode_contract("review") in prompt
     task["_history_messages"] = [
         {"role": "assistant", "content": "结果" * 400 + "旧结果结尾"},
         {"role": "user", "content": "范围" * 400 + "不要提交"},
@@ -288,9 +288,12 @@ def test_owned_followup_restores_scope_once_on_fresh_session(monkeypatch):
     asyncio.run(subtasks.execute(subtasks.claim()))
     first, resumed = seen
     assert resumed[0] == extra
-    for text in (first[0], resumed[1], str(first[2]), str(resumed[2])):
+    def contents(messages):
+        return "\n".join(message["content"] for message in messages)
+
+    for text in (first[0], resumed[1], contents(first[2]), contents(resumed[2])):
         assert text.count(original) == text.count(assignment) == 1
-        assert "只读评审" in text
+        assert runners.task_mode_contract("review") in text
     assert resumed[1].count(extra) == 1 and resumed[2][-1]["content"] == extra
     assert owned_tasks.list_tasks(A)[0]["delivery_status"] == "done"
 
@@ -449,7 +452,7 @@ def test_blocked_budget_no_chat_and_cancellation():
         assert not db.execute("SELECT 1 FROM budget_pauses").fetchone()
     card, = owned_tasks.list_tasks(A)
     assert card["status"] == card["execution_status"] == card["delivery_status"] == "paused_budget"
-    assert card["progress"] == "已达到后台运行上限"
+    assert card["progress"] == "已达到 Token 消耗保护上限"
     claim, body = owned_tasks._claim()
     assert body["kind"] == "blocked" and "instruction" not in body
     owned_tasks._ack(claim, {"accepted": True, "status": "done"})

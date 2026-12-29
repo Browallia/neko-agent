@@ -24,6 +24,7 @@ from backend.plugins.modules import PluginGeneration
 from backend.plugins.sdk import PluginBase, RuntimeExecutionPort
 from backend.runtime import app_mcp, budget_guard, session_input, subtasks
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn
+from backend.runtime.adapters.base import RunnerResult
 from backend.runtime.adapters.codex import CodexAppServerAdapter, _thread_id
 from backend.runtime.lead import (
     TASK_TOOLS,
@@ -311,7 +312,16 @@ def test_same_tool_name_is_bound_to_the_calling_session(memory_trust_home, monke
             await host.invoke(canonical, {"project_id": "p"}, host.binding(canonical))
         assert "project_id" not in params["properties"] and not params["required"]
         assert not (await turn.invoke("follow_git", {"project_id": "q"}, "foreign"))["ok"]
-        assert (await turn.invoke("follow_git", {}, "local"))["ok"]
+        invocation = asyncio.create_task(turn.invoke("follow_git", {}, "local"))
+        broker = get_approval_broker()
+        async with asyncio.timeout(3):
+            while not (pending := broker.list_approvals(status="pending")):  # noqa: ASYNC110 - cross-thread publication
+                await asyncio.sleep(0.01)
+        (card,) = pending
+        assert card["risk_level"] == "L1" and card["tool_name"] == canonical
+        assert not calls
+        broker.resolve(card["id"], "once")
+        assert (await invocation)["ok"]
         assert calls == [("follow_git", {"project_id": "p"}, access.owner("p"))]
         assert access.caller_owner() is None
         assert scoped["parameters"]["required"] == ["project_id"]
@@ -399,6 +409,29 @@ def test_lead_task_calls_and_scoped_mcp(memory_trust_home, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("provider", "reported"), [("codex", 1000), ("claude", 50)])
+def test_lead_subscription_turn_discounts_cached_input(memory_trust_home, provider, reported):
+    async def execute(*_):
+        return RunnerResult(text="完成", tokens=reported, meta={
+            "input_tokens": 960, "cached_input_tokens": 950, "output_tokens": 40,
+        })
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        port = RuntimeExecutionPort(executor=execute, _owners=access)
+        task = dict(owner_id="p", request_id=str(uuid4()), target_provider=provider, prompt="检查")
+        result = await port.run_turn(task, [], None, asyncio.Event())
+        assert result.text == "完成"
+
+    asyncio.run(run())
+    with storage.database() as db:
+        (row,) = db.execute(
+            """SELECT provider,tier,tokens,effective_tokens,cached_tokens FROM budget_ledger
+               WHERE scope='lead' AND runs=0"""
+        ).fetchall()
+    assert tuple(row) == (provider, "cli_subscription", reported, 145, 950)
+
+
 def test_lead_budget_and_approval_do_not_use_main(memory_trust_home, monkeypatch):
     monkeypatch.delenv("NEKO_BUDGET_GUARD_DISABLED", raising=False)
 
@@ -408,8 +441,10 @@ def test_lead_budget_and_approval_do_not_use_main(memory_trust_home, monkeypatch
         task = dict(owner_id="p", request_id=str(uuid4()), target_provider="codex", prompt="检查")
         with storage.database() as db:
             budget_guard.record(db, "subtask", "codex", "cli_subscription", runs=10000)
+            hit = budget_guard.check(db, "cli_subscription")
+            assert hit and hit.reason == "runs"
         result = await port.run_turn(task, [], None, asyncio.Event())
-        assert "运行上限" in result.error
+        assert result.error == budget_guard.LIMIT_NOTICE
         turn = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
         policy, broker = get_policy_engine(), get_approval_broker()
         decision = policy.evaluate("mcp_example_write", {}, source="mcp", risk_hint="L2")
@@ -677,7 +712,8 @@ def test_owner_web_follows_settings_only_for_verified_input(memory_trust_home, m
             assert runners._search_settings(lead, auxiliary=True).mode == "off"
             if lead.direct_input:
                 fields = lead.schemas["dispatch_subtask"]["function"]["parameters"]["properties"]
-                assert "investigation" in fields["task_mode"]["description"]
+                dispatch = next(s["function"] for s in TOOLS if s["function"]["name"] == "dispatch_subtask")
+                assert fields["task_mode"] == dispatch["parameters"]["properties"]["task_mode"]
             return runners.RunnerResult(text="ok")
 
         port = RuntimeExecutionPort(executor=execute, _owners=access)
@@ -733,6 +769,18 @@ def test_only_answered_results_skip_plain_receipts(memory_trust_home, monkeypatc
         assert len(calls) == (1 if outcome == "success" else 2)
 
     asyncio.run(run())
+
+
+def test_read_only_worker_network_does_not_depend_on_chat_or_resident_flags():
+    from dataclasses import replace
+
+    worker = RuntimeTurn(messages=[], subtask_id=42, sandbox="read-only", allow_native_tools=True)
+    assert worker.shell_network_enabled
+    assert not replace(worker, subtask_id=None, main_session=True).shell_network_enabled
+    assert not replace(worker, owner_tools=True).shell_network_enabled
+    assert not replace(worker, auxiliary=True).shell_network_enabled
+    assert not replace(worker, allow_native_tools=False).shell_network_enabled
+    assert not replace(worker, sandbox="workspace-write").shell_network_enabled
 
 
 @pytest.mark.parametrize("owner,direct", [(False, True), (True, True), (True, False), (False, False)])

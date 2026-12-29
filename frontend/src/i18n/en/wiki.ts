@@ -1,6 +1,7 @@
 import type keys from "../zh/wiki.ts";
 
 export default {
+  "已核对": "Reviewed",
   "请填写标题和初始正文。": "Enter a title and some text.",
   "该空间已有同名专页，请从目录打开并编辑。": "A page with this name exists. Open it from the sidebar to edit.",
   "初始正文": "Page content",

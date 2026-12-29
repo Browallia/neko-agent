@@ -18,7 +18,7 @@ from typing import Any
 
 from backend.core import config, telemetry
 from backend.runtime import codex_catalog, codex_deepseek
-from backend.runtime.adapters import codex_resident
+from backend.runtime.adapters import codex_resident, resident_common
 from backend.runtime.adapters.base import (
     CodexMcpSnapshot,
     RuntimeEvent,
@@ -105,6 +105,10 @@ def _list_subtasks_dynamic_tools():
             "inputSchema": fn["parameters"], "deferLoading": False,
         }],
     }]
+
+
+# Two maximum-size images may be echoed inline (80 MiB of base64 plus framing).
+CODEX_LINE_LIMIT = 96 << 20
 
 
 async def _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
@@ -283,6 +287,7 @@ class CodexAppServerAdapter:
     name = "codex"
     native_web_search = True
     supports_mcp = True
+    supports_auxiliary_cli = True
 
     def __init__(self, *, name="codex", profile=None):
         self.profile = profile
@@ -339,15 +344,18 @@ class CodexAppServerAdapter:
         configs = list(self._mcp_configs(workdir))
         return CodexMcpSnapshot(
             self._has_external_mcp(configs), any(name == APP_MCP_NAME for name, _ in configs),
-            codex_resident.digest(configs),
+            resident_common.digest(configs),
         )
 
-    def _project_overrides(self, workdir):
+    def _project_overrides(self, workdir, *, auxiliary=False):
         # Codex merges TOML tables: `mcp_servers={}` does not clear lower layers.
         argv = ["-c", "features.apps=false", "-c", "features.plugins=false",
                 "-c", "features.code_mode=false"]
+        if auxiliary:
+            argv.extend(["-c", "features.skill_mcp_dependency_install=false",
+                         "-c", "features.in_app_browser=false"])
         for name, _ in self._mcp_configs(workdir):
-            if name in (APP_MCP_NAME, MCP_NAME) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            if (not auxiliary and name in (APP_MCP_NAME, MCP_NAME)) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
                 raise RuntimeFailure("本机 MCP 配置与项目工具冲突，无法隔离运行")
             argv.extend(["-c", f"mcp_servers.{name}.enabled=false"])
         return argv
@@ -593,9 +601,9 @@ class CodexAppServerAdapter:
         if turn.web_backend and not allow_native_tools and not turn.auxiliary:
             search_mode = "live" if turn.web_backend in ("native", "hybrid") else "disabled"
             argv.extend(["-c", f'web_search="{search_mode}"'])
-        if turn.isolated_checkout and allow_native_tools and turn.sandbox == "workspace-write":
-            # Do not inherit a user's broader network or extra write grants.
-            argv.extend(["-c", "sandbox_workspace_write.network_access=false",
+        if allow_native_tools and turn.sandbox == "workspace-write":
+            # Enable networking without expanding filesystem grants.
+            argv.extend(["-c", "sandbox_workspace_write.network_access=true",
                          "-c", "sandbox_workspace_write.writable_roots=[]"])
         if turn.owner_tools:
             if allow_native_tools:
@@ -612,13 +620,15 @@ class CodexAppServerAdapter:
                            and turn.sandbox == "workspace-write")
         base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
+        if turn.isolated_auxiliary:
+            argv.extend(await asyncio.to_thread(self._project_overrides, workdir, auxiliary=True))
         c1 = bool(
             turn.app_mcp_list_subtasks and turn.app_mcp_context and not use_bridge
             and not (turn.owner_tools or turn.auxiliary or turn.subtask_id is not None)
             and os.getenv("NEKO_CODEX_LIST_SUBTASKS_C1") != "0"
         )
         pool = codex_resident.eligible_host(turn, use_bridge=use_bridge)
-        context = codex_resident.load_context(turn) if pool else None
+        context = resident_common.load_context(turn) if pool else None
         if context is not None and context.get("memory_delivery_retry"):
             pool = None
         pid = None
@@ -631,7 +641,7 @@ class CodexAppServerAdapter:
             pool = None
         dev_instructions = (turn.system_static or "").strip() or (turn.system_prompt or "").strip()
         if pool:
-            digest = codex_resident.digest
+            digest = resident_common.digest
             pid = codex_resident.ProcessIdentity(
                 await asyncio.to_thread(os.path.realpath, argv[0]), self.name, str(self._codex_home()), workdir,
                 digest(base_env), digest(argv), turn.web_backend, app_web, c1,
@@ -641,7 +651,7 @@ class CodexAppServerAdapter:
                 mcp_snapshot.fingerprint, shell_network=turn.shell_network_enabled,
             )
         tid = (codex_resident.ThreadIdentity(
-            codex_resident.rollout_key(turn.session_id), codex_resident.digest(dev_instructions), model, turn.sandbox,
+            codex_resident.rollout_key(turn.session_id), resident_common.digest(dev_instructions), model, turn.sandbox,
         ) if pool else None)
 
         def app_args(ctx_path, secret_path):
@@ -653,14 +663,14 @@ class CodexAppServerAdapter:
         @asynccontextmanager
         async def connection():
             if pool:
-                async with pool.lease(pid, tid) as conn:
+                async with resident_common.main_slot("codex"), pool.lease(pid, tid) as conn:
                     conn.activate(turn, context, rotate=not conn.matches(tid))
                     if conn.rpc is None:
                         if context is not None:
                             await conn.open_mcp(turn, workdir, web_tools=app_web)
-                        resident_env = codex_resident.with_loopback_no_proxy(base_env) if context is not None else base_env
+                        resident_env = resident_common.with_loopback_no_proxy(base_env) if context is not None else base_env
                         proc = await conn.stack.enter_async_context(managed_process(
-                            argv, workdir, resident_env, capture_stderr=not self.profile,
+                            argv, workdir, resident_env, limit=CODEX_LINE_LIMIT, capture_stderr=not self.profile,
                         ))
                         conn.rpc, conn.experimental = await self._initialize(
                             proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused, c1,
@@ -673,8 +683,10 @@ class CodexAppServerAdapter:
                 model, cold_argv, base_env, allow_tools=allow_native_tools or turn.owner_tools,
                 metered_request=turn.metered_request,
             ) if use_bridge else nullcontext(base_env))
-            async with codex_resident.cold_writer(turn), bridge as child_env:
-                async with managed_process(cold_argv, workdir, child_env, capture_stderr=not self.profile) as proc:
+            selection = (resident_common.main_slot("codex")
+                         if resident_common.main_turn(turn) else nullcontext())
+            async with selection, codex_resident.cold_writer(turn), bridge as child_env:
+                async with managed_process(cold_argv, workdir, child_env, limit=CODEX_LINE_LIMIT, capture_stderr=not self.profile) as proc:
                     rpc, experimental = await self._initialize(
                         proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused, c1,
                     )
@@ -776,6 +788,8 @@ class CodexAppServerAdapter:
         }
         if self.profile:
             thread_opts["modelProvider"] = "custom"
+        if turn.isolated_auxiliary:
+            thread_opts["ephemeral"] = True
         if dev_instructions:
             thread_opts["developerInstructions"] = dev_instructions
         if model and model != "default" and not use_bridge:
@@ -843,6 +857,8 @@ class CodexAppServerAdapter:
                     }
                 ],
             }
+            if turn.shell_network_enabled:
+                turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": True}
             if include_image:
                 turn_params["input"].extend(
                     {"type": "image", "url": f"data:{mime};base64,{data}"}
@@ -854,8 +870,6 @@ class CodexAppServerAdapter:
             if model and model != "default" and not use_bridge:
                 turn_params["model"] = model
 
-            if turn.shell_network_enabled:
-                turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": True}
             turn_id, ready = await start_turn(turn_params)
             if ready is not None:
                 yield RuntimeEvent("meta", meta={"codex_ready": ready})
@@ -1324,6 +1338,7 @@ async def _approve_command(params, turn, thread_id, turn_id, cancel_event):
     decision = PolicyDecision(
         level="L2", category=policy.category, rule_id="l2.native_command", summary=summary,
         preview=preview,
+        canonical_resource=cwd, payload_sha256=policy.payload_sha256,
         fingerprint=compute_fingerprint("native_command", f"{cwd}\0{command}"),
     )
     grant = await broker.request_and_wait(

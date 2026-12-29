@@ -2,13 +2,30 @@
 
 import asyncio
 import json
+import sqlite3
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
-from backend.core import devices, events
+from backend.core import devices, events, storage
 
 router = APIRouter()
+
+
+def replay(cursor):
+    """Replay durable invalidations, never partial output or credentials."""
+    try:
+        with storage.readonly_database() as db:
+            db.execute("BEGIN")
+            low, high = db.execute("SELECT min(revision),max(revision) FROM message_revisions").fetchone()
+            if not high or cursor is None or not low - 1 <= cursor <= high:
+                return high or 0, []
+            # A large gap is handled by the normal history sync, not thousands of GETs.
+            changed = db.execute("SELECT DISTINCT message_id FROM message_revisions WHERE revision>? LIMIT 65",
+                                 (cursor,)).fetchall()
+            return high, [row[0] for row in changed] if len(changed) <= 64 else []
+    except (OSError, sqlite3.Error):
+        return 0, []
 
 
 @router.get("/api/events")
@@ -50,7 +67,15 @@ async def stream_events(request: Request = None):
                     if not joined:
                         yield encode({"type": "device_revoked"})
                         return
-                yield encode(sync_event())
+                sync = sync_event()
+                if request is not None:
+                    raw = request.headers.get("last-event-id", "") or (
+                        request.query_params.get("last_event_id", "") if request.scope.get("query_string") else ""
+                    )
+                    cursor = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 19 else None
+                    revision, changed = await asyncio.to_thread(replay, cursor)
+                    sync.update(last_event_id=revision, changed_ids=changed)
+                yield encode(sync)
             while True:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=20)

@@ -18,7 +18,12 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 
 from backend.core import config
 from backend.runtime import quotas, runners
-from backend.runtime.adapters import codex_resident, dsh_acp, dsh_config
+from backend.runtime.adapters import (
+    claude_resident,
+    codex_resident,
+    dsh_acp,
+    dsh_config,
+)
 
 api = APIRouter(prefix="/api/providers")
 
@@ -95,6 +100,7 @@ def persist(value: str):
         quotas.invalidate()
         dsh_acp.retire_main_session()
         codex_resident.retire_main_session()
+        claude_resident.retire_main_session()
         return key_status()
 
 
@@ -385,6 +391,6 @@ def custom_providers():
 async def refresh_custom_provider(provider_id: str):
     from backend.runtime.provider_registry import registry
     try:
-        return await registry.refresh_provider(provider_id)
+        return await registry.refresh_provider(provider_id, force=True)
     except KeyError as exc:
         raise HTTPException(404, '未知执行器') from exc

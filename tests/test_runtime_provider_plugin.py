@@ -104,6 +104,11 @@ def test_conflicts_singleflight_and_last_good():
         ).health.status == "degraded" and local.available_routes() == {
             "example": ["sample"]
         }
+        await local.refresh_provider("example")
+        calls = good.calls
+        assert local.get("example").retry_at > 0
+        await local.refresh_provider("example")
+        assert good.calls == calls
         await local.close(local.detach("first"))
         assert not local.snapshot() and good.closed
 
@@ -451,5 +456,45 @@ def test_initial_probe_retry_and_cross_loop_refresh():
         )
         assert health.available and probes == 3
         await local.remove_plugin("retry-plugin")
+
+    asyncio.run(run())
+
+
+def test_live_auxiliary_consent_and_hints():
+    from backend.plugins.sdk import ProviderCapabilities
+
+    async def run():
+        local = RuntimeProviderRegistry()
+        provider = Dummy('sample-provider')
+        caps = ProviderCapabilities()
+        provider.descriptor = lambda: ProviderDescriptor(provider.pid, 'Sample', capabilities=caps)
+
+        class Plugin:
+            async def get_runtime_providers(self):
+                return [provider]
+
+        package = SimpleNamespace(id='sample-plugin', manifest={'runtime_providers': {'aux_priority': 3}}, timeout=1)
+        await local.sync_plugin(package, Plugin())
+        assert not local.auxiliary_routes() and local.main_selectable(provider.pid)
+        caps = ProviderCapabilities(supports_auxiliary=True, aux_timeout_sec=2, cost_class='low', latency_class='fast')
+        await local.sync_plugin(package, Plugin())
+        assert local.auxiliary_routes() == {provider.pid: ['sample']}
+        with local.remote_routes(local.routing_snapshot):
+            remote = local.get_descriptor(provider.pid).capabilities
+            assert (remote.aux_priority, remote.aux_timeout_sec, remote.cost_class, remote.latency_class) == (3, 2, 'low', 'fast')
+        provider.fail = True
+        await local.refresh_provider(provider.pid)
+        await local.refresh_provider(provider.pid)
+        assert not local.auxiliary_routes() and local.main_selectable(provider.pid)
+        provider.fail = False
+        await local.refresh_provider(provider.pid, force=True)
+        assert local.auxiliary_routes()
+        for _ in range(2):
+            local.auxiliary_result(local.get(provider.pid), False)
+        await local.refresh_provider(provider.pid)
+        assert not local.auxiliary_routes()
+        await local.refresh_provider(provider.pid, force=True)
+        assert local.auxiliary_routes()
+        await local.remove_plugin(package.id)
 
     asyncio.run(run())

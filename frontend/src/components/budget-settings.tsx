@@ -1,14 +1,15 @@
-import { tr } from "../i18n/index.ts";
+import { SettingsSection } from "./settings-section";
+import { getLocale, tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 
 const fields = [
-  { key: "budget_pipeline_tokens", get label() { return tr("一条任务最多用多少模型用量"); }, max: 100_000_000 },
-  { key: "budget_pipeline_runs", get label() { return tr("一条任务最多运行几次"); }, max: 10_000 },
-  { key: "budget_task_steps", get label() { return tr("一次任务最多执行几步"); }, max: 10_000 },
-  { key: "budget_daily_tokens", get label() { return tr("一天最多用多少模型用量"); }, max: 100_000_000 },
-  { key: "budget_daily_runs", get label() { return tr("一天最多运行几次"); }, max: 10_000 },
-  { key: "budget_dreaming_tokens", get label() { return tr("夜间整理每次最多用多少模型用量"); }, max: 100_000_000 },
-  { key: "budget_dreaming_calls", get label() { return tr("夜间整理每次最多调用模型几次"); }, max: 10_000 },
+  { key: "budget_pipeline_tokens", get label() { return tr("单条任务 Token 上限"); }, max: 500_000_000 },
+  { key: "budget_pipeline_runs", get label() { return tr("单条任务最多运行次数"); }, max: 10_000 },
+  { key: "budget_task_steps", get label() { return tr("单次执行最多步数"); }, max: 10_000 },
+  { key: "budget_daily_tokens", get label() { return tr("每日 Token 上限"); }, max: 1_000_000_000 },
+  { key: "budget_daily_runs", get label() { return tr("每日最多运行次数"); }, max: 10_000 },
+  { key: "budget_dreaming_tokens", get label() { return tr("夜间整理 Token 上限"); }, max: 100_000_000 },
+  { key: "budget_dreaming_calls", get label() { return tr("夜间整理最多调用次数"); }, max: 10_000 },
 ] as const;
 
 type FieldKey = (typeof fields)[number]["key"];
@@ -26,10 +27,13 @@ export function BudgetSettings({ settings, busy, save }: {
   save: (patch: Record<string, string | number | boolean>) => void;
 }) {
   const [values, setValues] = useState<BudgetPreferences>(settings);
+  const format = (value: string) => Number(value).toLocaleString(getLocale());
   const preset = settings.budget_preset ?? "balanced";
   useEffect(() => setValues(settings), [settings]);
 
-  return (
+  const label = { strict: tr("轻量省用"), balanced: tr("日常默认"), relaxed: tr("重度开发"), custom: tr("自定义") };
+  return <SettingsSection id="budget" label={tr("Token 消耗保护")}
+    value={settings.budget_enabled === "false" ? tr("已关闭") : label[preset]}>
     <form className="card web-search-settings" onSubmit={(event) => {
       event.preventDefault();
       save({
@@ -37,24 +41,29 @@ export function BudgetSettings({ settings, busy, save }: {
         ...Object.fromEntries(fields.map(({ key }) => [key, Number(values[key])])),
       });
     }}>
-      <b>{tr("后台防烧钱保护")}</b>
       <label>
         <span>{tr("达到上限时暂停后台任务")}</span>
         <input type="checkbox" checked={settings.budget_enabled !== "false"} disabled={busy}
           onChange={event => save({ budget_enabled: event.target.checked })} />
       </label>
-      <p>{tr("任务暂停后，已完成的步骤和文件都会保留。你可以在主聊天里选择继续或停下。")}</p>
+      <p>{tr("暂停后，已完成的内容和文件都会保留。你可以在主聊天里选择继续或停下。")}</p>
       <label>
-        <span>{tr("后台任务运行上限")}</span>
+        <span>{tr("保护档位")}</span>
         <select value={preset} disabled={busy}
           onChange={event => save({ budget_preset: event.target.value })}>
-          <option value="strict">{tr("省钱优先")}</option>
-          <option value="balanced">{tr("省心默认（推荐）")}</option>
+          <option value="strict">{tr("轻量省用")}</option>
+          <option value="balanced">{tr("日常默认（推荐）")}</option>
           <option value="relaxed">{tr("重度开发")}</option>
           <option value="custom">{tr("自定义")}</option>
         </select>
       </label>
-      <p>{tr("同一条任务的子任务和自动续跑合并计算。每日上限在服务器当地午夜重置，你仍可以在主聊天里正常对话。")}</p>
+      <p>{tr("以 Token 消耗为主保护，运行次数和步数用于防卡死。同一任务的自动续跑合并计算，每日额度午夜重置，主聊天随时可用。")}</p>
+      {preset !== "custom" && settings.budget_daily_tokens && settings.budget_daily_runs && (
+        <p>{tr("每日后台：{0} Token，最多运行 {1} 次。", format(settings.budget_daily_tokens), format(settings.budget_daily_runs))}</p>
+      )}
+      {preset !== "custom" && settings.budget_dreaming_tokens && settings.budget_dreaming_calls && (
+        <p>{tr("每次夜间整理：{0} Token，最多调用 {1} 次。", format(settings.budget_dreaming_tokens), format(settings.budget_dreaming_calls))}</p>
+      )}
       {preset === "custom" && (
         <>
           {fields.map(({ key, label, max }) => (
@@ -72,7 +81,7 @@ export function BudgetSettings({ settings, busy, save }: {
         <input type="checkbox" checked={settings.budget_dreaming_cloud_fallback === "true"} disabled={busy}
           onChange={event => save({ budget_dreaming_cloud_fallback: event.target.checked })} />
       </label>
-      <p>{tr("夜间整理达到上限后，早报照常生成。订阅执行器按运行次数和步数保护，本机模型只在运行太久时暂停。")}</p>
+      <p>{tr("夜间整理达到上限后，早报照常生成。云端与订阅模型均计入 Token 保护（缓存上下文按 1 折折算），本机模型只在运行太久时暂停。")}</p>
     </form>
-  );
+  </SettingsSection>;
 }

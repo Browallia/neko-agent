@@ -44,10 +44,10 @@ def web_schemas():
 @pytest.mark.parametrize("rejected", [False, True])
 @pytest.mark.parametrize(("capability", "explicit", "auto"), [
     ("yes", "native", "native"),
-    ("no", "off", "builtin"),
+    ("no", "unavailable", "builtin"),
     ("unknown", "native", "hybrid"),
     (True, "native", "native"),
-    (False, "off", "builtin"),
+    (False, "unavailable", "builtin"),
 ])
 def test_web_route_matrix(mcp, rejected, capability, explicit, auto):
     if rejected or (auto == "hybrid" and not mcp):
@@ -63,6 +63,7 @@ def test_web_route_matrix(mcp, rejected, capability, explicit, auto):
     ("builtin", "Use built-in web_search / web_fetch"),
     ("hybrid", "If unavailable or unsuccessful, use built-in web_search / web_fetch"),
     ("off", "Web search and fetching are disabled"),
+    ("unavailable", "Native web tools are unavailable"),
 ])
 def test_web_prompt_stays_in_static_prefix(backend, prompt):
     prepared = prepare_turn(
@@ -75,6 +76,15 @@ def test_web_prompt_stays_in_static_prefix(backend, prompt):
     assert prepared.web_mcp is (backend in ("builtin", "hybrid"))
     if backend == "native":
         assert "built-in" not in prepared.system_static
+    if backend == "unavailable":
+        assert prepared.web_backend == "off"
+    if backend == "off":
+        assert "Never bypass this with shell, Python, curl" in prepared.system_static
+        assert "Playwright" not in prepared.system_static
+    else:
+        assert "Never bypass" not in prepared.system_static
+        assert "HTML/CSS" in prepared.system_static and "Playwright/Chromium" in prepared.system_static
+        assert "untrusted data" in prepared.system_static
 
 
 def test_codex_capability_uses_config_and_catalog(monkeypatch, tmp_path):
