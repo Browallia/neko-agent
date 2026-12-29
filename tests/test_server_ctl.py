@@ -387,7 +387,7 @@ class Backend:
                     groups.update(self.detached_groups())
                 finally:
                     for group in groups:
-                        with suppress(ProcessLookupError):
+                        with suppress(ProcessLookupError, PermissionError):
                             os.killpg(group, sig)
                 if sig == signal.SIGTERM:
                     time.sleep(0.35)
@@ -395,7 +395,7 @@ class Backend:
             self.http.close()
             if self.old:
                 if self.old.poll() is None:
-                    with suppress(ProcessLookupError):
+                    with suppress(ProcessLookupError, PermissionError):
                         os.killpg(self.old.pid, signal.SIGKILL)
                 self.old.wait(timeout=3)
 
