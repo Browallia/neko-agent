@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -742,13 +742,13 @@ class ReloadingContext:
                 return None
 
     @contextmanager
-    def borrow(self):
+    def borrow(self, *, blocking=True):
         """Fence admitted requests (including to_thread calls after cancellation)."""
         lock_path = os.getenv("NEKO_APP_REQUEST_LOCK")
         if not lock_path:
             yield
             return
-        with open(lock_path, "rb") as lock, file_lock.locked_fd(lock.fileno(), shared=True):
+        with open(lock_path, "rb") as lock, file_lock.locked_fd(lock.fileno(), shared=True, blocking=blocking):
             yield
 
     def call(self, state, name, arguments, *, request_id):
@@ -902,10 +902,20 @@ async def main() -> None:
         window = active.get("context_window", 128_000)
         if (web is not None and not active.get("memory_delivery_retry")
                 and name in web_names and name not in (active.get("blocked_tools") or ())):
-            turn = active.get("turn", {})
-            result = await web.call_web_tool(name, arguments, context_window=window,
-                                             turn_id=turn.get("_trust_turn_id") or turn.get("id"))
-            return _mcp_result(name, result)
+            # Stdio web calls bypass reloader.call(). Do not block the MCP loop
+            # behind a writer that may itself be waiting for another web call.
+            with ExitStack() as fence:
+                if reloader and listener_fd is None:
+                    try:
+                        fence.enter_context(reloader.borrow(blocking=False))
+                    except OSError:
+                        return _mcp_result(name, _INACTIVE_TURN)
+                    if active_state() is not state:
+                        return _mcp_result(name, _INACTIVE_TURN)
+                turn = active.get("turn", {})
+                result = await web.call_web_tool(name, arguments, context_window=window,
+                                                 turn_id=turn.get("_trust_turn_id") or turn.get("id"))
+                return _mcp_result(name, result)
 
         request_id = server.request_context.request_id
         if reloader:

@@ -38,6 +38,7 @@ from backend.runtime.adapters import (
 from backend.runtime.adapters.agy import agy_env as _cli_env
 from backend.runtime.adapters.base import READ_ONLY_TASK_MODES as READ_ONLY_TASK_MODES
 from backend.runtime.adapters.base import RunnerResult as RunnerResult
+from backend.runtime.adapters.base import RuntimeIndeterminateTurn
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.adapters.process import subtask_env, wait_or_cancel
 from backend.runtime.development import effective_workdir as _safe_workdir
@@ -1038,6 +1039,11 @@ async def run_claude(
         return RunnerResult(text=None, tokens=tokens, error=f"{provider} CLI 执行超时", meta=meta)
     except (RuntimeFailure, OSError, ValueError) as exc:
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        if is_copilot:
+            if reason := getattr(exc, "stop_reason", None):
+                meta["finish_reason"] = reason
+            if isinstance(exc, RuntimeIndeterminateTurn):
+                meta["indeterminate_turn"] = True
         return RunnerResult(text=None, tokens=tokens, error=str(exc), meta=meta)
 
     meta["duration_ms"] = int((time.monotonic() - started) * 1000)

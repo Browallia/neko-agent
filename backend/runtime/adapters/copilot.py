@@ -4,11 +4,11 @@ Supports:
 - Isolated COPILOT_HOME ($AGENT_HOME/native/copilot) so Neko never pollutes ~/.copilot/session-state
 - ACP v1 initialize handshake with elicitation form capability & github.com/copilot events
 - Native Queue (TurnControl.pop_next) & in-place `_session/steering` (with session/cancel fallback)
-- Session resume via ACP `session/load` and headless `copilot -p ... --resume` fallback
+- Session resume via ACP `session/load` only
 - Bidirectional `elicitation/create` (mode="form") -> Neko `present_options` card mapping
 - `session/request_permission` gated fail-closed through Neko L0-L3 safety policy & ApprovalBroker
 - `session/set_config_option` for `contextTier` (`default` / `long_context`), `model`, `reasoning_effort`
-- `--additional-mcp-config`, `--disable-builtin-mcps`, `--secret-env-vars`, `--usage-output-file`
+- `--additional-mcp-config`, `--disable-builtin-mcps`, `--secret-env-vars`, live usage events
 """
 
 from __future__ import annotations
@@ -19,32 +19,42 @@ import logging
 import os
 import shutil
 import tempfile
+import uuid
 from base64 import b64encode
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
+from contextvars import Context
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from backend.core import config, fs_security, process_control
+from backend.core import config, file_lock, fs_security, process_control
 from backend.runtime import app_mcp, copilot_catalog
+from backend.runtime.adapters import resident_common
 from backend.runtime.adapters.base import (
+    PendingMessage,
     RuntimeEvent,
     RuntimeFailure,
     RuntimeHealth,
     RuntimeIdleTimeout,
+    RuntimeIndeterminateTurn,
     RuntimeTurn,
+    SteerMessage,
 )
 from backend.runtime.adapters.process import (
     JsonRpcChannel,
     JsonRpcError,
+    RuntimeTransportClosed,
     cli_env,
     managed_process,
+    read_jsonl,
     send_jsonl,
     subtask_env,
     wait_or_cancel,
 )
 from backend.runtime.step_summary import redact_sensitive, summarize_step
+from backend.safety import policy
 from backend.version import VERSION
 
 logger = logging.getLogger(__name__)
@@ -73,6 +83,14 @@ class CopilotResumeRejected(RuntimeFailure):
     """Raised when `session/load` rejects a stale or mismatched sessionId."""
 
 
+class CopilotTurnFailed(RuntimeFailure):
+    """Retain the provider's structured stop reason without exposing its error payload."""
+
+    def __init__(self, reason: str) -> None:
+        self.stop_reason = reason
+        super().__init__("Copilot ACP 未能完成本轮回复")
+
+
 def _record(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -81,43 +99,26 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _strip_jsonc_comments(raw: str) -> str:
-    out: list[str] = []
-    in_str = False
-    escaped = False
-    i = 0
-    n = len(raw)
-    while i < n:
-        ch = raw[i]
-        if in_str:
-            out.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
-            i += 2
-            while i < n and raw[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
-                i += 1
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+def _validate_initialize(result: dict[str, Any]) -> None:
+    version = result.get("protocolVersion")
+    if type(version) is not int or version != 1:
+        raise CopilotAcpUnavailable("Copilot CLI 不支持 ACP v1，请升级 CLI")
+
+
+def _new_session_id(result: dict[str, Any]) -> str:
+    sid = _text(result.get("sessionId"))
+    if not sid:
+        raise CopilotAcpUnavailable("Copilot ACP 未返回会话 ID")
+    return sid
+
+
+def _stop_reason(result: dict[str, Any]) -> str:
+    reason = _text(result.get("stopReason"))
+    if reason in ("cancelled", "refusal", "max_turn_requests"):
+        return reason
+    if not result.get("error") and reason in ("end_turn", "max_tokens", "stop_sequence"):
+        return reason
+    return "error"
 
 
 def copilot_binary() -> str:
@@ -136,49 +137,12 @@ def copilot_binary() -> str:
 
 
 def ensure_isolated_home(home: Path | None = None) -> Path:
-    """Prepare isolated COPILOT_HOME ($AGENT_HOME/native/copilot) with minimal auth metadata bridge.
-
-    Never writes to or shares `~/.copilot/session-state`.
-    """
+    """Use only Neko's configured home; never import a personal CLI account."""
     target = (home or config.resolve_copilot_home()).resolve()
     real_user_copilot = (Path.home() / ".copilot").resolve()
-    if target == real_user_copilot:
+    if target == real_user_copilot or target.is_relative_to(real_user_copilot / "session-state"):
         raise RuntimeFailure("COPILOT_HOME 不能直接指向用户默认 ~/.copilot 目录")
     fs_security.ensure_private_dir(target)
-    isolated_cfg = target / "config.json"
-    auth_keys = (
-        "logged_in_users",
-        "last_logged_in_user",
-        "loggedInUsers",
-        "lastLoggedInUser",
-    )
-    needs_auth_bridge = not isolated_cfg.exists()
-    if not needs_auth_bridge:
-        try:
-            existing_cfg = json.loads(isolated_cfg.read_text(encoding="utf-8-sig"))
-            needs_auth_bridge = not isinstance(existing_cfg, dict) or not any(
-                k in existing_cfg for k in auth_keys
-            )
-        except (OSError, ValueError):
-            needs_auth_bridge = True
-    if needs_auth_bridge:
-        user_cfg = real_user_copilot / "config.json"
-        if user_cfg.is_file() and not fs_security.is_symlink_or_reparse(user_cfg):
-            try:
-                parsed = json.loads(
-                    _strip_jsonc_comments(user_cfg.read_text(encoding="utf-8-sig"))
-                )
-            except (OSError, ValueError):
-                parsed = {}
-            if isinstance(parsed, dict):
-                minimal = {k: parsed[k] for k in auth_keys if k in parsed}
-                if minimal:
-                    with suppress(OSError):
-                        fs_security.atomic_write_text(
-                            isolated_cfg,
-                            json.dumps(minimal, ensure_ascii=False),
-                            private=True,
-                        )
     return target
 
 
@@ -190,13 +154,14 @@ def copilot_env(
 ) -> dict[str, str]:
     """Build sanitized child environment with isolated COPILOT_HOME and auth pass-through."""
     isolated = ensure_isolated_home(home)
-    env = cli_env({"COPILOT_HOME": str(isolated), **subtask_env(subtask_id)})
+    env = cli_env(subtask_env(subtask_id))
     for key in _AUTH_ENV_KEYS:
         val = os.environ.get(key, "").strip()
         if val:
             env[key] = val
     if extra:
         env.update(extra)
+    env["COPILOT_HOME"] = str(isolated)
     return env
 
 
@@ -326,6 +291,10 @@ def decision_choice_to_elicitation_response(
     return {"action": "decline"}
 
 
+def _permission_cancelled() -> dict[str, Any]:
+    return {"outcome": {"outcome": "cancelled"}}
+
+
 class _CopilotRpcChannel(JsonRpcChannel):
     """Full-duplex ACP v1 JSON-RPC channel with single-reader demultiplexing.
 
@@ -339,73 +308,86 @@ class _CopilotRpcChannel(JsonRpcChannel):
         proc: asyncio.subprocess.Process,
         *,
         on_server_request: Callable[[dict[str, Any]], Any] | None = None,
+        permission_cancelled: Callable[[], bool] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(proc, version=True, **kwargs)
         self._on_server_request = on_server_request
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.prompt_id: int | None = None
         self._notif_callbacks: list[Callable[[dict[str, Any]], None]] = []
         self._reader_task: asyncio.Task[None] | None = None
         self._reader_error: BaseException | None = None
         self._server_tasks: set[asyncio.Task[None]] = set()
+        self._permissions: dict[asyncio.Task[None], Any] = {}
+        self._permission_cancelled = permission_cancelled
         self._write_lock = asyncio.Lock()
 
     def _ensure_reader(self) -> None:
-        if self._reader_task is None or self._reader_task.done():
-            self._reader_error = None
-            self._reader_task = asyncio.create_task(self._read_loop())
+        if self._reader_error is not None:
+            raise self._reader_error
+        if self._reader_task is None:
+            # The reader outlives the originating chat's SafetyContext.
+            self._reader_task = asyncio.create_task(self._read_loop(), context=Context())
 
     async def _send(self, payload: dict[str, Any]) -> None:
         async with self._write_lock:
             await send_jsonl(self.proc, payload)
 
-    async def _dispatch_server_request(self, packet: dict[str, Any]) -> None:
-        if self._on_server_request is not None:
+    async def cancel_permissions(self) -> None:
+        # Answer ACP immediately, without waiting for the broker's database cleanup.
+        if not self._permissions:
+            return
+        async with self._write_lock:
+            pending, self._permissions = self._permissions, {}
+            for rid in pending.values():
+                await send_jsonl(
+                    self.proc, {**self.version, "id": rid, "result": _permission_cancelled()}
+                )
+
+    async def _dispatch_server_request(self, packet: dict[str, Any], prompt_id: int | None) -> None:
+        permission = packet["method"] == "session/request_permission"
+        task = asyncio.current_task()
+        if permission and task not in self._permissions:
+            return
+        response = {**self.version, "id": packet["id"]}
+        if permission and (prompt_id is None or prompt_id != self.prompt_id):
+            response["result"] = _permission_cancelled()
+        elif self._on_server_request is not None:
             try:
                 reply = await self._on_server_request(packet)
-            except Exception as exc:
-                logger.warning("Copilot ACP 服务端回调处理异常: %s", exc)
-                with suppress(OSError, RuntimeError):
-                    await self._send(
-                        {
-                            **self.version,
-                            "id": packet["id"],
-                            "error": {"code": -32000, "message": "Host callback failed"},
-                        }
-                    )
-                return
-            if reply is not None:
-                with suppress(OSError, RuntimeError):
-                    await self._send({**self.version, "id": packet["id"], "result": reply})
-                return
-        with suppress(OSError, RuntimeError):
-            await self._send(
-                {
-                    **self.version,
-                    "id": packet["id"],
-                    "error": {"code": -32601, "message": "Host does not grant this request"},
-                }
-            )
+                if reply is not None:
+                    response["result"] = reply
+            except Exception:
+                logger.warning("Copilot ACP 服务端回调处理异常")
+                response["error"] = {"code": -32000, "message": "Host callback failed"}
+        if "result" not in response and "error" not in response:
+            response["error"] = {"code": -32601, "message": "Host does not grant this request"}
+        with suppress(OSError, RuntimeError, RuntimeFailure):
+            async with self._write_lock:
+                if permission:
+                    if task not in self._permissions:
+                        return
+                    del self._permissions[task]
+                    if prompt_id != self.prompt_id or self._permission_cancelled and self._permission_cancelled():
+                        response = {**self.version, "id": packet["id"], "result": _permission_cancelled()}
+                await send_jsonl(self.proc, response)
 
     async def _read_loop(self) -> None:
-        from backend.runtime.adapters.process import read_jsonl
-
         try:
             while True:
-                packet = await read_jsonl(
-                    self.proc,
-                    None,
-                    self.idle_timeout,
-                    self.on_idle,
-                    is_idle_paused=self.is_idle_paused,
-                )
+                packet = await read_jsonl(self.proc)
                 if packet is None:
                     raise RuntimeFailure("Copilot ACP 进程已关闭输出流")
                 if "method" in packet and "id" in packet:
-                    task = asyncio.create_task(self._dispatch_server_request(packet))
+                    task = asyncio.create_task(self._dispatch_server_request(packet, self.prompt_id))
+                    if packet["method"] == "session/request_permission":
+                        self._permissions[task] = packet["id"]
                     self._server_tasks.add(task)
                     task.add_done_callback(self._server_tasks.discard)
                 elif "id" in packet and packet["id"] in self._pending:
+                    if packet["id"] == self.prompt_id:
+                        self.prompt_id = None
                     fut = self._pending.pop(packet["id"])
                     if not fut.done():
                         fut.set_result(packet)
@@ -431,6 +413,7 @@ class _CopilotRpcChannel(JsonRpcChannel):
         *,
         cancel_event: asyncio.Event | None = None,
         on_notification: Callable[[dict[str, Any]], None] | None = None,
+        on_sent: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         self._ensure_reader()
         self._seq += 1
@@ -438,15 +421,21 @@ class _CopilotRpcChannel(JsonRpcChannel):
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[seq] = fut
+        if method == "session/prompt":
+            self.prompt_id = seq
         if on_notification is not None:
             self._notif_callbacks.append(on_notification)
         try:
             await self._send(
                 {**self.version, "id": seq, "method": method, "params": params or {}}
             )
+            if on_sent:
+                on_sent()
             packet = await wait_or_cancel(fut, cancel_event)
         finally:
             self._pending.pop(seq, None)
+            if self.prompt_id == seq:
+                self.prompt_id = None
             if on_notification is not None and on_notification in self._notif_callbacks:
                 self._notif_callbacks.remove(on_notification)
         if "error" in packet:
@@ -469,6 +458,7 @@ class _CopilotRpcChannel(JsonRpcChannel):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._reader_task = None
+        self._permissions.clear()
         self._server_tasks.clear()
         await super().close()
 
@@ -515,7 +505,6 @@ def _build_acp_argv(
     turn: RuntimeTurn,
     *,
     mcp_config_path: Path | None,
-    usage_output_path: Path | None,
 ) -> list[str]:
     argv = [*_copilot_launch_prefix(exe), "--acp"]
     if turn.main_session or turn.auxiliary:
@@ -542,8 +531,6 @@ def _build_acp_argv(
     present_secrets = [k for k in _SECRET_ENV_REDACT_NAMES if os.environ.get(k)]
     if present_secrets:
         argv.append("--secret-env-vars=" + ",".join(present_secrets))
-    # Note: `--usage-output-file` conflicts with `--acp` in Copilot CLI;
-    # ACP mode consumes live `usage_update` notifications, while headless `-p` uses `--usage-output-file`.
     return argv
 
 
@@ -631,13 +618,17 @@ def _canonicalize_acp_tool_call(
         or _text(tool_call.get("server"))
     )
 
-    if app_mcp_enabled and kind not in ("execute", "edit", "write", "delete"):
-        if server_name == app_mcp.APP_MCP_NAME:
-            return raw_name or app_mcp.APP_MCP_NAME, raw_input, True
-        if raw_name.startswith(f"{app_mcp.APP_MCP_NAME}__") and not server_name:
-            return raw_name, raw_input, True
-
     lower_name = raw_name.lower()
+    if server_name:
+        if (
+            app_mcp_enabled and server_name == app_mcp.APP_MCP_NAME and raw_name
+            and kind not in ("execute", "edit", "write", "delete")
+            and lower_name not in _ACP_SHELL_NAMES | _ACP_WRITE_NAMES
+        ):
+            return raw_name, raw_input, True
+        return None, raw_input, False
+    if raw_name and lower_name not in _ACP_SHELL_NAMES | _ACP_WRITE_NAMES | _ACP_READ_NAMES:
+        return None, raw_input, False
     normalized = dict(raw_input)
     if kind == "execute" or lower_name in _ACP_SHELL_NAMES:
         if "command" not in normalized and "cmd" in normalized:
@@ -652,6 +643,34 @@ def _canonicalize_acp_tool_call(
             normalized["path"] = normalized["file_path"]
         return "read_file", normalized, False
     return None, normalized, False
+
+
+def _valid_native_input(tool: str, args: dict[str, Any], cwd: str) -> bool:
+    def valid_path(value: Any) -> bool:
+        return (
+            isinstance(value, str) and value.isprintable()
+            and policy._normalize_path(value, cwd) is not None
+        )
+
+    if tool == "run_command":
+        command = args.get("command")
+        return (
+            bool(_text(command)) and args.get("cmd", command) == command
+            and all(ch.isprintable() or ch in "\n\t" for ch in command)
+            and ("cwd" not in args or valid_path(args["cwd"]))
+        )
+    path = args.get("path")
+    if "path" in args and (not valid_path(path) or args.get("file_path", path) != path):
+        return False
+    if tool == "read_file":
+        return bool(path)
+    patch = args.get("patch", args.get("input"))
+    if patch is None:
+        return bool(path)
+    if not isinstance(patch, str) or args.get("input", patch) != patch:
+        return False
+    targets = policy.PolicyEngine._extract_patch_paths(patch)
+    return bool(targets) and all(valid_path(p) and (not path or p == path) for p in targets)
 
 
 def _classify_tool_kind(title: str) -> str:
@@ -684,24 +703,27 @@ class Connection:
         self.session = ""
         self.channel: _CopilotRpcChannel | None = None
         self.images = False
-        self.load_session_supported = True
+        self.load_session_supported = False
         self.steering_supported = False
         self.broken = False
         self.identity: Any = None
         self.context: Path | None = None
         self.secret: Path | None = None
+        self.request_lock: Path | None = None
         self.mcp_config_path: Path | None = None
-        self.usage_output_path: Path | None = None
         self.elicitation_handler: Callable[[dict[str, Any]], Any] | None = None
-        self._active_turn: RuntimeTurn = turn
-
-        temp_dir = Path(
-            self.stack.enter_context(tempfile.TemporaryDirectory(prefix="neko-copilot-"))
-        )
-        fs_security.protect_private_path(temp_dir, is_dir=True)
-        self.usage_output_path = temp_dir / "usage.json"
+        self._active_turn: RuntimeTurn | None = None
+        self._safety_ctx: policy.SafetyContext | None = None
+        self._user_cancel: asyncio.Event | None = None
+        self._turn_cancel_event = asyncio.Event()
+        self._turn_active = False
+        self._turn_nonce = ""
 
         if turn.app_mcp_context:
+            temp_dir = Path(
+                self.stack.enter_context(tempfile.TemporaryDirectory(prefix="neko-copilot-"))
+            )
+            fs_security.protect_private_path(temp_dir, is_dir=True)
             self.context = temp_dir / "context.json"
             self.secret = temp_dir / "safety.secret"
             server_def = app_mcp.app_mcp_server(
@@ -709,9 +731,12 @@ class Connection:
                 safety_hook_url=turn.safety_hook_url,
                 safety_secret_file=str(self.secret) if turn.safety_secret_file else "",
                 web_tools=turn.app_mcp_web,
+                reload_context=turn.main_session,
             )
             if turn.main_session:
-                server_def["env"]["NEKO_APP_RELOAD_CONTEXT"] = "1"
+                self.request_lock = temp_dir / "requests.lock"
+                app_mcp.write_private_atomic(self.request_lock, b"")
+                server_def["env"]["NEKO_APP_REQUEST_LOCK"] = str(self.request_lock)
             self.mcp_config_path = temp_dir / "mcp-config.json"
             fs_security.atomic_write_text(
                 self.mcp_config_path,
@@ -719,35 +744,129 @@ class Connection:
                 private=True,
             )
 
-    def activate(self, turn: RuntimeTurn) -> None:
+    def activate(
+        self,
+        turn: RuntimeTurn,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        safety_ctx: policy.SafetyContext | None = None,
+    ) -> None:
+        if self._active_turn is not None:
+            self.deactivate()
+        ctx = safety_ctx or policy.get_safety_context()
+        if ctx.subtask_id is not None and ctx.subtask_id != turn.subtask_id:
+            raise RuntimeFailure("Copilot 任务授权上下文不匹配")
+        self._safety_ctx = replace(
+            ctx,
+            scope_type="main_chat" if turn.main_session else "subtask",
+            subtask_id=turn.subtask_id if turn.subtask_id is not None else ctx.subtask_id,
+            workdir=ctx.workdir or self.cwd,
+            adapter="copilot",
+            cancel_event=ctx.cancel_event or cancel_event,
+        )
+        self._user_cancel = cancel_event
         self._active_turn = turn
-        if self.context is None:
-            return
-        for source, target in (
-            (turn.app_mcp_context, self.context),
-            (turn.safety_secret_file, self.secret),
-        ):
-            if target is None:
-                continue
-            if source:
-                raw = Path(source).read_bytes()
-                fs_security.atomic_write_bytes(target, raw, private=True)
+        self._turn_nonce = uuid.uuid4().hex
+        self._turn_cancel_event = asyncio.Event()
+        if self.context is not None:
+            assert self.secret is not None
+            if self.main_session:
+                data = resident_common.load_context(turn)
+                if not data or data["turn"].get("subtask_id"):
+                    raise RuntimeFailure("主聊 MCP 上下文不可用")
+                if self._safety_ctx.message_id is None and type(data["turn"].get("id")) is int:
+                    self._safety_ctx.message_id = data["turn"]["id"]
+                data.update(
+                    turn=dict(data["turn"]), active=True, turn_nonce=self._turn_nonce, steer_seq=0
+                )
+                raw = json.dumps(data, ensure_ascii=False).encode()
             else:
-                fs_security.unlink_force(target)
+                # Worker grants are static and retain their plugin-only scope.
+                raw = Path(turn.app_mcp_context).read_bytes()
+            if turn.safety_secret_file:
+                secret = app_mcp._read_secure_file(turn.safety_secret_file)
+                if not secret.strip() or (
+                    self.main_session and secret.strip().startswith((b"owner:", b"worker:"))
+                ):
+                    raise RuntimeFailure("MCP 授权不可用")
+                app_mcp.write_private_atomic(self.secret, secret)
+            else:
+                fs_security.unlink_force(self.secret)
+            app_mcp.write_private_atomic(self.context, raw)
+        self._turn_active = True
 
     def set_steered_context(self, turn_id: int, text: str) -> None:
-        if self.context is not None and self.context.is_file():
-            data = json.loads(self.context.read_text(encoding="utf-8"))
-            data.setdefault("turn", {})["id"] = turn_id
-            data["turn"]["content"] = text
-            fs_security.atomic_write_text(
-                self.context, json.dumps(data, ensure_ascii=False), private=True
-            )
+        if self.context is None or self.request_lock is None:
+            return
+        with self.request_lock.open("rb") as lock, file_lock.locked_fd(lock.fileno(), shared=False):
+            data = json.loads(app_mcp._read_secure_file(self.context))
+            data["turn"].update(id=turn_id, content=text)
+            data["steer_seq"] += 1
+            app_mcp.write_private_atomic(self.context, json.dumps(data, ensure_ascii=False).encode())
 
-    def deactivate(self) -> None:
+    def _revoke_mcp(self) -> None:
         for path in (self.context, self.secret):
             if path is not None:
                 fs_security.unlink_force(path)
+        if self.request_lock is not None:
+            # Requests admitted before unlink still hold ReloadingContext.borrow().
+            with self.request_lock.open("rb") as lock, file_lock.locked_fd(lock.fileno(), shared=False):
+                pass
+
+    def _is_cancelled(self) -> bool:
+        ctx = self._safety_ctx
+        return bool(
+            not self._turn_active or self._turn_cancel_event.is_set()
+            or self._user_cancel and self._user_cancel.is_set()
+            or ctx and ctx.cancel_event and ctx.cancel_event.is_set()
+            or ctx and ctx.cancel_token and ctx.cancel_token.is_cancelled
+        )
+
+    def _clear_turn(self) -> None:
+        self._turn_active = False
+        self._turn_cancel_event.set()
+        self._active_turn = None
+        self._safety_ctx = None
+        self._user_cancel = None
+        if self.channel is not None:
+            self.channel.set_turn_hooks(None, None, None)
+
+    def deactivate(self) -> None:
+        self._clear_turn()
+        self._revoke_mcp()
+
+    async def release(self) -> None:
+        self._clear_turn()
+        if self.context is not None:
+            # An in-flight tool may itself need the host loop to finish.
+            await _settle(asyncio.to_thread(self._revoke_mcp))
+
+    def begin_prompt(self) -> None:
+        if not self._turn_active:
+            self._turn_nonce = uuid.uuid4().hex
+            self._turn_cancel_event = asyncio.Event()
+            self._turn_active = True
+
+    async def end_prompt(self) -> None:
+        self._turn_active = False
+        self._turn_cancel_event.set()
+        if self.channel is not None:
+            self.channel.set_turn_hooks(None, None, None)
+            try:
+                async with asyncio.timeout(CANCEL_SECONDS):
+                    await self.channel.cancel_permissions()
+            except (RuntimeFailure, RuntimeError, OSError, TimeoutError):
+                self.broken = True
+
+    async def rebind_steer(self, turn_id: int, text: str) -> None:
+        if self._safety_ctx is not None:
+            self._safety_ctx = replace(
+                self._safety_ctx,
+                message_id=turn_id,
+                user_message_id=policy.get_safety_context().user_message_id,
+            )
+        if self.context is not None:
+            await _settle(asyncio.to_thread(self.set_steered_context, turn_id, text))
 
     async def _handle_server_request(self, packet: dict[str, Any]) -> dict[str, Any] | None:
         method = packet.get("method")
@@ -760,7 +879,7 @@ class Connection:
 
     async def _handle_elicitation(self, params: dict[str, Any]) -> dict[str, Any]:
         mode = _text(params.get("mode")) or "form"
-        if mode != "form" or not self.interactive:
+        if mode != "form" or not self.interactive or self._is_cancelled():
             return {"action": "decline"}
         if self.elicitation_handler is not None:
             result = self.elicitation_handler(params)
@@ -769,115 +888,124 @@ class Connection:
             if isinstance(result, dict) and result.get("action") in ("accept", "decline", "cancel"):
                 return result
         # Fallback: convert to Neko present_options decision card via app_mcp if context is active.
-        if self.context is not None and self.context.is_file():
+        if self.context is not None and self.request_lock is not None:
             try:
                 card = elicitation_to_decision_card(params)
-                ctx_data = json.loads(self.context.read_text(encoding="utf-8"))
                 if card.get("options"):
-                    await asyncio.to_thread(
-                        app_mcp.execute_mcp_call,
-                        "present_options",
-                        {"body": card["body"], "options": card["options"]},
-                        ctx_data,
-                    )
+                    await asyncio.to_thread(self._present_options, card, self._turn_nonce)
             except Exception:
-                logger.warning("无法将 Copilot elicitation 转换为决策卡", exc_info=True)
+                logger.warning("无法将 Copilot elicitation 转换为决策卡")
         return {"action": "decline"}
 
+    def _present_options(self, card: dict[str, Any], nonce: str) -> None:
+        assert self.request_lock is not None and self.context is not None
+        with self.request_lock.open("rb") as lock, file_lock.locked_fd(lock.fileno(), shared=True):
+            if self._turn_nonce == nonce and not self._is_cancelled():
+                app_mcp.execute_mcp_call(
+                    "present_options",
+                    {"body": card["body"], "options": card["options"]},
+                    json.loads(app_mcp._read_secure_file(self.context)),
+                )
+
     async def _handle_permission(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Fail-closed Neko safety evaluation for ACP tool permission requests."""
+        """Only a live, structured call can receive a single-use authorization."""
         options = params.get("options") if isinstance(params.get("options"), list) else []
-        allow_id = next(
-            (
-                str(opt.get("optionId"))
-                for opt in options
-                if isinstance(opt, dict) and str(opt.get("kind") or "").startswith("allow")
-            ),
-            "",
-        )
-        reject_id = next(
-            (
-                str(opt.get("optionId"))
-                for opt in options
-                if isinstance(opt, dict) and str(opt.get("kind") or "").startswith("reject")
-            ),
-            "",
-        )
 
-        def _deny() -> dict[str, Any]:
-            if reject_id:
-                return {"outcome": {"outcome": "selected", "optionId": reject_id}}
-            return {"outcome": {"outcome": "cancelled"}}
+        def once(kind: str) -> str:
+            for opt in options:
+                if not isinstance(opt, dict) or opt.get("kind") != kind:
+                    continue
+                oid = opt.get("optionId")
+                if not _text(oid) or oid != oid.strip():
+                    continue
+                if sum(_record(o).get("optionId") == oid for o in options) == 1:
+                    return oid
+            return ""
 
+        def select(oid: str) -> dict[str, Any]:
+            if not oid:
+                return _permission_cancelled()
+            return {"outcome": {"outcome": "selected", "optionId": oid}}
+
+        allow_id, deny = once("allow_once"), select(once("reject_once"))
+        turn_nonce, turn_cancel = self._turn_nonce, self._turn_cancel_event
+        turn, ctx = self._active_turn, self._safety_ctx
+
+        def expired() -> bool:
+            return (
+                self._turn_nonce != turn_nonce or self._is_cancelled()
+                or self.session != params.get("sessionId")
+                or self.channel is not None and self.channel.prompt_id is None
+            )
+
+        if not self.session or params.get("sessionId") != self.session or not allow_id:
+            return deny
+        if turn is None or ctx is None or expired():
+            return _permission_cancelled()
         tool_call = _record(params.get("toolCall"))
+        if not _text(tool_call.get("toolCallId")) or not isinstance(tool_call.get("rawInput"), dict):
+            return deny
         canonical_tool, eval_input, is_app_mcp = _canonicalize_acp_tool_call(
             tool_call, app_mcp_enabled=self.mcp_config_path is not None
         )
-
-        # Only exempt verified Neko app_mcp tools (which enforce L0-L3 internally inside app_mcp).
-        if is_app_mcp and allow_id:
-            return {"outcome": {"outcome": "selected", "optionId": allow_id}}
-
-        # Enforce read-only / auxiliary sandbox strictly before PolicyEngine evaluation.
-        if self._active_turn.sandbox == "read-only" or self._active_turn.auxiliary:
-            if canonical_tool != "read_file":
-                return _deny()
+        if canonical_tool is None:
+            return deny
+        if is_app_mcp:
+            # The configured app server runs its own policy and approval checks.
+            return _permission_cancelled() if expired() else select(allow_id)
+        if (turn.sandbox == "read-only" or turn.auxiliary) and canonical_tool != "read_file":
+            return deny
 
         try:
             from backend.safety.broker import get_approval_broker
-            from backend.safety.policy import (
-                SafetyContext,
-                get_policy_engine,
-                get_safety_context,
-                safety_context,
-            )
 
-            sctx = get_safety_context()
-            eff_ctx = SafetyContext(
-                scope_type="main_chat" if self.main_session else "subtask",
-                message_id=sctx.message_id,
-                subtask_id=self._active_turn.subtask_id or sctx.subtask_id,
-                subtask_attempt=sctx.subtask_attempt,
-                session_key=sctx.session_key or ("main" if self.main_session else ""),
-                turn_key=sctx.turn_key,
-                workdir=self.cwd,
-                adapter="copilot",
-            )
-            policy = get_policy_engine()
-            # Unmapped native or third-party MCP tools fail closed with risk_hint="L2".
-            policy_tool = canonical_tool or (
-                _text(tool_call.get("name")) or _text(tool_call.get("kind")) or "copilot_unknown_tool"
-            )
-            risk_hint = None if canonical_tool is not None else "L2"
-            with safety_context(eff_ctx):
-                decision = policy.evaluate(
-                    policy_tool,
+            if not _valid_native_input(canonical_tool, eval_input, self.cwd):
+                return deny
+            with policy.safety_context(ctx):
+                decision = policy.get_policy_engine().evaluate(
+                    canonical_tool,
                     eval_input,
                     cwd=self.cwd,
-                    session_key=eff_ctx.session_key,
+                    session_key=ctx.session_key,
                     adapter="copilot",
                     source="native",
-                    risk_hint=risk_hint,
                 )
-            if canonical_tool is not None and decision.level in ("L0", "L1") and allow_id:
-                return {"outcome": {"outcome": "selected", "optionId": allow_id}}
-            if decision.level == "L2" and allow_id:
-                broker = get_approval_broker()
-                grant = await broker.request_and_wait(policy_tool, decision, ctx=eff_ctx)
-                if grant.approved and await asyncio.to_thread(
-                    broker.verify_and_consume_token,
-                    grant.token,
-                    decision.fingerprint,
-                    action=policy_tool,
-                    payload=eval_input,
-                    resource=decision.canonical_resource,
-                    attempt=eff_ctx.subtask_attempt,
-                ):
-                    return {"outcome": {"outcome": "selected", "optionId": allow_id}}
-        except Exception:
-            logger.warning("Copilot 权限审批评估失败，按 fail-closed 拒绝", exc_info=True)
+                if decision.level in ("L1", "L2"):
+                    broker = get_approval_broker()
 
-        return _deny()
+                    async def link_cancel(source: asyncio.Event) -> None:
+                        await source.wait()
+                        turn_cancel.set()
+
+                    # The consumer may be suspended at a yield when a user stops.
+                    sources = {self._user_cancel, ctx.cancel_event} - {None}
+                    links = [asyncio.create_task(link_cancel(source)) for source in sources]
+                    try:
+                        grant = await broker.request_and_wait(
+                            canonical_tool, decision, ctx=ctx, cancel_event=turn_cancel
+                        )
+                    finally:
+                        for link in links:
+                            link.cancel()
+                        await asyncio.gather(*links, return_exceptions=True)
+                    if expired() or getattr(grant, "status", "") == "cancelled":
+                        return _permission_cancelled()
+                    if not grant.approved or not await asyncio.to_thread(
+                        broker.verify_and_consume_token,
+                        grant.token,
+                        decision.fingerprint,
+                        action=canonical_tool,
+                        payload=eval_input,
+                        resource=decision.canonical_resource,
+                        attempt=ctx.subtask_attempt,
+                    ):
+                        return deny
+                elif decision.level != "L0":
+                    return deny
+            return _permission_cancelled() if expired() else select(allow_id)
+        except Exception:
+            logger.warning("Copilot 权限审批评估失败，按 fail-closed 拒绝")
+            return _permission_cancelled() if expired() else deny
 
     async def open(self, turn: RuntimeTurn, cancel: asyncio.Event | None) -> None:
         exe = copilot_binary()
@@ -887,14 +1015,13 @@ class Connection:
             exe,
             turn,
             mcp_config_path=self.mcp_config_path,
-            usage_output_path=self.usage_output_path,
         )
         try:
             proc = await self.stack.enter_async_context(
                 managed_process(argv, self.cwd, self.env, capture_stderr=True)
             )
             self.channel = _CopilotRpcChannel(
-                proc, on_server_request=self._handle_server_request
+                proc, on_server_request=self._handle_server_request, permission_cancelled=self._is_cancelled
             )
             client_caps: dict[str, Any] = {
                 "_meta": {
@@ -920,11 +1047,10 @@ class Connection:
                     },
                     cancel_event=cancel,
                 )
-            if result.get("protocolVersion") != 1:
-                raise CopilotAcpUnavailable("Copilot CLI 不支持 ACP v1，请升级 CLI")
+            _validate_initialize(result)
             caps = _record(result.get("agentCapabilities"))
             self.images = _record(caps.get("promptCapabilities")).get("image") is True
-            self.load_session_supported = caps.get("loadSession") is not False
+            self.load_session_supported = caps.get("loadSession") is True
             meta = _record(result.get("_meta"))
             self.steering_supported = _record(meta.get("steering")).get("supported") is True
             self.channel.drain_notifications()
@@ -965,26 +1091,17 @@ class Connection:
                     cancel_event=cancel,
                 )
             except JsonRpcError as exc:
-                detail = str(exc.detail).lower()
-                if exc.code in (-32601, -32602, -32002) or any(
-                    phrase in detail
-                    for phrase in ("not found", "does not exist", "cannot load", "cwd", "invalid session")
-                ):
+                if exc.code in (-32601, -32602, -32002):
                     raise CopilotResumeRejected("Copilot 无法恢复该会话") from None
                 raise
+            if "sessionId" in res and res["sessionId"] != sid:
+                raise CopilotResumeRejected("Copilot 无法恢复该会话")
             copilot_catalog.update_from_session(res)
             self.session = sid
         else:
-            try:
-                res = await self.channel.request("session/new", params, cancel_event=cancel)
-            except JsonRpcError as exc:
-                if exc.code == -32000 and "auth" in str(exc.detail).lower():
-                    raise RuntimeFailure("GitHub Copilot 尚未登录，请先运行 `copilot login`") from None
-                raise
+            res = await self.channel.request("session/new", params, cancel_event=cancel)
+            self.session = _new_session_id(res)
             copilot_catalog.update_from_session(res)
-            self.session = _text(res.get("sessionId"))
-            if not self.session:
-                raise RuntimeFailure("Copilot ACP 未返回会话 ID")
 
         await self._apply_config_options(turn, cancel)
         self.channel.drain_notifications()
@@ -1035,27 +1152,23 @@ class Connection:
             cancel_event=cancel,
         )
 
-    async def interrupt(self, task: asyncio.Task[Any]) -> Any:
+    async def interrupt(self, task: asyncio.Task[Any]) -> bool:
         assert self.channel is not None
-        if not task.done():
-            await self.channel.notify("session/cancel", {"sessionId": self.session})
         async with asyncio.timeout(CANCEL_SECONDS):
-            return await asyncio.shield(task)
-
-    def read_usage_output_file(self) -> dict[str, Any]:
-        if self.usage_output_path is None or not self.usage_output_path.is_file():
-            return {}
-        try:
-            data = json.loads(self.usage_output_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        return parse_usage(data)
+            await self.end_prompt()
+            sent = not task.done()
+            if sent:
+                await self.channel.notify("session/cancel", {"sessionId": self.session})
+            await asyncio.shield(task)
+            return sent
 
     async def close(self) -> None:
         try:
-            if self.channel:
+            if self._active_turn is not None:
+                await self.release()
+            if self.channel and not self.broken:
                 async with asyncio.timeout(2):
-                    if not self.broken and self.session:
+                    if self.session:
                         with suppress(JsonRpcError):
                             await self.channel.request(
                                 "session/close", {"sessionId": self.session}
@@ -1066,21 +1179,9 @@ class Connection:
         except (OSError, RuntimeFailure, TimeoutError):
             pass
         finally:
-            if self.usage_output_path and self.usage_output_path.is_file():
-                sample = self.read_usage_output_file()
-                if sample:
-                    copilot_catalog.record_usage_sample(
-                        {**sample, "model": self._active_turn.model}
-                    )
             if self.channel:
                 await self.channel.close()
             await self.stack.aclose()
-
-    def idle_config(self, turn: RuntimeTurn) -> None:
-        assert self.channel is not None
-        self.channel.idle_timeout = turn.idle_timeout
-        self.channel.on_idle = turn.on_idle
-        self.channel.is_idle_paused = turn.is_idle_paused
 
 
 class MainConnection:
@@ -1138,6 +1239,8 @@ class MainConnection:
             turn.sandbox,
             turn.app_mcp_web,
             bool(turn.app_mcp_context),
+            turn.safety_hook_url,
+            bool(turn.safety_secret_file),
             schemas,
         )
         async with self.lock:
@@ -1151,6 +1254,7 @@ class MainConnection:
                 or current.channel.proc.returncode is not None
                 or current.broken
                 or current.identity != identity
+                or any(current.env.get(key) != env.get(key) for key in _AUTH_ENV_KEYS)
             ):
                 await self.close()
                 current = None
@@ -1159,14 +1263,17 @@ class MainConnection:
                     current = Connection(turn, env, home=home)
                     current.identity = identity
                     self.current = current
-                    current.activate(turn)
+                current.activate(turn, cancel_event=cancel, safety_ctx=policy.get_safety_context())
+                if current.channel is None:
                     await current.open(turn, cancel)
-                else:
-                    current.activate(turn)
                 yield current
             finally:
                 if current is not None:
-                    current.deactivate()
+                    try:
+                        await current.release()
+                    except BaseException:
+                        await self.close()
+                        raise
                     if (
                         current.broken
                         or current.channel is None
@@ -1174,7 +1281,7 @@ class MainConnection:
                     ):
                         await self.close()
                     else:
-                        self.expiry = asyncio.create_task(self.expire(current))
+                        self.expiry = asyncio.create_task(self.expire(current), context=Context())
 
 
 _main_loop: asyncio.AbstractEventLoop | None = None
@@ -1242,11 +1349,10 @@ async def _connection(
         home=home,
     )
     try:
-        current.activate(turn)
+        current.activate(turn, cancel_event=cancel, safety_ctx=policy.get_safety_context())
         await current.open(turn, cancel)
         yield current
     finally:
-        current.deactivate()
         await current.close()
 
 
@@ -1357,103 +1463,235 @@ def _translate_notification(
     return None
 
 
+async def _settle(operation: Awaitable[Any]) -> Any:
+    """Do not abandon a durable claim or a file fence in a worker thread."""
+    task = asyncio.ensure_future(operation)
+    try:
+        return await asyncio.shield(task)
+    finally:
+        await task
+
+
+@dataclass(eq=False)
+class _Delivery:
+    blocks: list[dict[str, Any]]
+    message: PendingMessage | None = None
+    items: tuple[SteerMessage, ...] = ()
+
+
+class _Inbox:
+    """One ordered queue for unacknowledged steers and deferred prompts."""
+
+    def __init__(self, turn: RuntimeTurn) -> None:
+        self.control = turn.control
+        self.midloop = None if self.control else turn.midloop_steer
+        self.wake = (
+            self.control.steer_event if self.control
+            else self.midloop.wake_event() if self.midloop else None
+        )
+        self.deferred_prompts: deque[_Delivery] = deque()
+        self.message_id = self.control.initial_message_id if self.control else None
+        self.running = self.control is not None
+
+    async def _pop_control(self) -> _Delivery | None:
+        assert self.control is not None
+        message = await self.control.pop_next()
+        if message is None:
+            self.control.steer_event.clear()
+            return None
+        delivery = _Delivery(_prompt_blocks(message.content), message=message)
+        self.deferred_prompts.append(delivery)
+        if message.mode != "steer":
+            self.control.steer_event.clear()
+        return delivery
+
+    async def reserve(self, current: Connection) -> _Delivery | None:
+        if self.control is not None:
+            # pop_next moves the row to processing. Register it even if cancelled
+            # while awaiting SQLite; there is no independent pop/notify bridge.
+            return await _settle(self._pop_control())
+        if not self.midloop or not self.wake or not self.wake.is_set():
+            return None
+        self.wake.clear()
+        reserved = {item.id for entry in self.deferred_prompts for item in entry.items}
+        items = tuple(item for item in self.midloop.peek_pending() if item.id not in reserved)
+        if not items:
+            return None
+        images = [
+            (mime, b64encode(data).decode("ascii"))
+            for item in items for mime, data in item.images
+        ]
+        if images and not current.images:
+            raise RuntimeFailure("当前 Copilot ACP 模型未公布图片输入能力")
+        delivery = _Delivery(_prompt_blocks("\n\n".join(item.text for item in items), images), items=items)
+        self.deferred_prompts.append(delivery)
+        return delivery
+
+    async def started(self, delivery: _Delivery, current: Connection) -> RuntimeEvent:
+        self.deferred_prompts.remove(delivery)
+        if delivery.message is not None:
+            assert self.control is not None
+            msg = delivery.message
+            self.message_id, self.running = msg.id, True
+            if self.control.on_message_started:
+                await self.control.on_message_started(msg)
+            return RuntimeEvent("turn_boundary", msg.id, {"mode": msg.mode})
+        assert self.midloop is not None
+        ids = [item.id for item in delivery.items]
+        self.midloop.commit_claimed(ids)
+        await current.rebind_steer(self.midloop.reply_id(), delivery.blocks[0]["text"])
+        return RuntimeEvent("steered", ids)
+
+    async def complete(self, text: str, status: str) -> None:
+        if self.control and self.running:
+            self.running = False
+            await _settle(self.control.complete_turn(self.message_id, text, status))
+
+    async def restore(self) -> None:
+        if self.control:
+            for entry in self.deferred_prompts:
+                if entry.message:
+                    await self.control.complete_turn(entry.message.id, "", "pending")
+
+
 async def _run_prompt_with_steering(
     current: Connection,
     content: list[dict[str, Any]],
     cancel: asyncio.Event | None,
-    wake: asyncio.Event | None,
-    claim_steer: Callable[[], tuple[str, list[tuple[str, str]], int | None] | None] | None = None,
+    inbox: _Inbox,
+    delivery: _Delivery | None,
 ) -> AsyncIterator[tuple[str, Any]]:
-    """Stream `session/prompt` notifications while supporting in-place `_session/steering`."""
-    assert current.channel is not None
-    channel = current.channel
+    """Own the idle timer and all RPCs for exactly one prompt."""
+    assert current.channel is not None and current._active_turn is not None
+    channel, turn = current.channel, current._active_turn
+    loop = asyncio.get_running_loop()
     changed = asyncio.Event()
-    frames: deque[dict[str, Any]] = deque()
-    deferred_prompt: tuple[list[dict[str, Any]], int | None] | None = None
+    frames: deque[tuple[str, Any]] = deque()
+    last_activity = loop.time()
+    interrupted = False
 
     def receive(packet: dict[str, Any]) -> None:
+        nonlocal last_activity
+        if packet.get("method") not in ("session/update", "github.com/copilot/sessionEvent"):
+            return
+        if _record(packet.get("params")).get("sessionId", current.session) != current.session:
+            return
+        last_activity = loop.time()
         if len(frames) >= 2000:
             raise RuntimeFailure("Copilot ACP 流事件积压")
-        frames.append(packet)
+        frames.append(("frame", packet))
         changed.set()
 
+    async def watch_idle() -> None:
+        nonlocal last_activity
+
+        def paused() -> bool:
+            return bool(channel._permissions or turn.is_idle_paused and turn.is_idle_paused())
+
+        limit = turn.idle_timeout if turn.idle_timeout and turn.idle_timeout > 0 else float("inf")
+        interval = min(60.0, limit) if turn.on_idle else float("inf")
+        last_probe = last_activity
+        while True:
+            now = loop.time()
+            was_paused = paused()
+            remaining = min(
+                limit - (now - last_activity),
+                interval - (now - max(last_activity, last_probe)),
+            )
+            await asyncio.sleep(0.25 if was_paused else max(0, min(remaining, 0.5)))
+            if task.done() and (steering is None or steering.done()):
+                return
+            tick = loop.time()
+            if was_paused or paused():
+                last_activity = min(tick, last_activity + tick - now)
+                last_probe = min(tick, last_probe + tick - now)
+                continue
+            elapsed = tick - last_activity
+            if turn.on_idle and tick - max(last_activity, last_probe) >= interval:
+                last_probe = tick
+                await turn.on_idle(elapsed)
+            if tick - last_activity >= limit:
+                raise RuntimeIdleTimeout("Copilot ACP 长时间无响应")
+
+    def sent() -> None:
+        if delivery is not None:
+            frames.append(("started", delivery))
+            changed.set()
+
+    async def steer() -> None:
+        nonlocal interrupted
+        item = await inbox.reserve(current)
+        if not item or task.done() or current._is_cancelled() or item.message and item.message.mode != "steer":
+            return
+        if current.steering_supported:
+            try:
+                result = await current.steer_in_place(item.blocks)
+            except JsonRpcError as exc:
+                if exc.code != -32601:
+                    raise
+                current.steering_supported = False
+            else:
+                outcome = _text(result.get("outcome"))
+                if outcome == "injected":
+                    frames.append(("injected", item))
+                elif outcome != "promptRequired":
+                    raise RuntimeFailure("Copilot ACP 未确认纠偏请求")
+                return
+        if not task.done():
+            interrupted = await current.interrupt(task)
+
+    current.begin_prompt()
     task = asyncio.create_task(
         channel.request(
             "session/prompt",
             {"sessionId": current.session, "prompt": content},
             on_notification=receive,
+            on_sent=sent,
         )
     )
-    task.add_done_callback(lambda _: changed.set())
-    waiting_cancel = asyncio.create_task(cancel.wait()) if cancel else None
-    waiting_steer = asyncio.create_task(wake.wait()) if wake else None
-    waiters = [w for w in (waiting_cancel, waiting_steer) if w is not None]
-
+    guards = [asyncio.create_task(cancel.wait())] if cancel else []
+    watchdog = None
+    if turn.on_idle or turn.idle_timeout and turn.idle_timeout > 0:
+        watchdog = asyncio.create_task(watch_idle())
+        guards.append(watchdog)
+    steering: asyncio.Task[None] | None = None
     try:
         while True:
             while frames:
-                yield "frame", frames.popleft()
-            if task.done():
-                res = task.result()
-                if deferred_prompt is not None:
-                    yield "prompt_required", (res, deferred_prompt)
-                else:
-                    yield "result", res
-                return
-            changed.clear()
-            waiting = asyncio.create_task(changed.wait())
-            try:
-                await asyncio.wait(
-                    [waiting, *waiters], return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                waiting.cancel()
-                await asyncio.gather(waiting, return_exceptions=True)
-
-            if waiting_cancel and waiting_cancel.done():
+                yield frames.popleft()
+            if cancel and cancel.is_set():
                 raise asyncio.CancelledError
-
-            if waiting_steer and waiting_steer.done() and not task.done():
-                assert wake is not None
-                wake.clear()
-                waiting_steer = asyncio.create_task(wake.wait())
-                waiters = [w for w in (waiting_cancel, waiting_steer) if w is not None]
-
-                if claim_steer is None:
-                    continue
-                claimed = claim_steer()
-                if claimed is None:
-                    continue
-                steer_text, steer_images, steer_msg_id = claimed
-                if steer_images and not current.images:
-                    raise RuntimeFailure("当前 Copilot ACP 模型未公布图片输入能力")
-                blocks = _prompt_blocks(steer_text, steer_images)
-
-                if current.steering_supported:
-                    try:
-                        steer_res = await current.steer_in_place(blocks, cancel=cancel)
-                    except JsonRpcError:
-                        # Fall back cleanly to cancel + re-prompt if server rejects steering.
-                        result = await current.interrupt(task)
-                        while frames:
-                            yield "frame", frames.popleft()
-                        yield "prompt_required", (result, (blocks, steer_msg_id))
-                        return
-                    outcome = _text(steer_res.get("outcome"))
-                    if outcome == "injected":
-                        yield "injected", (steer_text, steer_msg_id)
-                        continue
-                    # outcome == "promptRequired" (e.g. reason="noRunningTurn"):
-                    # Wait for the finishing turn, then immediately dispatch a normal session/prompt.
-                    deferred_prompt = (blocks, steer_msg_id)
-                    continue
-
-                # Older Copilot CLI without _meta.steering.supported: cancel & re-prompt.
-                result = await current.interrupt(task)
-                while frames:
-                    yield "frame", frames.popleft()
-                yield "prompt_required", (result, (blocks, steer_msg_id))
-                return
+            if watchdog and watchdog.done():
+                watchdog.result()
+            if steering and steering.done():
+                steering.result()
+                steering = None
+            if task.done():
+                result = task.result()
+                # A terminal error must not wait indefinitely for a racing steer ACK.
+                if steering is None or (
+                    current.steering_supported
+                    and _stop_reason(result) in ("cancelled", "refusal", "max_turn_requests", "error")
+                ):
+                    yield ("interrupted" if interrupted else "result"), result
+                    return
+            if not task.done() and steering is None and inbox.wake and inbox.wake.is_set():
+                steering = asyncio.create_task(steer())
+            changed.clear()
+            waiters = [asyncio.create_task(changed.wait())]
+            if inbox.wake and steering is None:
+                waiters.append(asyncio.create_task(inbox.wake.wait()))
+            pending = [*guards, *waiters]
+            if steering:
+                pending.append(steering)
+            if not task.done():
+                pending.append(task)
+            try:
+                await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiter in waiters:
+                    waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
     except (asyncio.CancelledError, GeneratorExit):
         try:
             await current.interrupt(task)
@@ -1464,75 +1702,17 @@ async def _run_prompt_with_steering(
         current.broken = True
         raise
     finally:
-        for waiter in [task, *waiters]:
-            if not waiter.done():
-                waiter.cancel()
-        await asyncio.gather(task, *waiters, return_exceptions=True)
-
-
-async def _headless_resume_fallback(
-    turn: RuntimeTurn, cancel: asyncio.Event | None
-) -> AsyncIterator[RuntimeEvent]:
-    """Optional non-interactive fallback via `copilot -p ... --resume <id> --output-format json`."""
-    exe = copilot_binary()
-    if not exe:
-        raise RuntimeFailure("未找到 copilot CLI")
-    prompt = turn.fallback_prompt or turn.user_text
-    argv = [*_copilot_launch_prefix(exe), "-p", prompt, "--output-format", "json"]
-    if turn.session_id:
-        argv.extend(["--resume", turn.session_id])
-    if turn.model and turn.model != "default":
-        argv.extend(["--model", turn.model])
-    if turn.effort and turn.effort in copilot_catalog.ALL_REASONING_EFFORTS:
-        argv.extend(["--reasoning-effort", turn.effort])
-    if turn.sandbox == "read-only":
-        argv.extend(["--deny-tool", "write"])
-    else:
-        argv.append("--sandbox")
-    env = copilot_env(subtask_id=turn.subtask_id)
-    cwd = str(await asyncio.to_thread(Path(turn.workdir).resolve))
-    with tempfile.TemporaryDirectory(prefix="neko-copilot-headless-") as udir:
-        usage_file = Path(udir) / "usage.json"
-        argv.extend(["--usage-output-file", str(usage_file)])
-        async with managed_process(argv, cwd, env, capture_stderr=True) as proc:
-            if proc.stdin is not None:
-                proc.stdin.close()
-            raw = await wait_or_cancel(proc.stdout.read(), cancel) if proc.stdout else b""
-            code = await wait_or_cancel(proc.wait(), cancel)
-        file_usage: dict[str, Any] = {}
-        if usage_file.is_file():
-            with suppress(OSError, ValueError):
-                file_usage = parse_usage(json.loads(usage_file.read_text(encoding="utf-8")))
-    text = raw.decode("utf-8", errors="replace").strip()
-    if code != 0:
-        raise RuntimeFailure(f"Copilot 无头回退执行失败（退出码 {code}）")
-    answer = text
-    sid = turn.session_id
-    emitted_usage = False
-    with suppress(ValueError):
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            answer = str(parsed.get("result") or parsed.get("text") or parsed.get("content") or text)
-            sid = _text(parsed.get("sessionId") or parsed.get("session_id")) or sid
-            if sample := parse_usage(parsed.get("usage")):
-                copilot_catalog.record_usage_sample({**sample, "model": turn.model})
-                yield RuntimeEvent("usage", sample.get("total_tokens"), sample)
-                emitted_usage = True
-    if not emitted_usage and file_usage:
-        copilot_catalog.record_usage_sample({**file_usage, "model": turn.model})
-        yield RuntimeEvent("usage", file_usage.get("total_tokens"), file_usage)
-    if sid:
-        yield RuntimeEvent("session", sid, {"resumed": bool(turn.session_id)})
-    if answer:
-        yield RuntimeEvent("delta", answer)
-    yield RuntimeEvent("done", meta={"finish_reason": "end_turn"})
+        await current.end_prompt()
+        tasks = [task, *guards]
+        if steering:
+            tasks.append(steering)
+        for pending_task in tasks:
+            pending_task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # noqa: ASYNC109 - bounded subprocess probe
-    """Probe `copilot --acp` availability and auth asynchronously using an isolated COPILOT_HOME.
-
-    Never blocks a worker thread on `readline()` and never writes to `~/.copilot/session-state`.
-    """
+    """Use a scratch working directory but exactly the runtime's account and ACP checks."""
     exe = copilot_binary()
     if not exe:
         return RuntimeHealth(
@@ -1542,84 +1722,37 @@ async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # n
             auth_required=False,
         )
 
-    tmp = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="neko-copilot-probe-"))
-    probe_home = tmp / "home"
-    proc: asyncio.subprocess.Process | None = None
     try:
-        env = await asyncio.to_thread(copilot_env, home=probe_home)
+        env = await asyncio.to_thread(copilot_env, home=config.resolve_copilot_home())
         argv = [*_copilot_launch_prefix(exe), "--acp", "--disable-builtin-mcps"]
-        async with asyncio.timeout(timeout):
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                **process_control.subprocess_isolation_kwargs(),
-            )
-            assert proc.stdin is not None and proc.stdout is not None
-
-            async def _rpc(rid: int, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
-                payload = json.dumps(
-                    {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
-                ).encode("utf-8") + b"\n"
-                proc.stdin.write(payload)
-                await proc.stdin.drain()
-                while True:
-                    raw_line = await proc.stdout.readline()
-                    if not raw_line:
-                        return None
-                    try:
-                        pkt = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except ValueError:
-                        continue
-                    if isinstance(pkt, dict) and pkt.get("id") == rid:
-                        return pkt
-
-            init = await _rpc(
-                1,
-                "initialize",
-                {
-                    "protocolVersion": 1,
-                    "clientInfo": {"name": "neko-agent-probe", "version": VERSION},
-                    "clientCapabilities": {},
-                },
-            )
-            if not init or "error" in init:
-                return RuntimeHealth(
-                    available=False,
-                    status="unavailable",
-                    detail="Copilot ACP 初始化失败，请检查 CLI 版本",
+        with tempfile.TemporaryDirectory(prefix="neko-copilot-probe-") as cwd:
+            async with asyncio.timeout(timeout), AsyncExitStack() as stack:
+                proc = await stack.enter_async_context(managed_process(argv, cwd, env, capture_stderr=True))
+                rpc = JsonRpcChannel(proc, version=True)
+                stack.push_async_callback(rpc.close)
+                init = await rpc.request(
+                    "initialize",
+                    {
+                        "protocolVersion": 1,
+                        "clientInfo": {"name": "neko-agent-probe", "version": VERSION},
+                        "clientCapabilities": {},
+                    },
                 )
-            version = _text(_record(_record(init.get("result")).get("agentInfo")).get("version"))
-            sess = await _rpc(2, "session/new", {"cwd": str(tmp), "mcpServers": []})
-            if not sess:
-                return RuntimeHealth(
-                    available=False,
-                    status="unavailable",
-                    detail="Copilot ACP 探测无响应",
-                )
-            if "error" in sess:
-                err_msg = str(_record(sess.get("error")).get("message") or "").lower()
-                if "auth" in err_msg or "login" in err_msg or "token" in err_msg:
-                    return RuntimeHealth(
-                        available=False,
-                        status="not_logged_in",
-                        detail="请先在终端运行 `copilot login` 完成 GitHub 授权",
-                        auth_required=True,
-                    )
-                return RuntimeHealth(
-                    available=False,
-                    status="unavailable",
-                    detail="Copilot 会话探测失败，请稍后重试",
-                )
-            res = _record(sess.get("result"))
-            copilot_catalog.update_from_session(res)
-            if sid := _text(res.get("sessionId")):
-                with suppress(OSError, TimeoutError):
-                    await _rpc(3, "session/close", {"sessionId": sid})
-            label = f"Copilot CLI {version}" if version else "Copilot CLI"
-            return RuntimeHealth(available=True, status="ready", detail=f"{label} 已就绪")
+                _validate_initialize(init)
+                version = _text(_record(init.get("agentInfo")).get("version"))
+                res = await rpc.request("session/new", {"cwd": cwd, "mcpServers": []})
+                sid = _new_session_id(res)
+                with suppress(JsonRpcError):
+                    await rpc.request("session/close", {"sessionId": sid})
+                await asyncio.to_thread(copilot_catalog.update_from_session, res)
+        label = f"Copilot CLI {version}" if version else "Copilot CLI"
+        return RuntimeHealth(available=True, status="ready", detail=f"{label} 已就绪")
+    except JsonRpcError as exc:
+        if exc.code == -32000:
+            return RuntimeHealth(False, "not_logged_in", "请在 Neko 中完成 GitHub 授权", True)
+        return RuntimeHealth(False, "unavailable", "Copilot 会话探测失败，请稍后重试")
+    except CopilotAcpUnavailable as exc:
+        return RuntimeHealth(False, "unavailable", str(exc))
     except TimeoutError:
         return RuntimeHealth(
             available=False,
@@ -1632,16 +1765,78 @@ async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # n
             status="unavailable",
             detail="无法启动 copilot CLI，请检查安装路径",
         )
-    finally:
-        if proc is not None and proc.returncode is None:
-            process_control.terminate_process_tree(proc.pid, force=False)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except TimeoutError:
-                process_control.terminate_process_tree(proc.pid, force=True)
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-        await asyncio.to_thread(shutil.rmtree, tmp, ignore_errors=True)
+
+
+async def _stream_prompts(
+    current: Connection, turn: RuntimeTurn, cancel: asyncio.Event | None, *, resumed: bool
+) -> AsyncIterator[RuntimeEvent]:
+    inbox = _Inbox(turn)
+    delivery = None
+    text = turn.fallback_prompt if turn.session_id and not resumed and turn.fallback_prompt else turn.user_text
+    content = _prompt_blocks(text, turn.encoded_images, "" if resumed else turn.system_prompt)
+    activity = False
+    try:
+        while True:
+            projection = _Projection(turn.workdir)
+            if cancel and cancel.is_set():
+                raise asyncio.CancelledError
+            interrupted = False
+            result: dict[str, Any] = {}
+            async with aclosing(
+                _run_prompt_with_steering(current, content, cancel, inbox, delivery)
+            ) as stream:
+                async for kind, payload in stream:
+                    if kind == "frame":
+                        event = _translate_notification(payload, current.session, projection)
+                        if event is not None:
+                            activity |= event.kind in ("delta", "step")
+                            yield event
+                    elif kind in ("injected", "started"):
+                        if kind == "injected":
+                            await current.end_prompt()
+                            await inbox.complete("".join(projection.chunks), "done")
+                            projection.chunks.clear()
+                            current.begin_prompt()
+                        yield await inbox.started(payload, current)
+                    else:
+                        interrupted, result = kind == "interrupted", payload
+
+            reason = _stop_reason(result)
+            turn_text = "".join(projection.chunks)
+            cancelled = (cancel and cancel.is_set()) or reason == "cancelled" and not interrupted
+            failed = reason in ("refusal", "max_turn_requests", "error")
+            await inbox.complete(turn_text, "cancelled" if cancelled else "failed" if failed else "done")
+            if projection.usage_totals:
+                copilot_catalog.record_usage_sample({**projection.usage_totals, "model": turn.model})
+            if cancelled or cancel and cancel.is_set():
+                raise asyncio.CancelledError
+            if failed:
+                raise CopilotTurnFailed(reason)
+
+            if not inbox.deferred_prompts:
+                await inbox.reserve(current)
+            if inbox.deferred_prompts:
+                delivery = inbox.deferred_prompts[0]
+                content = delivery.blocks
+                continue
+            yield RuntimeEvent(
+                "done",
+                meta={
+                    "finish_reason": reason,
+                    "steering_supported": current.steering_supported,
+                },
+            )
+            return
+    except BaseException as exc:
+        cancelled = isinstance(exc, (asyncio.CancelledError, GeneratorExit)) or cancel and cancel.is_set()
+        try:
+            await inbox.complete("".join(projection.chunks), "cancelled" if cancelled else "failed")
+        finally:
+            if inbox.control and inbox.deferred_prompts:
+                await _settle(inbox.restore())
+        if activity and isinstance(exc, (RuntimeTransportClosed, BrokenPipeError, ConnectionResetError)):
+            raise RuntimeIndeterminateTurn("Copilot ACP 进程已退出，无法确认本轮结果；未自动重试") from exc
+        raise
 
 
 class CopilotAcpAdapter:
@@ -1661,6 +1856,8 @@ class CopilotAcpAdapter:
     async def stream(
         self, turn: RuntimeTurn, cancel_event: asyncio.Event | None = None
     ) -> AsyncIterator[RuntimeEvent]:
+        if turn.require_session and not turn.session_id:
+            raise CopilotResumeRejected("Copilot 无法恢复该会话")
         try:
             async with turn.timeout_context():
                 async with _connection(turn, cancel_event) as current:
@@ -1692,181 +1889,15 @@ class CopilotAcpAdapter:
                         {"resumed": resumed, "steering_supported": current.steering_supported},
                     )
 
-                    control, midloop = turn.control, turn.midloop_steer
-                    wake = (
-                        control.steer_event
-                        if control
-                        else midloop.wake_event()
-                        if midloop
-                        else None
-                    )
-                    system_prefix = "" if resumed else turn.system_prompt
-                    initial_text = (
-                        turn.fallback_prompt
-                        if (turn.session_id and not resumed and turn.fallback_prompt)
-                        else turn.user_text
-                    )
-                    content = _prompt_blocks(
-                        initial_text, turn.encoded_images, system_prefix=system_prefix
-                    )
-                    message_id = control.initial_message_id if control else None
-                    pending_control_steer: list[Any] = []
-                    started_control_ids: set[int] = set()
-
-                    def claim_steer_sync() -> tuple[str, list[tuple[str, str]], int | None] | None:
-                        if midloop is not None:
-                            items = midloop.peek_pending()
-                            if not items:
-                                return None
-                            images = [
-                                (mime, b64encode(data).decode("ascii"))
-                                for item in items
-                                for mime, data in item.images
-                            ]
-                            text = "\n\n".join(item.text for item in items)
-                            midloop.commit_claimed([item.id for item in items])
-                            current.set_steered_context(midloop.reply_id(), text)
-                            return text, images, None
-                        if pending_control_steer:
-                            msg = pending_control_steer.pop(0)
-                            return msg.content, [], msg.id
-                        return None
-
-                    while True:
-                        if midloop and wake and wake.is_set() and not midloop.peek_pending():
-                            wake.clear()
-                        projection = _Projection(turn.workdir)
-                        current.idle_config(turn)
-                        outcome = ""
-                        result: dict[str, Any] = {}
-                        next_deferred: tuple[list[dict[str, Any]], int | None] | None = None
-
-                        # For TurnControl subtasks, bridge async pop_next before in-place steer.
-                        steer_bridge = wake
-                        bridge_task: asyncio.Task[None] | None = None
-                        if control is not None and midloop is None:
-                            internal_wake = asyncio.Event()
-                            steer_bridge = internal_wake
-
-                            async def _watch_control_steer(wake_evt: asyncio.Event = internal_wake) -> None:
-                                while True:
-                                    await control.steer_event.wait()
-                                    control.steer_event.clear()
-                                    next_msg = await control.pop_next()
-                                    if next_msg is None:
-                                        continue
-                                    if control.on_message_started and next_msg.id not in started_control_ids:
-                                        started_control_ids.add(next_msg.id)
-                                        await control.on_message_started(next_msg)
-                                    pending_control_steer.append(next_msg)
-                                    wake_evt.set()
-
-                            bridge_task = asyncio.create_task(_watch_control_steer())
-
-                        try:
-                            async with aclosing(
-                                _run_prompt_with_steering(
-                                    current,
-                                    content,
-                                    cancel_event,
-                                    steer_bridge,
-                                    claim_steer_sync if (midloop or control) else None,
-                                )
-                            ) as stream:
-                                async for kind, payload in stream:
-                                    if kind == "frame":
-                                        event = _translate_notification(payload, sid, projection)
-                                        if event is not None:
-                                            yield event
-                                    elif kind == "injected":
-                                        _, steered_mid = payload
-                                        if control is not None and steered_mid is not None:
-                                            await control.complete_turn(
-                                                message_id, "".join(projection.chunks), "done"
-                                            )
-                                            projection.chunks.clear()
-                                            message_id = steered_mid
-                                            yield RuntimeEvent(
-                                                "turn_boundary", message_id, {"mode": "steer"}
-                                            )
-                                        else:
-                                            yield RuntimeEvent("steered")
-                                    elif kind == "prompt_required":
-                                        outcome = "prompt_required"
-                                        result, next_deferred = payload
-                                    else:
-                                        outcome, result = kind, payload
-                        finally:
-                            if bridge_task is not None:
-                                bridge_task.cancel()
-                                await asyncio.gather(bridge_task, return_exceptions=True)
-
-                        if projection.usage_totals:
-                            copilot_catalog.record_usage_sample(
-                                {**projection.usage_totals, "model": turn.model}
-                            )
-
-                        if outcome == "prompt_required" and next_deferred is not None:
-                            deferred_blocks, deferred_mid = next_deferred
-                            if control is not None:
-                                await control.complete_turn(
-                                    message_id, "".join(projection.chunks), "done"
-                                )
-                                projection.chunks.clear()
-                                message_id = deferred_mid
-                                yield RuntimeEvent(
-                                    "turn_boundary", message_id, {"mode": "steer"}
-                                )
-                            else:
-                                yield RuntimeEvent("steered")
-                            content = deferred_blocks
-                            continue
-
-                        if control is not None:
-                            await control.complete_turn(
-                                message_id, "".join(projection.chunks), "done"
-                            )
-                            projection.chunks.clear()
-                            pending = (
-                                pending_control_steer.pop(0)
-                                if pending_control_steer
-                                else await control.pop_next()
-                            )
-                            if pending is not None:
-                                if control.on_message_started and pending.id not in started_control_ids:
-                                    started_control_ids.add(pending.id)
-                                    await control.on_message_started(pending)
-                                message_id = pending.id
-                                content = _prompt_blocks(pending.content)
-                                yield RuntimeEvent(
-                                    "turn_boundary", message_id, {"mode": pending.mode}
-                                )
-                                continue
-
-                        reason = _text(result.get("stopReason"))
-                        if reason == "cancelled":
-                            raise asyncio.CancelledError
-                        if reason in ("refusal", "max_turn_requests") and not projection.chunks:
-                            raise RuntimeFailure("Copilot ACP 未能完成本轮回复")
-                        yield RuntimeEvent(
-                            "done",
-                            meta={
-                                "finish_reason": reason or "end_turn",
-                                "steering_supported": current.steering_supported,
-                            },
-                        )
-                        return
-        except CopilotAcpUnavailable:
-            if turn.session_id and not turn.main_session and not turn.control:
-                async with turn.timeout_context():
-                    async for evt in _headless_resume_fallback(turn, cancel_event):
-                        yield evt
-                return
-            raise
+                    async with aclosing(
+                        _stream_prompts(current, turn, cancel_event, resumed=resumed)
+                    ) as prompts:
+                        async for event in prompts:
+                            yield event
         except RuntimeIdleTimeout:
             raise RuntimeIdleTimeout("Copilot ACP 长时间无响应，已关闭连接") from None
         except JsonRpcError as exc:
             msg = redact_sensitive(str(exc), turn.workdir)
-            if "auth" in msg.lower():
-                raise RuntimeFailure("GitHub Copilot 尚未登录，请先运行 `copilot login`") from None
+            if exc.code == -32000:
+                raise RuntimeFailure("请在 Neko 中完成 GitHub 授权") from None
             raise RuntimeFailure(f"Copilot ACP 会话失败：{msg}") from None

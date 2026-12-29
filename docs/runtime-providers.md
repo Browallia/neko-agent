@@ -24,9 +24,13 @@ The tests inspect the request received by the local server. A read-only task see
 
 ## Native GitHub Copilot CLI (ACP v1)
 
-When `@github/copilot` (`copilot`) is installed and signed in on the host (`copilot login`), Neko discovers it as the built-in `copilot` runtime provider (`backend/runtime/adapters/copilot.py`) using the ACP v1 stdio protocol (`copilot --acp`).
+Install `@github/copilot` on the host, or set `bin` in `[runtimes.copilot]` to the executable. Neko runs `copilot --acp` over stdio. Login, health checks, and execution use the same private `COPILOT_HOME`: `$AGENT_HOME/native/copilot` by default, overridable via `PERSONAL_AGENT_COPILOT_HOME` or `[runtimes.copilot].copilot_home`. Neko does not import accounts or tokens from `~/.copilot/config.json` or share your personal CLI sessions. Signing in with a plain `copilot login` in an unrelated shell is not sufficient.
 
-- **Isolated state**: Neko always runs `copilot` with `COPILOT_HOME` set to `$AGENT_HOME/native/copilot` (override via `PERSONAL_AGENT_COPILOT_HOME` or `[runtimes.copilot].copilot_home`) and never writes to `~/.copilot/session-state`.
-- **Safety gate**: Tool permission requests (`session/request_permission`) are canonicalized by structured tool identity and evaluated fail-closed through `PolicyEngine` and `ApprovalBroker`; read-only and auxiliary turns deny both `write` and `shell` tools.
-- **Queue & live steering**: Supports native `TurnControl` queuing and in-place `_session/steering` (with automatic `session/cancel` + re-prompt fallback on older CLI builds).
+- **Local browser**: If Neko’s host can open a browser, start sign-in from **Models & limits** on that host. Complete the GitHub prompt, then check the account status.
+- **Remote host / device code**: Copy the command shown in **Models & limits**, including its `COPILOT_HOME` assignment. Run it in a terminal as the Neko service user on that host (PowerShell on Windows). Follow the CLI’s instructions and enter its device code on GitHub in a browser on a trusted device. Use the same home when signing out.
+- **Unattended service**: Supply `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` through the service environment and restart Neko. Use a token authorized for Copilot. Do not put it in the displayed command, this repository, or the web UI.
+
+Neko reports ready only after ACP v1 initialization and a valid `session/new`, then closes the probe session. Usage totals (AI Credits and Premium requests) are local cumulative counters, not remaining subscription quota. They cannot trigger automatic quota fallback.
+
+Native permissions are scoped to the live prompt and tool call. `PolicyEngine` and `ApprovalBroker` enforce single-use approvals for L1 and L2; read-only and auxiliary turns deny `write` and `shell`. Queued messages and live steers are delivered in order, with `session/cancel` and a new ACP prompt for older CLIs. Resume uses `session/load` only; if ACP is unavailable, Neko fails rather than switching to an unconstrained CLI mode.
 

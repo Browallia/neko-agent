@@ -177,30 +177,33 @@ def custom_codex_quotas() -> dict[str, dict]:
 
 def copilot():
     from backend.runtime import copilot_catalog
-    from backend.runtime.adapters import copilot as copilot_adapter
 
-    if not copilot_adapter.copilot_binary():
-        return {}
     stats = copilot_catalog.read_usage_stats()
     rings = []
-    if (credits := stats.get("ai_credits")) and credits > 0:
-        rings.append({"label": "AI Credits", "amount": f"{credits:g}"})
-    if (premium := stats.get("premium_requests")) and premium > 0:
-        rings.append({"label": "Premium", "amount": f"{premium:g}"})
+    for key, unit in (("ai_credits", "AI Credits"), ("premium_requests", "Premium")):
+        amount = stats.get(key)
+        if type(amount) in (float, int) and amount > 0:
+            rings.append({"label": f"累计 {unit}", "usage_unit": unit, "amount": f"{amount:g}"})
     return {
-        "source": "GitHub Copilot · ACP 本地订阅",
+        "source": "GitHub Copilot · 本地累计用量",
+        "cumulative": True,
+        "quota_exhaustion_supported": False,
         "rings": rings,
         "usage": stats,
     }
 
 
 def fetch(key):
-    fn, configured = {
-        "agy": (agy, config.AGY_BIN),
-        "codex": (codex, config.CODEX_BIN),
-        "copilot": (copilot, config.COPILOT_BIN),
-        "deepseek": (deepseek, config.DEEPSEEK_API_KEY),
-    }[key]
+    if key == "copilot":
+        from backend.runtime.adapters import copilot as copilot_adapter
+
+        fn, configured = copilot, copilot_adapter.copilot_binary()
+    else:
+        fn, configured = {
+            "agy": (agy, config.AGY_BIN),
+            "codex": (codex, config.CODEX_BIN),
+            "deepseek": (deepseek, config.DEEPSEEK_API_KEY),
+        }[key]
     if not configured:
         return {"source": "未配置"}
     try:
@@ -307,6 +310,9 @@ def snapshots():
 
 def is_runner_quota_exhausted(provider):
     """Only runners with a quota source can be exhausted. Unknown is not exhausted."""
+    if provider == "copilot":
+        # ACP reports cumulative usage, not remaining quota or a verified limit signal.
+        return False
     if provider == "dsh":
         from backend.runtime.adapters import dsh_config
 

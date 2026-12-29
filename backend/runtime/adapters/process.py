@@ -10,7 +10,7 @@ import signal
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import aclosing, asynccontextmanager, suppress
-from contextvars import Context
+from contextvars import Context, copy_context
 from inspect import isawaitable
 from pathlib import Path
 from typing import Any, TypeVar
@@ -703,7 +703,10 @@ def run_async_stream(
         finally:
             loop_ready.set()
 
-    thread = threading.Thread(target=runner, name="runtime-stream-bridge", daemon=True)
+    # Preserve the caller's turn identity when crossing into either runtime loop.
+    thread = threading.Thread(
+        target=copy_context().run, args=(runner,), name="runtime-stream-bridge", daemon=True
+    )
     thread.start()
     try:
         while True:

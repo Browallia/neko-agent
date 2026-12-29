@@ -374,6 +374,9 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, tmp_path, mode):
                     assert pending["turn"]["attachments"][0]["name"] == "image.png"
                 else:
                     assert any("追加要求" in item.get("text", "") for item in starts[1]["input"])
+                # chat_execution is cleared before publish schedules the final
+                # chat_done delivery with call_soon_threadsafe on this same loop.
+                await asyncio.sleep(0)
                 frames = [subscriber[1].get_nowait() for _ in range(subscriber[1].qsize())]
                 assert not any(frame["type"] == "chat_steered" for frame in frames)
                 assert [(frame["type"], frame["id"]) for frame in frames

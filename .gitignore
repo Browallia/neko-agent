@@ -119,6 +119,7 @@ tests/*
 !tests/test_safety_harness.py
 !tests/test_subtask_config.py
 !tests/test_dsh_adapter.py
+!tests/test_copilot_adapter.py
 
 !tests/test_todo_space_consistency.py
 !tests/test_todo_reminders.py
