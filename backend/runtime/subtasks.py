@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path as FilePath
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Path, Query
@@ -549,9 +550,24 @@ def enqueue_for_message(
             if existing:
                 return existing
         else:
+            message_id = storage.reply_anchor(db, message_id)
+        event_pipeline = None
+        if not project and db.execute(
+            "SELECT 1 FROM messages WHERE id=? AND context_kind='plugin_event'", (message_id,),
+        ).fetchone():
+            # Keep the origin on the task even after a silent reply, interruption or restart.
+            _dispatch_key = f"event:{message_id}:{_dispatch_key or uuid4().hex}"
             if existing := main_dispatch(_dispatch_key, db):
                 return existing
-            message_id = storage.reply_anchor(db, message_id)
+            if norm_mode not in ("review", "research") or dep_ids or workdir or base_ref:
+                raise HTTPException(403, i18n.ui_text(db, "chat.event_read_only"))
+            event_pipeline = f"chain:{message_id}"
+            count = db.execute("SELECT count(*) FROM subtasks WHERE message_id=?", (message_id,)).fetchone()[0]
+            tier = budget_guard.classify_billing_tier(provider, model)
+            if count >= 3 or budget_guard.check(db, tier, pipeline=event_pipeline):
+                raise HTTPException(429, i18n.ui_text(db, "chat.event_limit"))
+        elif not project and (existing := main_dispatch(_dispatch_key, db)):
+            return existing
         initial_progress = None
         if dep_ids:
             placeholders = ",".join("?" for _ in dep_ids)
@@ -605,7 +621,7 @@ def enqueue_for_message(
         chain = db.execute(
             "SELECT root_message_id FROM continuation_plans WHERE message_id=?", (message_id,),
         ).fetchone()
-        pipeline = (f"chain:{chain['root_message_id']}" if chain
+        pipeline = event_pipeline or (f"chain:{chain['root_message_id']}" if chain
                     else budget_guard.pipeline_for_task(db, row))
         row = db.execute("UPDATE subtasks SET pipeline_key=?,fresh_session=? WHERE id=? RETURNING *",
                          (pipeline, fresh_session, row["id"])).fetchone()

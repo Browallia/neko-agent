@@ -362,9 +362,11 @@ class ChatScheduler:
                 **({"reply_media_omitted": omitted_media} if omitted_media else {}),
             })
 
-    def execution(self, root, target, meta, *, allow_steer=False):
+    def execution(self, root, target, meta, *, allow_steer=None):
         execution = ChatExecution(root, target, meta)
-        if (self.coalesce or allow_steer) and not meta.decision and (
+        if allow_steer is None:
+            allow_steer = self.coalesce
+        if allow_steer and not meta.decision and (
             runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
             or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
         ):

@@ -1157,3 +1157,90 @@ def test_unload_aborts_active_and_queued_work(memory_trust_home):
         assert started.empty() and not package.owner_turns and not package.calls and not package.waiting_calls
 
     asyncio.run(asyncio.wait_for(run(), 8))
+
+
+@pytest.mark.parametrize("case", ["ok", "legacy", "failed"])
+def test_followup_confirmation_after_owner_tool(memory_trust_home, monkeypatch, case):
+    import sqlite3
+
+    def fail_registration(*args):
+        raise sqlite3.OperationalError("busy")
+
+    if case == "failed":
+        monkeypatch.setattr(session_input, "remember_followup", fail_registration)
+
+    async def run():
+        host = manager.PluginManager(memory_trust_home)
+        access = access_for(host)
+        port = RuntimeExecutionPort(_owners=access)
+        assert port.supports_followup_confirmation and not port.supports_session_followup
+        project = access.generation.package
+        project.official = True
+        tool = dict(name="follow_git", description="关注", risk_level="L1", side_effect="write",
+                    scope="owner", owner_binding={"id": "project_id"}, parameters={
+                        "type": "object", "required": ["project_id"], "additionalProperties": False,
+                        "properties": {"project_id": {"type": "string"}, "continue_work": {"type": "boolean"}},
+                    })
+        project.manifest.update(tools=[tool], runtime={})
+        host.rebuild_tools()
+        turn = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
+        turn.instruction = "review"
+        ref = uuid4().hex
+        requests = []
+
+        async def invoke(name, args):
+            rid = port.followup_request_id()
+            assert rid and not port.followup_confirmed("p", rid, ref)
+            requests.append(rid)
+            if case == "legacy":
+                return {"ok": True, "_followup_id": ref}
+            return {"ok": True, "_followup_id": ref, "_followup_request_id": rid}
+
+        monkeypatch.setattr(project.instance, "invoke_tool", invoke, raising=False)
+        monkeypatch.setattr(get_policy_engine(), "is_session_allowed", lambda *a: True)
+        invocation = asyncio.create_task(turn.invoke("follow_git", {"continue_work": True}, "one"))
+        broker = get_approval_broker()
+        async with asyncio.timeout(3):
+            while not (pending := broker.list_approvals(status="pending")):  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        assert not requests
+        broker.resolve(pending[0]["id"], "once")
+        result = await invocation
+        assert result["ok"] and ref not in str(result)
+        assert port.followup_request_id() is None
+        restarted = RuntimeExecutionPort(_owners=access)
+        assert restarted.followup_confirmed("p", requests[0], ref) == (case == "ok")
+        if case != "ok":
+            assert not session_input.claim_followup(turn.owner, uuid4().hex, ref)
+            return
+        assert not restarted.followup_confirmed("q", requests[0], ref)
+        assert restarted.revoke_followup("p", ref)
+        assert not port.followup_confirmed("p", requests[0], ref)
+
+    asyncio.run(run())
+
+
+def test_event_cannot_register_owner_input_even_with_user_context(memory_trust_home, monkeypatch):
+    async def run():
+        host = manager.PluginManager(memory_trust_home)
+        access = access_for(host)
+        package = access.generation.package
+        package.official = True
+        port = RuntimeExecutionPort(_owners=access)
+        rid = str(uuid4())
+        args = {"request_id": rid, "text": "review", "project_id": "p"}
+        tool = {"name": "send", "risk_level": "L0", "parameters": {"properties": {}}}
+        monkeypatch.setattr(manager, "host", lambda: host)
+        monkeypatch.setattr(host, "binding", lambda name: (package, tool, None))
+
+        def invoke(name, args, binding):
+            return {"ok": port.bind_session_input("p", rid, args["text"])}
+
+        monkeypatch.setattr(host, "invoke_sync", invoke)
+        with safety_context(SafetyContext(scope_type="main_chat", user_message_id=2)):
+            assert not execute_tool("send", args, {"id": 1, "_plugin_event": True})[0]
+            assert not session_input.claim(access.owner("p"), rid, "review")
+            assert execute_tool("send", args, {"id": 2})[0]
+            assert session_input.claim(access.owner("p"), rid, "review").direct
+
+    asyncio.run(run())

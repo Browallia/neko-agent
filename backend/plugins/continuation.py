@@ -20,9 +20,10 @@ def main_only(binding):
 
 def enabled(host, plugin_id):
     package = host.packages.get(plugin_id) if host else None
+    generation = getattr(package, "generation", None)
     return bool(package and is_package_ready(package) and PERMISSION in package.manifest["permissions"]
-                and package.generation and package.generation.current() and not package.generation.loading
-                and PERMISSION in package.generation.permissions)
+                and generation and generation.current() and not generation.loading
+                and PERMISSION in generation.permissions)
 
 
 class Signals:

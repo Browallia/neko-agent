@@ -1437,7 +1437,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                     return agent.run_deepseek_turn(turn, prompt)
 
             prompt = model_text(turn)
-            auto_comp = compaction.prepare_turn_rotation(
+            auto_comp = None if turn.get("_plugin_event") else compaction.prepare_turn_rotation(
                 before_id=turn["id"], provider="ollama" if local_model else effective_provider,
                 model=model, input_chars=len(prompt), preference_choice=bool(turn.get("_preference_choice")),
             )
@@ -1473,6 +1473,8 @@ def generate_events(turn, cloud, provider, *, images=()):
                         live_chunks.clear()
                         yield {"replace": True, "delta": ""}
                     elif "delta" in ev and ev.get("live"):
+                        if turn.get("_plugin_event"):
+                            continue
                         streamed_live = True
                         live_chunks.append(ev["delta"])
                         runtime_trace.delta()
@@ -1511,7 +1513,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         tool_calls_trace = ev["finish"]["tool_calls"]
                         if ev["finish"].get("decision") is not None:
                             decision_card = ev["finish"]["decision"]
-                        if ev["finish"].get("streamed_live"):
+                        if ev["finish"].get("streamed_live") and not turn.get("_plugin_event"):
                             streamed_live = True
                         answer = ev["finish"]["reply"]
                         if answer:
@@ -1676,21 +1678,16 @@ def generate_events(turn, cloud, provider, *, images=()):
                 logger.warning("Could not archive main-chat long reply for message %s", reply_id())
                 report_path = None
                 report_chars = None
+        context_kind = "plugin_event" if turn.get("_plugin_event") else "chat"
+        if context_kind == "plugin_event" and completed and not decision_card and answer.strip() == event_analysis.SILENT:
+            answer, context_kind = "", "silent_event"
         if answer and not streamed_live:
             yield {"delta": answer}
         elif streamed_tail:
             yield {"delta": streamed_tail}
         if notice:
             answer = notice + ("\n\n" + answer if answer else "")
-        context_kind = "chat"
-        if turn.get("_plugin_event"):
-            if reply_id() == turn["id"]:
-                context_kind = "plugin_event"
-                if completed and not decision_card and answer.strip() == event_analysis.SILENT:
-                    answer, context_kind = "", "silent_event"
-            elif answer.strip() == event_analysis.SILENT:
-                answer = i18n.t("chat.unavailable", language)
-        if generated_receipt and tool_calls_trace and all(
+        if not turn.get("_plugin_event") and generated_receipt and tool_calls_trace and all(
             call.get("ok") and call.get("name") in ("dispatch_subtask", "retry_subtask")
             for call in tool_calls_trace
         ):
@@ -1735,9 +1732,10 @@ def generate_events(turn, cloud, provider, *, images=()):
                 })
         if completed:
             turn["_decision_applied"] = True
-            turn["_context_precompute"] = (effective_provider, model, context_epoch)
+            if not turn.get("_plugin_event"):
+                turn["_context_precompute"] = (effective_provider, model, context_epoch)
         if (
-            not choice and context_kind not in ("plugin_event", "silent_event")
+            not choice and not turn.get("_plugin_event")
             and not (decision_card or {}).get("preference_conflict")
         ):
             turn["_organize"] = True
@@ -1754,7 +1752,14 @@ def continuation_reply(turn):
         if delivery.deliver(turn["id"], card, dag.BASE_CHANGED)["ok"]:
             yield {"decision": card}
         return
-    provider = turn["_execution"].meta.provider if turn.get("_plugin_event") else selection()[0]
+    provider = selection()[0]
+    cloud = available_chat_model(turn, provider)
+    if cloud is not None:
+        yield from generate_events(turn, cloud, provider)
+
+
+def available_chat_model(turn, provider):
+    """Return cloud flag, or None when the selected route cannot run."""
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
     if not runtime_registry.main_selectable(effective_provider):
         with database() as db:
@@ -1763,9 +1768,12 @@ def continuation_reply(turn):
     cloud = effective_provider == "deepseek" and bool(config.DEEPSEEK_API_KEY)
     if offline(provider) or (effective_provider == "deepseek" and not cloud):
         with database() as db:
-            turn["_continuation_error"] = i18n.ui_text(db, "chat.no_model")
+            key = "chat.no_model"
+            if turn.get("context_kind") == "plugin_event":
+                key = "chat.analysis_key" if effective_provider == "deepseek" and not cloud else "chat.analysis_offline"
+            turn["_continuation_error"] = i18n.ui_text(db, key)
         return
-    yield from generate_events(turn, cloud, provider)
+    return cloud
 
 
 def start_continuation_chat(app, lock, plan_id, turn):
@@ -1779,16 +1787,23 @@ def start_continuation_chat(app, lock, plan_id, turn):
 
 def start_plugin_chat(app, lock, scheduler, turn, prompt, review_only):
     meta = chat_meta(selection()[0])
-    execution = scheduler.execution(turn["id"], turn["id"], meta, allow_steer=not review_only)
+    execution = scheduler.execution(turn["id"], turn["id"], meta, allow_steer=False)
 
     def replies():
         # Install private inputs after chat_started, exactly as for queued chats.
         turn["_execution"] = execution
-        if event_analysis.prepare(turn, prompt, meta.provider, meta.model):
-            if review_only:
-                yield from event_analysis.review_excerpts(turn, prompt, meta)
-            else:
-                yield from continuation_reply(turn)
+        cloud = available_chat_model(turn, meta.provider)
+        if cloud is None or not event_analysis.prepare(turn, prompt, meta.provider, meta.model):
+            return
+        if not review_only:
+            yield from generate_events(turn, cloud, meta.provider)
+            return
+        try:
+            yield from event_analysis.review_excerpts(turn, prompt, meta)
+        except Exception as exc:
+            key = "chat.analysis_incomplete" if isinstance(exc, budget_guard.BudgetExceeded) else "chat.review_failed"
+            with database() as db:
+                turn["_continuation_error"] = i18n.ui_text(db, key)
 
     return start_chat(app, lock, turn, replies, execution=execution)
 

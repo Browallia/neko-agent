@@ -895,6 +895,7 @@ def stream(
     memory_retry: bool = False,
     trust_turn_id: int | None = None,
     ref_context=None,
+    isolated_cwd=None,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
     adapter = get_adapter(provider)
@@ -1160,7 +1161,7 @@ def stream(
         clean = SECRET.sub("[已脱敏]", " ".join(title.splitlines())).strip()
         return clean[:96]
 
-    workdir = str(config.router_workspace())
+    workdir = isolated_cwd or str(config.router_workspace())
 
     async def bind_session(sid, resumed):
         await asyncio.to_thread(storage.bind_native_session_turn, provider, sid, trust_turn_id, resuming=resumed)
@@ -1202,6 +1203,7 @@ def stream(
                 sandbox="danger-full-access" if full_access else "read-only",
                 allow_native_tools=allow_native_tools,
                 auxiliary=not allow_tools,
+                isolated_auxiliary=bool(isolated_cwd),
                 web_backend="" if allow_tools else "off",
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),

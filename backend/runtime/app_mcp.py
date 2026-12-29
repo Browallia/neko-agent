@@ -437,7 +437,7 @@ def execute_mcp_call(
 
     started = time.monotonic()
     args = arguments if isinstance(arguments, dict) else {}
-    if ctx.get("unavailable"):
+    if ctx.get("unavailable") or (ctx.get("turn") or {}).get("_plugin_event"):
         return {"ok": False, "error": "当前工具授权不可用"}
     if "owner_tools" in ctx:
         if request_id is None or name not in ctx["owner_tools"]:

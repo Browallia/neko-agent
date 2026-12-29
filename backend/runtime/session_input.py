@@ -94,16 +94,56 @@ def claim(owner, request_id, text) -> ClaimedInput | None:
         return ClaimedInput(instruction, direct=False) if instruction else None
 
 
-def remember_followup(owner, ref, instruction):
-    """Only an approved owner tool can link a future signal to the current instruction."""
-    if not valid_ref(ref) or not instruction:
+def remember_followup(owner, ref, instruction, request_id=None):
+    """Commit the approved instruction and its unique receipt together."""
+    if not valid_ref(ref) or not instruction or (request_id is not None and not valid_ref(request_id)):
         return False
+    fingerprint = _fingerprint(instruction)
     with storage.database() as db:
-        return db.execute(
+        db.execute("BEGIN IMMEDIATE")
+        if request_id:
+            request = "confirm:" + request_id
+            previous = db.execute("SELECT fingerprint,response FROM owned_calls WHERE owner=? AND request_id=?",
+                                  (owner, request)).fetchone()
+            if previous:
+                return (previous["fingerprint"] == fingerprint and previous["response"] == ref
+                        and _active(db, owner, ref))
+        inserted = db.execute(
             """INSERT OR IGNORE INTO owned_calls(owner,request_id,fingerprint,response,created_at)
                VALUES(?,?,?,?,strftime('%s','now'))""",
-            (owner, "event:" + ref, _fingerprint(instruction), json.dumps({"instruction": instruction})),
-        ).rowcount == 1
+            (owner, "event:" + ref, fingerprint, json.dumps({"instruction": instruction})),
+        ).rowcount
+        if inserted and request_id:
+            db.execute("""INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at)
+                          VALUES(?,?,?,?,strftime('%s','now'))""", (owner, request, fingerprint, ref))
+        return bool(inserted)
+
+
+def _active(db, owner, ref):
+    return bool(db.execute("SELECT 1 FROM owned_calls WHERE owner=? AND request_id=? AND response<>''",
+                           (owner, "event:" + ref)).fetchone())
+
+
+def followup_confirmed(owner, request_id, ref):
+    if not valid_ref(request_id) or not valid_ref(ref):
+        return False
+    with storage.database() as db:
+        db.execute("BEGIN")
+        return _active(db, owner, ref) and bool(db.execute(
+            "SELECT 1 FROM owned_calls WHERE owner=? AND request_id=? AND response=?",
+            (owner, "confirm:" + request_id, ref),
+        ).fetchone())
+
+
+def revoke_followup(owner, ref):
+    """Tombstone even a pending ref so delayed receipts cannot re-authorize it."""
+    if not valid_ref(ref):
+        return False
+    with storage.database() as db:
+        db.execute("""INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at)
+                      VALUES(?,?,'','',strftime('%s','now'))
+                      ON CONFLICT(owner,request_id) DO UPDATE SET response=''""", (owner, "event:" + ref))
+    return True
 
 
 def valid_ref(ref):
@@ -140,7 +180,7 @@ def main_input(turn):
             if plan and next(storage.iter_trusted_user_utterances(db, message_id=plan["root_message_id"]), None):
                 return plan["root_message_id"]
         return None
-    if (turn.get("system_record") or turn.get("callback_subtask_id") is not None
+    if (turn.get("_plugin_event") or turn.get("system_record") or turn.get("callback_subtask_id") is not None
             or turn.get("morning_briefing") or turn.get("capture_source")):
         return None
     return turn.get("id")

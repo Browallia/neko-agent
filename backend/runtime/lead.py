@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import sqlite3
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -42,6 +43,7 @@ def owns_tasks(package):
 TASK_TOOLS = (
     "dispatch_subtask", "send_subtask_message", "get_subtask_result", "schedule_continuation",
 )
+_followup_request = ContextVar("followup_request", default=None)
 _caller = ContextVar("owner_tool_caller", default=None)
 GUIDANCE = (
     "只处理当前授权会话的工作，不得跨会话操作或代替个人助手。"
@@ -87,6 +89,9 @@ class OwnerAccess:
             caller.check()
             return caller.owner
         return None
+
+    def followup_request_id(self):
+        return _followup_request.get() if self.caller_owner() else None
 
     def caller_has_input(self):
         if self.caller_owner():
@@ -353,6 +358,8 @@ class LeadTurn:
             return {"ok": False, "error": "本会话不能使用此工具"}
         args = dict(args)
         binding = self.bindings.get(name)
+        if binding and args.get("action") == "remove":
+            args.pop("continue_work", None)
         if name == "dispatch_subtask" and args.get("workdir") is None:
             args.pop("workdir", None)
         params = self.schemas[name]["function"]["parameters"]
@@ -385,6 +392,7 @@ class LeadTurn:
                                                outcome="hard_denied", reason=decision.summary)
             return {"ok": False, "error": decision.summary, "safety_denied": True}
         continuing = binding and args.get("continue_work") is True
+        request_id = uuid5(self.request, f"followup:{name}:{call_id}").hex if continuing else None
         if continuing and (decision.level not in ("L1", "L2") or not self.instruction):
             return {"ok": False, "error": "继续工作需要本轮有明确交办并确认关注范围。"}
         if decision.level in ("L1", "L2"):
@@ -412,9 +420,11 @@ class LeadTurn:
                     if not self._owner_binding(name):
                         raise PluginError("会话工具已变更，已停止调用")
                     token = _caller.set(self)
+                    request_token = _followup_request.set(request_id)
                     try:
                         result = await self.access.host.invoke(tool, args, binding)
                     finally:
+                        _followup_request.reset(request_token)
                         _caller.reset(token)
                 else:
                     key = str(uuid5(self.request, f"{name}:{call_id}"))
@@ -423,10 +433,17 @@ class LeadTurn:
             result = {"ok": False, "error": str(exc)}
         self.check()
         ref = result.pop("_followup_id", None)
+        receipt = result.pop("_followup_request_id", None)
         if continuing and result.get("ok") is True:
-            result["continuing"] = await asyncio.to_thread(
-                session_input.remember_followup, self.owner, ref, self.instruction,
-            )
+            result["continuing"] = False
+            if receipt == request_id:
+                try:
+                    result["continuing"] = await asyncio.to_thread(
+                        session_input.remember_followup, self.owner, ref, self.instruction, receipt,
+                    )
+                except sqlite3.Error:
+                    # No positive acknowledgement until durable storage is available.
+                    pass
             if not result["continuing"]:
                 result["notice"] = "已关注，未关联后续执行。"
         result.pop("_ui_view", None)

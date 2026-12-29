@@ -1150,6 +1150,8 @@ class PolicyEngine:
             rule = {"kind": "exact_action", "pattern": key, "match_key": f"action:{key}",
                     "label": f"仅此操作及参数：{tool_name}", "category": result.category}
             result = replace(result, suggested_rule=None if adapter == "project" else rule)
+            if adapter == "project" and args.get("continue_work") is True:
+                return result
             if self.is_session_allowed(session_key, result, tool_name) or (
                 adapter != "project" and self._matches_persistent_rule(result, tool_name)
             ):

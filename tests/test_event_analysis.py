@@ -69,6 +69,12 @@ def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome)
 
     def stream(provider, model, messages, tools, *args, **kwargs):
         calls.append({item["function"]["name"] for item in tools})
+        for item in tools:
+            if item["function"]["name"] == "dispatch_subtask":
+                params = item["function"]["parameters"]
+                assert "task_mode" in params["required"]
+                assert params["properties"]["task_mode"]["enum"] == ["review", "research"]
+                assert "workdir" not in params["properties"]
         assert kwargs["budget_pipeline"] and "青桐" in str(messages)
         assert "本月邮件" in str(messages) and secret not in str(messages)
         assert str(messages).count("</events>") == 1
@@ -105,11 +111,14 @@ def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome)
         assert box.analyze("mail-1", **args)
         assert not event_analysis.has_ready()
         assert calls and {"list_subtasks", "dispatch_subtask", "present_options"} <= calls[0]
+        assert all(names <= event_analysis.EVENT_TOOLS for names in calls)
         assert results and results[0]["ok"], results
         with storage.database() as db:
             row = db.execute("SELECT * FROM attention_items").fetchone()
             assert row["status"] == "resolved" and secret not in row["payload_json"]
             mid = row["chat_message_id"]
+            assert db.execute("SELECT sum(runs) FROM budget_ledger WHERE pipeline_key=?",
+                              (f"chain:{mid}",)).fetchone()[0] == 1
             assert mid == 2 and "plugin:mail" in storage.turn_taint_sources(db, mid)
             message = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
             assert message["steer_status"] == "done" and message["system_record"] and not message["content"]
@@ -124,6 +133,8 @@ def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome)
             if outcome == "dispatch":
                 task = db.execute("SELECT * FROM subtasks WHERE message_id=?", (mid,)).fetchone()
                 assert task and task["status"] == "queued", results
+                assert task["dispatch_key"].startswith(f"event:{mid}:")
+                assert task["pipeline_key"] == f"chain:{mid}"
                 assert {"role": "assistant", "content": "已安排青桐核验。"} in context
     asyncio.run(run())
 
@@ -211,7 +222,8 @@ def test_event_hands_off_to_user_while_dispatched_work_is_running(source, monkey
         return result
 
     configure(monkeypatch, stream)
-    monkeypatch.setattr(chat.organizer, "submit", lambda *_: None)
+    organized = []
+    monkeypatch.setattr(chat.organizer, "submit", lambda turn: organized.append(turn["id"]))
     monkeypatch.setattr(web.agent, "execute_tool", dispatch)
     monkeypatch.setattr(subtasks, "_run_and_guard", member)
 
@@ -240,18 +252,20 @@ def test_event_hands_off_to_user_while_dispatched_work_is_running(source, monkey
                     if event["type"] == "chat_done" and event["id"] == mid:
                         break
             assert rounds[0][1] is None
-            assert rounds[1:] == [("先看日程", mid - 1), ("再看待办", mid)], rounds
+            assert rounds[1][1] is None
+            assert mid - 2 not in organized
+            assert rounds[2:] == [("先看日程", mid - 1), ("再看待办", mid)], rounds
             with storage.database() as db:
                 rows = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
-                assert [r["steer_status"] for r in rows] == ["merged", "done", "done"]
+                assert [r["steer_status"] for r in rows] == ["done", "done", "done"]
                 assert rows[0]["system_record"] and rows[0]["content"] == ""
-                assert not db.execute("SELECT 1 FROM messages WHERE id=? AND " + storage.CONTEXT_TURN_FILTER,
-                                      (rows[0]["id"],)).fetchone()
+                assert rows[0]["context_kind"] == "plugin_event"
+                assert not db.execute("SELECT 1 FROM owned_calls").fetchone()
                 assert rows[1]["context_kind"] == "chat" and rows[1]["reply"] == "先处理新消息"
                 assert not rows[1]["system_record"] and not rows[2]["system_record"]
                 assert [tuple(row) for row in db.execute(
                     "SELECT status,message_id,anchor_message_id FROM subtasks"
-                )] == [("running", rows[0]["id"], rows[1]["id"])]
+                )] == [("running", rows[0]["id"], None)]
                 assert not event_analysis.has_ready()
         finally:
             web.events.unsubscribe(entry)
@@ -291,9 +305,12 @@ def test_event_steer_never_skips_an_incompatible_head(source, monkeypatch, reaso
         inbox(source).analyze("batch", revision=1, title="邮件", summary="外部反馈")
         turn, _, _ = event_analysis.claim()
         mid = turn["id"]
+        scheduler.coalesce = True
+        assert scheduler.execution(mid, mid, meta, allow_steer=False).steer_hook is None
+        scheduler.coalesce = False
         execution = scheduler.execution(mid, mid, meta, allow_steer=True)
         with storage.database() as db:
-            for index in range(2):
+            for _ in range(2):
                 queued = db.execute("""INSERT INTO messages(content,reply,created_at,archived,steer_status)
                                        VALUES('用户输入','','now',0,'queued')""").lastrowid
                 scheduler.queued_meta[queued] = chat.QueuedMeta("deepseek", "model", False)
@@ -310,3 +327,177 @@ def test_event_steer_never_skips_an_incompatible_head(source, monkeypatch, reaso
         with storage.database() as db:
             assert [r["id"] for r in scheduler._queue(db)] == [queued - 1, queued]
     asyncio.run(run())
+
+
+def test_event_limits_and_replay(source):
+    async def open_box():
+        return inbox(source)
+
+    box = asyncio.run(open_box())
+    for i in range(4):
+        assert box.analyze(str(i), revision=1, title="mail", summary="")
+    assert box.analyze("0", revision=1, title="mail", summary="")
+    assert not box.analyze("4", revision=1, title="mail", summary="")
+    for i in range(4, 12):
+        assert event_analysis.claim()
+        assert box.analyze(str(i), revision=1, title="mail", summary="")
+    assert event_analysis.claim()
+    assert not box.analyze("12", revision=1, title="mail", summary="")
+
+
+def test_durable_confirmation(source):
+    from backend.runtime import session_input as s
+
+    owner, old, new, request = "mail/a", "a"*32, "b"*32, "c"*32
+    assert s.remember_followup(owner, old, "first")
+    assert not s.followup_confirmed(owner, request, new)
+    assert s.remember_followup(owner, new, "second", request)
+    assert s.remember_followup(owner, new, "second", request)
+    assert not s.remember_followup(owner, old, "second", request)
+    assert s.followup_confirmed(owner, request, new)
+    assert not s.followup_confirmed("mail/b", request, new)
+    assert s.claim_followup(owner, "one", old).instruction == "first"
+    assert s.revoke_followup(owner, old)
+    assert s.revoke_followup(owner, old)
+    assert not s.claim_followup(owner, "two", old)
+    assert s.claim_followup(owner, "three", new).instruction == "second"
+    assert s.revoke_followup(owner, new)
+    assert not s.followup_confirmed(owner, request, new)
+    assert not s.remember_followup(owner, new, "second", request)
+    pending = "d" * 32
+    assert s.revoke_followup(owner, pending)
+    assert not s.remember_followup(owner, pending, "late", "e" * 32)
+
+
+@pytest.mark.parametrize("reason", ["offline", "local", "key", "failure", "budget"])
+def test_review_failure(source, monkeypatch, reason):
+    calls = []
+
+    def stream(*args, **kw):
+        calls.append(kw["allow_tools"])
+        if reason == "budget":
+            raise web.budget_guard.BudgetExceeded(None)
+        raise RuntimeError("private")
+
+    configure(monkeypatch, stream)
+    if reason == "offline":
+        monkeypatch.setattr(web, "offline", lambda _: True)
+    if reason == "local":
+        monkeypatch.setattr(web, "selection", lambda: ("local", ""))
+    if reason == "key":
+        monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "")
+    async def run():
+        assert inbox(source).analyze("r", revision=1, title="review", summary="", review_only=True)
+        await drain(SimpleNamespace(state=SimpleNamespace()))
+
+    asyncio.run(run())
+    assert calls == ([False] if reason in ("budget", "failure") else [])
+    with storage.database() as db:
+        reply = db.execute("SELECT reply FROM messages").fetchone()[0]
+        from backend.core import i18n
+
+        expected = {"failure": "chat.review_failed", "budget": "chat.analysis_incomplete",
+                    "key": "chat.analysis_key"}.get(reason, "chat.analysis_offline")
+        assert reply == i18n.ui_text(db, expected)
+
+
+def test_event_dispatch_boundary_and_budget(source, monkeypatch):
+    from fastapi import HTTPException
+
+    from backend.agent.tools import execute_tool
+    from backend.runtime import app_mcp, budget_guard, subtasks
+
+    async def claim():
+        assert inbox(source).analyze("batch", revision=1, title="mail", summary="")
+        return event_analysis.claim()[0]
+
+    turn = asyncio.run(claim())
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    mid = turn["id"]
+    turn["_plugin_event"] = True
+    for name, args in (("dispatch_subtask", {}), ("dispatch_subtask", {"task_mode": "execute"}),
+                       ("schedule_continuation", {}), ("manage_todo", {}), ("plugin__owner__send", {})):
+        assert execute_tool(name, args, turn)[1]["safety_denied"]
+        assert not app_mcp.execute_mcp_call(name, args, {"turn": turn})["ok"]
+    monkeypatch.setattr(budget_guard, "classify_billing_tier", lambda *_: "local_free")
+
+    def dispatch(key, mode="research"):
+        return subtasks.enqueue_for_message(mid, None, "review", target_provider="deepseek",
+                                            task_mode=mode, _dispatch_key=key)
+
+    with pytest.raises(HTTPException) as exc:
+        dispatch("write", "execute")
+    assert exc.value.status_code == 403
+    with storage.database() as db:
+        ledger_id = budget_guard.record(db, "continuation", "local", "local_free",
+                                        pipeline=f"chain:{mid}", runs=budget_guard.settings(db)["pipeline_runs"])
+    with pytest.raises(HTTPException) as exc:
+        dispatch("over")
+    assert exc.value.status_code == 429
+    with storage.database() as db:
+        db.execute("DELETE FROM budget_ledger WHERE id=?", (ledger_id,))
+    for key in ("a", "b", "c", "c"):
+        assert dispatch(key)["pipeline_key"] == f"chain:{mid}"
+    with pytest.raises(HTTPException) as exc:
+        dispatch("d")
+    assert exc.value.status_code == 429
+
+
+def test_event_cli_is_ephemeral(source, monkeypatch):
+    from backend.agent import cli_chat, runtime_chat
+    from backend.runtime.adapters.base import RuntimeEvent
+
+    turns = []
+
+    async def stream(turn, cancel):
+        turns.append(turn)
+        yield RuntimeEvent("session", "new")
+        yield RuntimeEvent("delta", "ok")
+        yield RuntimeEvent("done", None)
+
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: SimpleNamespace(stream=stream, supports_mcp=True))
+    for name in ("_load_native_session_meta", "_save_native_session", "_write_mcp_context"):
+        monkeypatch.setattr(cli_chat, name, lambda *a, **kw: pytest.fail("shared native state"))
+    state = {"session_id": "main"}
+    list(runtime_chat.stream_round(
+        "codex", "test", [{"role": "user", "content": "facts"}], [], isolated=True,
+        session_state=state, prefix_hash="main", web_settings=SimpleNamespace(full_access=True),
+        mcp_turn_ctx={"turn": {"id": 1}}, trust_turn_id=1,
+    ))
+    (turn,) = turns
+    assert turn.isolated_auxiliary and turn.auxiliary and not turn.main_session
+    assert not turn.session_id and not turn.allow_native_tools and not turn.app_mcp_context
+    assert turn.sandbox == "read-only" and turn.web_backend == "off" and not turn.trust_turn_id
+    assert state == {"session_id": "main"}
+
+
+def test_event_worker_does_not_inherit_full_access(source, monkeypatch):
+    from backend.runtime import runners
+    from backend.runtime.adapters.base import RuntimeEvent
+
+    captured = []
+    task = dict(id=13, owner="main", dispatch_key="event:1:call", task_mode="review", target_provider="codex",
+                target_model="test", title="review", prompt="review", native_session_id="main")
+    monkeypatch.setattr(runners, "_full_access", lambda: True)
+    assert runners.subtask_sandbox(task) == "read-only"
+    assert runners.subtask_sandbox(dict(task, dispatch_key="main:1:call")) == "danger-full-access"
+
+    async def progress(*args):
+        pass
+
+    async def stream(adapter, turn, settings, cancel):
+        captured.append((turn, settings))
+        yield RuntimeEvent("delta", "reviewed")
+        yield RuntimeEvent("done", None)
+
+    monkeypatch.setattr(config, "CODEX_BIN", "fake")
+    monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: object())
+    monkeypatch.setattr(runners, "stream_with_web", stream)
+
+    async def run():
+        return await runners.run_subtask(task, [], progress, asyncio.Event())
+
+    asyncio.run(run())
+    (turn, settings), = captured
+    assert turn.isolated_auxiliary and turn.auxiliary and not turn.allow_native_tools
+    assert not turn.session_id and not turn.app_mcp_context and settings.mode == "off"

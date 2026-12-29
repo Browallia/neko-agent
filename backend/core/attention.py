@@ -156,13 +156,16 @@ class AttentionInbox:
             self.timer.cancel()
         self.pending.clear()
 
-    def analyze(self, item_key, *, revision, title, summary, facts=None, review_only=False):
+    def analyze(self, item_key: str, *, revision: int, title: str, summary: str,
+                facts: dict | None = None, review_only: bool = False) -> bool:
         """Submit facts, never an instruction. Retried revisions are idempotent."""
         from backend.plugins import continuation, manager
 
         host = manager.host()
-        if (self.closed or not continuation.enabled(host, self.plugin_id)
-                or host.get(self.plugin_id).instance.ctx.attention is not self):
+        package = host.get(self.plugin_id) if host else None
+        instance = getattr(package, "instance", None)
+        if (self.closed or not instance or not continuation.enabled(host, self.plugin_id)
+                or instance.ctx.attention is not self or package.instance is not instance):
             return False
         if (not isinstance(item_key, str) or not 0 < len(item_key) <= 256
                 or type(revision) is not int or revision < 1 or (facts is not None and not isinstance(facts, dict))):
@@ -175,6 +178,22 @@ class AttentionInbox:
             raise ValueError("无效的事件内容或长度")
         stamp = now()
         with storage.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute(
+                "SELECT revision,status FROM attention_items WHERE plugin_id=? AND item_key=? AND level='analysis'",
+                (self.plugin_id, "analysis:" + item_key),
+            ).fetchone()
+            if previous and revision <= previous["revision"]:
+                return True
+            if not previous or previous["status"] != "open":
+                pending = db.execute("""SELECT count(*) FROM attention_items
+                    WHERE plugin_id=? AND level='analysis' AND status='open'""", (self.plugin_id,)).fetchone()[0]
+                # Claims retain their source even when a newer revision replaces the inbox row.
+                recent = db.execute("""SELECT count(*) FROM turn_taint
+                    WHERE created_at >= datetime('now','-1 hour') AND source=?""",
+                    ("plugin:" + self.plugin_id,)).fetchone()[0]
+                if pending >= 4 or pending + recent >= 12:
+                    return False
             db.execute("""INSERT INTO attention_items(plugin_id,item_key,revision,level,title,summary,
                     payload_json,created_at,updated_at) VALUES(?,?,?,'analysis',?,?,?,?,?)
                 ON CONFLICT(plugin_id,item_key) DO UPDATE SET revision=excluded.revision,

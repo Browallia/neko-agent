@@ -162,6 +162,24 @@ MESSAGES = {
         "主 Agent 调用失败（{outcome}）。",
         "The chat request failed ({outcome}).",
     ),
+    "chat.analysis_offline": (
+        "本次分析未完成。请切换到可用的主聊模型后重新发起。",
+        "Analysis incomplete. Select an available chat model and retry.",
+    ),
+    "chat.analysis_key": (
+        "本次分析未完成。请配置 DeepSeek API 密钥后重新发起。",
+        "Analysis incomplete. Configure the DeepSeek API key and retry.",
+    ),
+    "chat.review_failed": (
+        "本次评审未完成。请在来源插件中重新发起评审。",
+        "Review incomplete. Please retry from the source plugin.",
+    ),
+    "chat.event_limit": (
+        "本批动态的派工额度已用完。", "The dispatch limit for this batch has been reached.",
+    ),
+    "chat.event_read_only": (
+        "动态分析仅允许查询和明确指定的只读派工。", "Event analysis permits queries and explicit read-only dispatch only.",
+    ),
     "chat.analysis_incomplete": (
         "后台用量已达到上限，本次处理未完成。可在来源插件中查看动态。",
         "Background usage limit reached. Processing is incomplete. Check the source plugin for updates.",

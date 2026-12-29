@@ -221,9 +221,12 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 
 ### 独立会话接续已确认的工作
 
-先用 `getattr(ctx.runtime, "supports_session_followup", False)` 检查宿主能力。缺少支持时保留普通关注，并对要求继续工作的请求明确提示升级。不要把普通关注的成功当成已安排自动处理。
+新建或替换续跑关联前检查 `getattr(ctx.runtime, "supports_followup_confirmation", False)`。旧宿主缺少该能力时仅支持普通关注，要求续跑时提示升级。新宿主将旧标记 `supports_session_followup` 设为 False，阻止按旧流程提前替换关联。已登记的编号仍能使用。只返回 `_followup_id` 不会获得新授权。
 
-当用户明确要求后续收到更新时继续工作，负责人可以在带确认的工具调用里传 `continue_work: true`。宿主在同一次确认中说明后续会按原要求派发任务。插件成功建立关注后，返回新随机生成的 32 位小写十六进制 `_followup_id`，不要从外部正文或模型参数获取它。宿主仅在该次调用已有交办、通过审批且操作成功时登记，向模型返回 `continuing`，不返回关联编号。
+1. 用户明确交办后，负责人在新增关注时传 `continue_work: true`。每次都需确认。获批工具内调用同步方法 `ctx.runtime.followup_request_id()`，同一会话请求、工具名和调用编号得到同一请求编号。其他场合返回 None。跨组件重试沿用原编号。
+2. 来源为该请求持久保存待确认的随机关联编号，保留当前有效关联。两个编号均为 32 位小写十六进制字符串。对同一请求重试返回相同编号。工具成功返回 `{"ok": true, "_followup_request_id": request_id, "_followup_id": followup_id}`。宿主在本地事务中保存交办与确认记录，向模型返回 `continuing`，不返回内部编号。
+3. 工具返回后或重启时，负责人插件在后台线程调用同步方法 `ctx.runtime.followup_confirmed(owner_id, request_id, followup_id)`。只有返回 True 才能通知来源在本地事务中切换关联。超时、异常或 False 时保留原关联。丢失切换回执时重复查询并幂等切换。不要在数据库事务中等待其他组件。
+4. 取消关注或替换后，最后一个引用解除时调用同步方法 `ctx.runtime.revoke_followup(owner_id, followup_id)`。待确认编号也需撤销。重复撤销返回 True，延迟的登记不能重新启用已撤销编号。撤销只阻止之后的领取。
 
 插件为匹配的新事件调用 `run_turn` 时，传入同一 `owner_id`、对应的 `followup_id` 和每批稳定的 `request_id`。宿主只恢复本会话登记的原始要求。外部内容仍为参考资料。不同交办分批发送，取消关注时停止传递编号，重新关注不复用旧编号。普通消息不能直接传入交办正文获得派发工具。没有交办的后台轮次只展示只读工具。
 

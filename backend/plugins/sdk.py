@@ -370,7 +370,9 @@ async def _noop():
 
 @dataclass(frozen=True)
 class RuntimeExecutionPort:
-    supports_session_followup = True
+    # Legacy clients switch refs before receiving a durable confirmation.
+    supports_session_followup = False
+    supports_followup_confirmation = True
     executor: Callable | None = None
     _owners: Any = field(default=None, repr=False, kw_only=True)
     _authorized: Callable[[str], bool] | None = field(default=None, repr=False, kw_only=True)
@@ -405,6 +407,28 @@ class RuntimeExecutionPort:
                 executor, task, context_messages, on_progress, cancel_event, *args, **kwargs
             )
         return await executor(task, context_messages, on_progress, cancel_event, *args, **kwargs)
+
+    def followup_request_id(self) -> str | None:
+        """Stable 32-hex ID during an approved continue_work tool invocation only.
+
+        Stage a new ref without replacing the active ref. Return both _followup_id
+        and _followup_request_id in the successful result. Neither alone grants access.
+        """
+        return self._owners.followup_request_id() if self._owners else None
+
+    def followup_confirmed(self, owner_id: str, request_id: str, followup_id: str) -> bool:
+        """Poll after tool return or restart. Switch only on True, then revoke the old ref."""
+        from backend.runtime import session_input
+
+        return bool(self._owners and session_input.followup_confirmed(
+            self._owners.owner(owner_id), request_id, followup_id,
+        ))
+
+    def revoke_followup(self, owner_id: str, followup_id: str) -> bool:
+        """Idempotently revoke active or pending refs on cancellation."""
+        from backend.runtime import session_input
+
+        return bool(self._owners and session_input.revoke_followup(self._owners.owner(owner_id), followup_id))
 
     def bind_session_input(self, owner_id: str, request_id: str, text: str) -> bool:
         """Match one queued message to the current host request. No ambient grant."""

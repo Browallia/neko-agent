@@ -209,9 +209,13 @@ def _full_access():
     return settings is not None and settings.full_access
 
 
+def _event_task(task):
+    return task.get("owner") == "main" and (task.get("dispatch_key") or "").startswith("event:")
+
+
 def subtask_sandbox(task: dict, *, dsh=False) -> str:
     """Resolve physical permissions independently of the repository edit contract."""
-    if task.get("_lead") or task.get("auxiliary") or task.get("local_analysis"):
+    if _event_task(task) or task.get("_lead") or task.get("auxiliary") or task.get("local_analysis"):
         return "read-only"
     if _full_access():
         return "danger-full-access"
@@ -512,7 +516,7 @@ async def run_agy(
     adapter = adapters.get_adapter("agy")
     assert adapter is not None
 
-    search_settings = _search_settings(task.get("_lead"))
+    search_settings = _search_settings(task.get("_lead"), auxiliary=_event_task(task))
     history: list[dict[str, Any]] = list(task.get("_history_messages") or [])
     followup_text = task.get("_followup_prompt")
     if followup_text:
@@ -544,7 +548,8 @@ async def run_agy(
             workdir=workdir,
             effort=effort,
             sandbox=sandbox,
-            allow_native_tools=not task.get("main"),
+            allow_native_tools=not task.get("main") and not _event_task(task),
+            auxiliary=_event_task(task), isolated_auxiliary=_event_task(task),
             subtask_id=None if task.get("main") else task.get("id"),
             development=bool(_code_worker(task) and sandbox == "workspace-write"),
             timeout=config.SUBTASK_TIMEOUT,
@@ -762,7 +767,8 @@ async def run_codex(
         effort=effort,
         isolated_checkout=bool(task.get("_isolated_checkout")),
         sandbox=sandbox,
-        allow_native_tools=not lead and not task.get("main"),
+        allow_native_tools=not lead and not task.get("main") and not _event_task(task),
+        auxiliary=_event_task(task), isolated_auxiliary=_event_task(task),
         subtask_id=None if task.get("main") else task.get("id"),
         development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
@@ -809,7 +815,7 @@ async def run_codex(
     await on_progress("正在准备 Codex 分析环境…")
     try:
         async for evt in stream_with_web(
-            adapter, turn, _search_settings(lead), cancel_event
+            adapter, turn, _search_settings(lead, auxiliary=_event_task(task)), cancel_event
         ):
             if on_activity is not None:
                 await on_activity()
@@ -929,7 +935,8 @@ async def run_claude(
         workdir=workdir,
         effort=effort,
         sandbox=sandbox,
-        allow_native_tools=not task.get("main"),
+        allow_native_tools=not task.get("main") and not _event_task(task),
+        auxiliary=_event_task(task), isolated_auxiliary=_event_task(task),
         subtask_id=None if task.get("main") else task.get("id"),
         development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
@@ -966,7 +973,7 @@ async def run_claude(
     await on_progress(f"正在启动 {label} 执行环境…")
     try:
         async for evt in stream_with_web(
-            adapter, turn, _search_settings(task.get("_lead")), cancel_event
+            adapter, turn, _search_settings(task.get("_lead"), auxiliary=_event_task(task)), cancel_event
         ):
             if on_activity is not None:
                 await on_activity()
@@ -1126,7 +1133,8 @@ async def run_api_model(
     meta: dict[str, Any] = {"sandbox": subtask_sandbox(task), **_provider_meta(provider, task["target_model"])}
     auxiliary = bool(task.get("auxiliary"))
     lead = task.get("_lead")
-    search_settings = _search_settings(lead, auxiliary=auxiliary)
+    event_task = _event_task(task)
+    search_settings = _search_settings(lead, auxiliary=auxiliary or event_task)
     entry = runtime_registry.get(provider)
     custom_tools = bool(entry and entry.descriptor.capabilities.supports_tools)
     if lead and entry and not custom_tools:
@@ -1136,9 +1144,9 @@ async def run_api_model(
     local_capable = compat is not None or custom_tools and (
         mode == "execute" or (analysis and search_settings.full_access)
     )
-    use_local_tools = local_capable and not auxiliary and not lead
+    use_local_tools = local_capable and not auxiliary and not lead and not event_task
     use_web_tools = search_settings.mode in ("auto", "builtin") and (not entry or custom_tools)
-    use_plugin_tools = not auxiliary and not task.get("main") and (not entry or custom_tools) and bool(plugins.schemas())
+    use_plugin_tools = not auxiliary and not event_task and not task.get("main") and (not entry or custom_tools) and bool(plugins.schemas())
     calls_tools = bool(lead) or use_local_tools or use_web_tools or use_plugin_tools
     attach_mcp = use_local_tools and registry is None
     read_only = meta["sandbox"] == "read-only"
@@ -1520,6 +1528,13 @@ async def run_subtask(
             return workdir
     provider = task["target_provider"]
     lead: LeadTurn | None = task.get("_lead")
+    if _event_task(task) and (provider in ("agy", "codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
+        # No plugin grants, user worktree, persistent thread or external MCP for event workers.
+        runner = {"agy": run_agy, "claude": run_claude, "dsh": run_claude}.get(provider, run_codex)
+        with tempfile.TemporaryDirectory(prefix="event-worker-") as cwd:
+            isolated = dict(task, workdir=cwd, native_session_id="", require_session=False)
+            return await runner(isolated, context_messages, on_progress, cancel_event,
+                                on_step=on_step, on_delta=on_delta, control=control)
     if lead and provider in ("agy", "claude", "dsh"):
         return RunnerResult(text=None, error="项目负责人需要支持工具的 API 模型或 Codex")
     if provider == "agy":
