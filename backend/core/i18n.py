@@ -158,6 +158,14 @@ MESSAGES = {
         "{provider} 调用失败，请检查登录、模型权限或网络。",
         "The request to {provider} failed. Check your sign-in, model access or network connection.",
     ),
+    "chat.invalid_request": (
+        "{provider} 拒绝了本轮请求：输入内容或请求参数未通过校验。",
+        "{provider} rejected this request because its input or parameters did not pass validation.",
+    ),
+    "chat.invalid_history": (
+        "{provider} 拒绝了本轮请求：原生会话中的文本格式无效。请尝试新开会话或切换模型。",
+        "{provider} rejected this request because the native conversation contains invalid text. Try starting a fresh session or switching models.",
+    ),
     "chat.call_failed": (
         "主 Agent 调用失败（{outcome}）。",
         "The chat request failed ({outcome}).",

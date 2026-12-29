@@ -152,6 +152,7 @@ from backend.runtime.adapters import (
     dsh_config,
 )
 from backend.runtime.provider_registry import registry as runtime_registry
+from backend.runtime.request_errors import request_error_key
 from backend.safety.broker import get_approval_broker
 from backend.version import DB_SCHEMA_VERSION, build_id
 
@@ -1527,7 +1528,8 @@ def generate_events(turn, cloud, provider, *, images=()):
             return
         except MODEL_ERRORS as exc:
             outcome = type(exc).__name__
-            logger.warning("%s Agent 回复失败 (%s)", provider, type(exc).__name__)
+            error_key = request_error_key(exc)
+            logger.warning("%s Agent 回复失败 (%s, %s)", provider, outcome, error_key)
             if "_continuation_context" in turn:
                 turn["_continuation_error"] = i18n.t("chat.call_failed", language, outcome=outcome)
             if not answer and not decision_card:
@@ -1549,7 +1551,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                     else:
                         answer = i18n.t("chat.timeout", language)
                 else:
-                    answer = i18n.t("chat.provider_error", language, provider=provider)
+                    answer = i18n.t(error_key, language, provider=provider)
             outcomes = preference_outcomes([c for c in tool_calls_trace if is_write(c)])
             if outcomes:
                 suffix = "\n" + ("; " if language == "en" else "；").join(c["summary"] for c in outcomes)

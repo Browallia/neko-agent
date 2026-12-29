@@ -31,6 +31,9 @@ def fake(monkeypatch, tmp_path):
         turn = ''
         seq = 0
         calls = 0
+        resumed = False
+        turns_in_thread = 0
+        bad = {'message': '{"error":{"code":"InvalidParameter","message":"Missing text in content of type text."}}'}
         def send(**frame):
             print(json.dumps(frame), flush=True)
         def tool(name):
@@ -53,13 +56,20 @@ def fake(monkeypatch, tmp_path):
                 continue
             if method == 'thread/start':
                 sid = str(uuid.uuid4())
+                resumed = False
+                turns_in_thread = 0
                 result = {'thread': {'id': sid}}
             elif method == 'thread/resume':
                 sid = msg['params']['threadId']
+                if os.path.exists('bad-resume'):
+                    send(id=msg['id'], error={'code': -32000, **bad})
+                    continue
+                resumed = True
                 result = {'thread': {'id': sid}}
             elif method == 'turn/start':
                 text = msg['params']['input'][0]['text']
                 seq += 1
+                turns_in_thread += 1
                 turn = str(seq)
                 calls = 0
                 if text == 'missing' and not os.path.exists('rejected'):
@@ -71,6 +81,21 @@ def fake(monkeypatch, tmp_path):
                 send(id=msg['id'], result={'turn': {'id': turn}})
                 if text == 'post-ack':
                     sys.exit(0)
+                if ('RECOVER' in text and (resumed or turns_in_thread > 1)) or 'FAIL-TWICE' in text or 'BAD-REQUEST' in text:
+                    if 'TOOL-ACTIVITY' in text:
+                        send(method='item/started', params={'threadId': sid, 'turnId': turn,
+                             'item': {'id': 'command', 'type': 'commandExecution'}})
+                    error = {'message': 'HTTP 400 invalid request'} if 'BAD-REQUEST' in text else bad
+                    send(method='turn/completed', params={'threadId': sid,
+                         'turn': {'id': turn, 'status': 'failed', 'error': error}})
+                    continue
+                if 'EMPTY-ITEM' in text:
+                    send(method='item/completed', params={'threadId': sid, 'turnId': turn,
+                         'item': {'id': 'empty', 'type': 'agentMessage', 'text': ''}})
+                if 'RECOVER' in text and 'prior summary' not in text:
+                    send(method='turn/completed', params={'threadId': sid, 'turn': {
+                         'id': turn, 'status': 'failed', 'error': {'message': 'missing summary'}}})
+                    continue
                 if text == 'block':
                     continue
                 if text == 'c1':
@@ -599,6 +624,73 @@ def test_ready_metrics_reach_sync_chat_trace(fake, memory_trust_home, monkeypatc
         async with resident.resident_scope():
             await asyncio.to_thread(chat, 0)
             await asyncio.to_thread(chat, 1)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("message", "resume_rpc_rejected", "replays", "clears", "error"), [
+    ("RECOVER", False, True, True, None),
+    ("RECOVER", True, True, True, None),
+    ("FAIL-TWICE", False, True, True, "chat.invalid_history"),
+    ("RECOVER TOOL-ACTIVITY", False, False, True, "chat.invalid_history"),
+    ("BAD-REQUEST", False, False, False, "chat.invalid_request"),
+    ("EMPTY-ITEM", False, False, True, None),
+])
+def test_main_chat_native_history_recovery(
+    fake, memory_trust_home, monkeypatch, message, resume_rpc_rejected, replays, clears, error,
+):
+    from backend.agent import cli_chat
+    from backend.core import storage
+    from backend.core.web_search_config import WebSearchConfig
+    from backend.runtime.provider_registry import ManagedAdapter
+    from backend.runtime.request_errors import RuntimeRequestRejected, request_error_key
+
+    adapter, _, log = fake
+    monkeypatch.setattr(config, "router_workspace", lambda: log.parent)
+    if resume_rpc_rejected:
+        monkeypatch.setenv("NEKO_CODEX_RESIDENT", "0")
+    # A managed profile must preserve the same typed rejection through its redaction boundary.
+    monkeypatch.setattr(cli_chat.runtime_registry, "is_profile", lambda provider: provider == "example")
+    prompt = cli_chat.NativePrompt(cli_chat.PromptEnvelope("static", "", "hash"), "prior summary", epoch=0)
+    key = "provider_thread:example:id"
+
+    def chat(text):
+        return list(cli_chat.stream(
+            "example", "default", [{"role": "system", "content": "static"}, {"role": "user", "content": text}],
+            [], session_state={},
+            web_settings=WebSearchConfig(mode="off"), mcp_turn_ctx={"turn": {"id": 1}},
+            native_prompt=prompt, prefix_hash="hash",
+        ))
+
+    async def scenario():
+        managed = ManagedAdapter(adapter, lambda _: None)
+        managed.inner = adapter
+        monkeypatch.setattr(cli_chat, "get_adapter", lambda _: managed)
+        async with resident.resident_scope():
+            assert any(e.get("round_end") for e in await asyncio.to_thread(chat, "initial"))
+            original = storage.get_settings()[key]
+            assert original
+            with storage.database() as db:
+                storage.write_settings(db, {"claude_main_thread_id": "keep"})
+            if resume_rpc_rejected:
+                log.with_name("bad-resume").touch()
+            marker = len(wire(log))
+            if error:
+                with pytest.raises(RuntimeRequestRejected) as exc:
+                    await asyncio.to_thread(chat, message)
+                assert request_error_key(exc.value) == error
+            else:
+                assert any(e.get("round_end") for e in await asyncio.to_thread(chat, message))
+            calls = [x["method"] for x in wire(log)[marker:]]
+            assert calls.count("thread/start") == int(replays)
+            assert calls.count("thread/resume") == int(resume_rpc_rejected)
+            assert calls.count("turn/start") == 1 + int(replays) - int(resume_rpc_rejected)
+            current = storage.get_settings()
+            assert current["claude_main_thread_id"] == "keep"
+            if replays and not error:
+                assert current[key] and current[key] != original
+            else:
+                assert current[key] == ("" if clears else original)
 
     asyncio.run(scenario())
 

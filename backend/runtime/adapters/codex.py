@@ -37,6 +37,10 @@ from backend.runtime.adapters.process import (
 )
 from backend.runtime.app_mcp import APP_MCP_NAME, codex_app_mcp_args
 from backend.runtime.development import effective_workdir, environment
+from backend.runtime.request_errors import (
+    RuntimeRequestRejected,
+    runtime_request_failure,
+)
 from backend.runtime.step_summary import summarize_step
 from backend.runtime.web_cli import MCP_NAME, codex_mcp_args
 from backend.runtime.web_routing import NativeCapability, NativeSearchFailure
@@ -92,6 +96,19 @@ _CODEX_ITEM_KINDS = {
 
 _UNSUPPORTED_PARAMS = (-32600, -32601, -32602)
 _LIST_SUBTASKS_TIMEOUT = 20.0
+
+
+def _turn_failure(label, error):
+    if isinstance(error, dict):
+        message = error.get("message") or ""
+        info = error.get("codexErrorInfo") or error.get("codex_error_info")
+        status = next(
+            (v.get("httpStatusCode") for v in info.values() if isinstance(v, dict)),
+            None,
+        ) if isinstance(info, dict) else None
+    else:
+        message, status = str(error or ""), None
+    return runtime_request_failure(f"{label}：{message or '未知错误'}", status=status)
 
 
 def _list_subtasks_dynamic_tools():
@@ -744,6 +761,10 @@ class CodexAppServerAdapter:
                             try:
                                 result = await rpc.request("turn/start", params, cancel_event=cancel_event)
                             except JsonRpcError as exc:
+                                # Don't confuse JSON-RPC invalid params with an upstream HTTP 400.
+                                failure = _turn_failure("Codex 请求失败", exc.detail)
+                                if isinstance(failure, RuntimeRequestRejected):
+                                    raise failure from exc
                                 detail = str(exc).lower()
                                 rejected_missing = bool(conn and exc.code in (-32600, -32602, -32000) and
                                     any(x in detail for x in ("thread not found", "no thread with id", "thread is not loaded")))
@@ -808,7 +829,11 @@ class CodexAppServerAdapter:
                 resumed = True
             except (RuntimeOutputTooLarge, RuntimeTransportClosed):
                 raise
-            except (ValueError, RuntimeFailure):
+            except ValueError as exc:
+                if isinstance(exc, JsonRpcError):
+                    failure = _turn_failure("Codex 会话恢复失败", exc.detail)
+                    if isinstance(failure, RuntimeRequestRejected) and failure.invalid_history:
+                        raise failure from exc
                 if turn.require_session or turn.owner_tools:
                     raise RuntimeFailure("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
                 thread_result = None
@@ -889,6 +914,7 @@ class CodexAppServerAdapter:
             first_step_usage: dict[str, int] | None = None
             steer_sent = False
             final_output = False
+            empty_assistant_item = False
             steer_wake = midloop.wake_event() if midloop and turn_id else None
 
             try:
@@ -1071,6 +1097,8 @@ class CodexAppServerAdapter:
                                 else None
                             )
                             aphase = _message_phase(item) or prev_phase
+                            if isinstance(item.get("text"), str) and not item["text"].strip():
+                                empty_assistant_item = True
                             final_output |= aphase == "final_answer"
                             if isinstance(item_id, str) and isinstance(aphase, str) and aphase:
                                 item_phases[item_id] = aphase
@@ -1174,24 +1202,17 @@ class CodexAppServerAdapter:
                     elif method == "error":
                         if params.get("willRetry"):
                             continue
-                        err = params.get("error") or {}
-                        msg = params.get("message") or err.get("message") or str(params)
-                        raise RuntimeFailure(f"Codex 流式错误：{msg[:240]}")
+                        err = params.get("error")
+                        if isinstance(err, dict):
+                            err = {**params, **err}
+                        raise _turn_failure("Codex 流式错误", err or params)
                     elif method == "turn/completed":
                         turn_obj = params.get("turn") or {}
                         if conn and turn_obj.get("id") != turn_id:
                             continue
                         status = turn_obj.get("status")
                         if status == "failed":
-                            err = turn_obj.get("error") or {}
-                            msg = (
-                                err.get("message")
-                                if isinstance(err, dict)
-                                else str(err)
-                            )
-                            raise RuntimeFailure(
-                                f"Codex 执行失败：{msg or '未知错误'}"[:280]
-                            )
+                            raise _turn_failure("Codex 执行失败", turn_obj.get("error"))
                         if reported_tokens is not None or usage or context_tokens is not None:
                             reported_tokens = reported_tokens or sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
                             total_tokens += reported_tokens
@@ -1259,6 +1280,7 @@ class CodexAppServerAdapter:
                                 "turn_id": turn_id,
                                 "num_turns": turns_completed,
                                 "cached_input_tokens": usage_totals.get("cached_input_tokens", 0),
+                                **({"invalid_native_history": True} if empty_assistant_item else {}),
                             },
                         )
                         return

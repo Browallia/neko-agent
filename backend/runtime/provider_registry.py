@@ -28,6 +28,7 @@ from backend.plugins.sdk import (
     ProviderHealth,
     RuntimeProvider,
 )
+from backend.runtime.request_errors import RuntimeRequestRejected
 
 
 class ManagedAdapter:
@@ -119,6 +120,10 @@ class ManagedAdapter:
             await task
         except Exception as exc:
             self._result(False)
+            if isinstance(exc, RuntimeRequestRejected):
+                raise RuntimeRequestRejected(
+                    secrets.redact(str(exc)), invalid_history=exc.invalid_history,
+                ) from None
             if isinstance(exc, RuntimeFailure):
                 raise RuntimeFailure(secrets.redact(str(exc))) from None
             raise RuntimeFailure("插件执行器请求失败") from None

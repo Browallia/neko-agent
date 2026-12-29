@@ -48,13 +48,20 @@ from backend.runtime.adapters import (
     dsh_acp,
     get_adapter,
 )
+from backend.runtime.adapters.base import RuntimeEvent
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
+from backend.runtime.request_errors import RuntimeRequestRejected
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
 _ACTIVE_STATUS = "正在分析并执行…"
-_MCP_PROTOCOL = "Use the `neko_app` MCP for in-app actions. Find unlisted tools with `search_tools`, then call them with `invoke_app_tool`."
+_MCP_PROTOCOL = (
+    "Use the `neko_app` MCP for in-app actions. Find unlisted tools with `search_tools`, "
+    "then call them with `invoke_app_tool`. After an in-app tool has delivered a reply "
+    "or choice card, finish with a short, nonempty acknowledgment; do not repeat the "
+    "body or options, and do not take further action on a pending choice."
+)
 
 _TOOL_PROTOCOL = """You are driving Neko's main chat. Use native tools for local read-only commands. Delegate code edits, builds, tests, and deep investigations.
 For an in-app tool call, emit exactly one JSON object without code fences or commentary:
@@ -130,6 +137,15 @@ def clear_native_session(provider: str = "codex") -> None:
         storage.set_settings({_thread_key(provider, field): "" for field in storage.NATIVE_SESSION_FIELDS})
     except (OSError, sqlite3.Error):
         pass
+
+
+def _invalidate_native_session(provider: str, session_id: str) -> None:
+    """Forget only the observed bad binding, never a newer thread or the chat history."""
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        key = _thread_key(provider, "id")
+        if db.execute("SELECT 1 FROM settings WHERE key=? AND value=?", (key, session_id)).fetchone():
+            storage.write_settings(db, {_thread_key(provider, field): "" for field in storage.NATIVE_SESSION_FIELDS})
 
 
 # A legacy integer revision is a valid checkpoint. New checkpoints include
@@ -968,7 +984,7 @@ def stream(
     fresh_reason = "cold_start"
     thread_reported = False
 
-    def prepare(turn, backend):
+    def prepare(turn, backend, *, fresh=False):
         nonlocal active_tools, full_system, user_payload, session_key, next_cb_revs, context_snapshots
         nonlocal attempted_resume, fresh_reason, attribution_primary
         ref_payloads.clear()
@@ -998,7 +1014,9 @@ def stream(
         )
         settings = storage.get_settings() if native_prompt is not None else None
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
-        if prefix_hash and (agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
+        if fresh:
+            is_followup_round = False
+        elif prefix_hash and (agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
             loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
                 provider, session_key, settings=settings
             )
@@ -1191,6 +1209,55 @@ def stream(
 
     def factory(cancel_event: asyncio.Event):
         async def _gen():
+            prepared_source = None
+            retried_history = False
+
+            def prepare_for_run(turn, backend):
+                nonlocal prepared_source
+                prepared_source = turn, backend
+                return prepare(turn, backend)
+
+            async def run(turn, stop):
+                nonlocal retried_history
+                # Only main chat can reconstruct its full prompt; a bound task
+                # or an in-turn follow-up must not replay already executed work.
+                resumed_id = turn.session_id
+                activity = False
+                observed_session = None
+                try:
+                    async with aclosing(stream_bound(turn, stop)) as events:
+                        async for evt in events:
+                            if evt.kind == "session":
+                                observed_session = evt.value if evt.meta.get("resumed") else ""
+                            if evt.kind in ("delta", "live_delta", "tool_calls", "steered", "turn_boundary", "done") or (
+                                evt.kind == "step" and evt.value.get("kind") not in ("thinking", "reasoning", "plan")
+                            ):
+                                activity = True
+                            yield evt
+                    return
+                except RuntimeRequestRejected as exc:
+                    if (
+                        not is_codex or not resumed_id or not exc.invalid_history
+                        or observed_session not in (None, resumed_id)
+                    ):
+                        raise
+                    yield RuntimeEvent("history_rejected", resumed_id)
+                    if (activity or retried_history or turn.require_session
+                            or (in_turn_session and in_turn_session == resumed_id)
+                            or (stop is not None and stop.is_set())):
+                        raise
+                    if events_path is not None:
+                        try:
+                            if events_path.stat().st_size:
+                                raise exc
+                        except OSError:
+                            raise exc from None
+                    retried_history = True
+                source, backend = prepared_source
+                async with aclosing(stream_bound(prepare(source, backend, fresh=True), stop)) as events:
+                    async for evt in events:
+                        yield evt
+
             desc = runtime_registry.get_descriptor(provider)
             turn_req = RuntimeTurn(
                 provider_id=provider, provider_protocol=desc.protocol if desc else "",
@@ -1217,11 +1284,11 @@ def stream(
             )
             stream_it = (
                 stream_with_web(
-                    adapter, turn_req, web_settings, cancel_event, prepare=prepare,
-                    run=stream_bound, retry_native=not memory_retry,
+                    adapter, turn_req, web_settings, cancel_event, prepare=prepare_for_run,
+                    run=run, retry_native=not memory_retry,
                 )
                 if web_settings is not None
-                else stream_bound(prepare(turn_req, ""), cancel_event)
+                else run(prepare_for_run(turn_req, ""), cancel_event)
             )
             reported_refs = None
             async with aclosing(stream_it) as events:
@@ -1262,13 +1329,22 @@ def stream(
     reported_tokens: int | None = None
     events_offset = 0
     explicit_reply_body: str = ""
+    delivered_reply = False
     mcp_tool_count = 0
     streamed_live = False
     streamed_chunks: list[str] = []
     cancel_token = get_current_cancel_token()
     native_session = ""
     native_last_mid = turn_mid
+    rejected_history = False
     non_final_phases = {"commentary", "analysis", "thinking", "reasoning", "intermediate"}
+
+    def forget_session(sid):
+        _invalidate_native_session(provider, sid)
+        if session_state is not None and session_state.get("session_id") == sid:
+            session_state.pop("session_id", None)
+            session_state.pop("session_key", None)
+            session_state["retired_session"] = sid
 
     runtime_events = None
     try:
@@ -1308,9 +1384,16 @@ def stream(
                 for item in mcp_evts:
                     mcp_tool_count += 1
                     explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
+                    delivered_reply |= bool(item.get("decision") or item.get("kind") == "reply_user")
                     yield {"mcp_tool_event": item}
 
-            if evt.kind == "web_retry":
+            if evt.kind == "history_rejected":
+                retired_session = evt.value
+                native_done = False
+                rejected_history = True
+                forget_session(retired_session)
+                telemetry.record_event("native_history_rejected")
+            elif evt.kind == "web_retry":
                 # This thread is safe to continue within the turn, but its history
                 # started under a different web configuration.
                 retired_session = evt.value
@@ -1371,7 +1454,7 @@ def stream(
                 if callable(native_context):
                     native_context = native_context()
                 native_cb_revs = event_cb_revs
-                if prefix_hash and evt.value != retired_session and native_prompt is None:
+                if prefix_hash and evt.value != retired_session and native_prompt is None and not rejected_history:
                     _save_native_session(
                         provider,
                         event_session_key,
@@ -1387,6 +1470,10 @@ def stream(
                     telemetry.record_event(f"thread_rebuilt_{reason}")
             elif evt.kind == "done":
                 native_done = True
+                if is_codex and evt.meta.get("invalid_native_history"):
+                    native_done = False
+                    if native_session:
+                        forget_session(native_session)
             elif evt.kind == "meta" and (ready := evt.meta.get("runtime_ready") or evt.meta.get("codex_ready")):
                 # The async bridge runs on a different thread/loop; record
                 # here, where the current chat Trace is in scope.
@@ -1457,6 +1544,7 @@ def stream(
             for item in mcp_evts:
                 mcp_tool_count += 1
                 explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
+                delivered_reply |= bool(item.get("decision") or item.get("kind") == "reply_user")
                 yield {"mcp_tool_event": item}
     except Exception:
         # Reap an unhealthy adapter before draining: a completed tool effect
@@ -1481,10 +1569,24 @@ def stream(
     if cancel_token is not None and cancel_token.is_cancelled:
         return
 
+    if is_codex and native_done and native_session and delivered_reply and not any(
+        s["phase"] not in non_final_phases and "".join(s["chunks"]).strip()
+        for s in segments[action_boundary:]
+    ):
+        # Some runtimes suppress an empty assistant notification entirely.
+        # Keep the delivered card, but don't reuse a tool-only native history.
+        forget_session(native_session)
+        native_done = False
+
     if native_prompt and native_done and prefix_hash and native_context is not None and native_session != retired_session:
         _save_native_session(
             provider, native_event_key, native_session, last_mid=native_last_mid,
             cb_revs=native_cb_revs, context=native_context, epoch=native_prompt.epoch,
+        )
+    elif rejected_history and native_done and prefix_hash and native_session != retired_session:
+        _save_native_session(
+            provider, native_event_key, native_session, last_mid=native_last_mid,
+            cb_revs=native_cb_revs if use_app_mcp else None,
         )
 
     full_raw = "".join(raw_chunks)
