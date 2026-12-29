@@ -555,8 +555,10 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
 
     async def run():
         host = manager.PluginManager(memory_trust_home)
-        package = host.read_package(Path(os.environ["NEKO_DEV_PROJECTS_SOURCE"]))
-        host.packages[package.id] = package
+        source = Path(os.environ["NEKO_DEV_PROJECTS_SOURCE"])
+        host.directory = source.parent
+        package = await host.discover(source.name)
+        assert package is not None
         prior = manager.host()
         manager.set_host(host)
         try:
@@ -577,7 +579,15 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
             assert not (await turn.invoke("create_project", {}, "2"))["ok"]
             inspected = await turn.invoke("inspect_project", {}, "3")
             change = {"expected_revision": inspected["data"]["revision"], "summary": "已检查"}
-            assert (await turn.invoke("update_project", change, "4"))["ok"]
+            update = asyncio.create_task(turn.invoke("update_project", change, "4"))
+            broker = get_approval_broker()
+            async with asyncio.timeout(5):
+                while not (pending := broker.list_approvals(status="pending")):  # noqa: ASYNC110
+                    await asyncio.sleep(0.01)
+            (card,) = pending
+            assert card["tool_name"] == f"plugin__{PROJECT_PLUGIN}__update_project"
+            broker.resolve(card["id"], "once")
+            assert (await update)["ok"]
             assert port.caller_owner() is None
             canonical = f"plugin__{PROJECT_PLUGIN}__inspect_project"
             assert turn.bindings["inspect_project"] is host.binding(canonical)
@@ -730,8 +740,8 @@ def test_owner_web_follows_settings_only_for_verified_input(memory_trust_home, m
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("outcome", ["success", "failure", "scheduled", "not_read"])
-def test_only_answered_results_skip_plain_receipts(memory_trust_home, monkeypatch, outcome):
+@pytest.mark.parametrize("outcome", ["unrelated", "failure", "scheduled", "not_read", "delivered"])
+def test_only_confirmed_delivery_skips_plain_receipts(memory_trust_home, monkeypatch, outcome):
     from backend.runtime import owned_tasks
     from backend.runtime.adapters.base import RunnerResult
 
@@ -757,16 +767,21 @@ def test_only_answered_results_skip_plain_receipts(memory_trust_home, monkeypatc
                 assert reply["data"]["subtask"]["result"] == "结果已核实"
                 if outcome == "failure":
                     return RunnerResult(None, error="连接失败")
-            return RunnerResult("已经答复")
+            return RunnerResult("只回答了另一个问题")
 
         port = RuntimeExecutionPort(executor=model, _owners=access)
         task = dict(owner_id="p", target_provider="ollama", target_model="local", prompt="核对")
         await port.run_turn(dict(task, request_id=str(uuid4())), [], None, asyncio.Event())
+        if outcome == "delivered":
+            with storage.database() as db:
+                db.execute("UPDATE owned_outbox SET next_at=0")
+            retry, _ = owned_tasks._claim()
+            owned_tasks._ack(retry, {"accepted": True, "status": "done"})
         assert not owned_tasks.result_seen(access.owner("other"), body["delivery_id"])
         result = await port.run_turn(dict(task, request_id=body["delivery_id"], skip_seen_receipt=True),
                                      [], None, asyncio.Event())
-        assert bool(result.meta.get("receipt_seen")) == (outcome == "success")
-        assert len(calls) == (1 if outcome == "success" else 2)
+        assert bool(result.meta.get("receipt_seen")) == (outcome == "delivered")
+        assert len(calls) == (1 if outcome == "delivered" else 2)
 
     asyncio.run(run())
 
@@ -940,5 +955,38 @@ def test_receipt_matching_original_text_is_not_new_user_input(memory_trust_home,
                     target_model="local", input_text=text, prompt=text)
         await port.run_turn(task, [], None, asyncio.Event())
         assert seen == [(text, False, "off")]
+
+    asyncio.run(run())
+
+
+def test_owner_activity_and_drain(memory_trust_home):
+    from backend.core import events
+    from backend.ops.server_ctl import is_idle
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        task = dict(owner_id="p", request_id=str(uuid4()), target_provider="ollama", prompt="check")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def model(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return RunnerResult("ok")
+
+        port = RuntimeExecutionPort(executor=model, _owners=access)
+        active = asyncio.create_task(port.run_turn(task, [], None, asyncio.Event()))
+        await asyncio.wait_for(entered.wait(), 3)
+        try:
+            assert not is_idle(dict(active_chat=False, active_subtasks=0, busy_reasons=events.activity_reasons()))
+            events.set_draining("test-owner", True)
+            res = await asyncio.wait_for(port.run_turn(dict(task, request_id=str(uuid4())), [], None,
+                                                       asyncio.Event()), 2)
+            assert res.meta["deferred"] and res.error
+        finally:
+            events.set_draining("test-owner", False)
+            release.set()
+            await active
+        assert "owner_turn" not in events.activity_reasons()
 
     asyncio.run(run())

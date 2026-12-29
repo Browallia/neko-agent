@@ -610,3 +610,18 @@ def test_completed_worker_retires_pending_approval_before_late_click():
     assert not broker.list_approvals(status="pending", subtask_id=tid)
     with pytest.raises(ValueError, match="已结束"):
         broker._create_pending_record(ctx, "mcp_external_send", decision, 600)
+
+
+def test_legacy_read_marker_does_not_acknowledge_pending_receipt():
+    tid = dispatch("升级时仍在等待投递")
+    subtasks.claim()
+    subtasks.finish(tid, 1, "done", "完成")
+    row, payload = owned_tasks._claim()
+    delivery = payload["delivery_id"]
+    with storage.database() as db:
+        db.execute("""INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at)
+                      VALUES (?,?,'result','1',strftime('%s','now'))""", (A, "seen:" + delivery))
+    assert not owned_tasks.result_seen(A, delivery)
+    owned_tasks._ack(row, {"accepted": True, "status": "done"})
+    assert owned_tasks.result_seen(A, delivery)
+    assert not owned_tasks.result_seen(B, delivery)
