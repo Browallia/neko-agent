@@ -255,7 +255,6 @@ def complete(
     route: tuple[str, str] | None = None,
     require_local: bool = False,
     internal: bool = False,
-    cloud_messages: list[dict[str, Any]] | None = None,
 ) -> Any:
     """Try configured routes, or pin one route. Only internal jobs opt in to CLI fallback."""
     candidates: list[tuple[str, str, RuntimeAdapter | None]]
@@ -274,7 +273,6 @@ def complete(
     failure = None
     failure_policy = surface_failure.get()
     for provider, mod, injected in candidates[:max_attempts]:
-        count_usage = injected is None
         from backend.runtime.provider_registry import registry
 
         deadline = timeout
@@ -283,14 +281,6 @@ def complete(
             if provider not in registry.auxiliary_routes(allow_cli=True):
                 continue
             deadline = min(timeout, entry.descriptor.capabilities.aux_timeout_sec)
-        request_messages = messages
-        if cloud_messages is not None:
-            resolved = injected if injected is not None else adapters.get_adapter(provider)
-            local = _local_adapter(resolved, mod)
-            if local is None:
-                request_messages = cloud_messages
-            else:
-                injected = local  # Pin the endpoint used for the privacy decision.
         reservation = None
         text, tokens, meta = "", None, {}
         if budget is not None:
@@ -299,7 +289,7 @@ def complete(
                 break
             if (require_local or budget.local_unavailable and not budget.allow_cloud_fallback) and tier != "local_free":
                 continue
-            estimated = budget_guard.estimate(*(str(m.get("content", "")) for m in request_messages))
+            estimated = budget_guard.estimate(*(str(m.get("content", "")) for m in messages))
             with storage.database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 hit = budget_guard.check(db, tier, dreaming=budget.key, action="call")
@@ -320,7 +310,7 @@ def complete(
                 _invoke(
                     provider,
                     mod,
-                    request_messages,
+                    messages,
                     structured,
                     deadline=deadline,
                     adapter=injected,
@@ -333,11 +323,11 @@ def complete(
             completed = True
             if entry:
                 registry.auxiliary_result(entry, True)
-            if count_usage:
+            if injected is None:
                 storage.count_tokens(
                     provider,
                     tokens,
-                    *(str(m.get("content", "")) for m in request_messages),
+                    *(str(m.get("content", "")) for m in messages),
                     text,
                 )
             return _object(text) if structured else text

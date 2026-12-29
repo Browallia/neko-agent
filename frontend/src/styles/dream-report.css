@@ -115,14 +115,3 @@
   background: var(--accent-soft);
 }
 .dream-privacy-note svg { width: 14px; height: 14px; flex: none; margin-top: 2px; }
-
-.message-feedback-form {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-}
-
-.message-feedback-form input {
-  flex: 1 1 14rem;
-  min-width: 0;
-}

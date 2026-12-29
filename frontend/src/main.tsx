@@ -127,7 +127,6 @@ import {
   type SkillSummary,
 } from "./components/skills";
 import { Gauges, type Quotas } from "./components/insights";
-import { MessageFeedback } from "./components/message-feedback.tsx";
 import { DreamReportView } from "./components/dream-report";
 import { MorningBriefingCard } from "./components/morning-briefing-card";
 import { BriefingHistoryPanel } from "./components/briefing-history-panel";
@@ -2656,13 +2655,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <>
         {!chat && t.content && quoteButton(t, "user")}
         {quoteButton(t, "assistant")}
-        {!blocked && chat && !t.system_record && !t.callback_subtask_id && t.context_kind === "chat" &&
-          t.content.trim() && t.reply.trim() && generatingId !== t.id && <MessageFeedback key={t.id}
-            send={(action, correction) => api(`messages/${t.id}/feedback`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action, correction }),
-            })} />}
         {!t.archived && (
           <button type="button" aria-label={tr("记住")} title={tr("记住")}
             disabled={blocked}

@@ -385,12 +385,11 @@ def conflict_text(pairs, memory):
 
 def review_shared_memory():
     source = storage.read_behavior()
+    memory = memory_lines(source)
+    if len(memory) < 2:
+        return "", []
     feedback = user_feedback.evidence()
     digest = wiki.digest(source if not feedback else wiki.dump([source, feedback]))
-    memory = memory_lines(source)
-    corrections = {item["id"]: item["correction"] for item in feedback if "correction" in item}
-    if len(memory) < 2 and not corrections:
-        return "", []
     cached = meta().get("shared_memory_review", {})
     if cached.get("digest") == digest:
         pairs = cached.get("pairs", [])
@@ -408,14 +407,12 @@ def review_shared_memory():
                 "不同场景、例外和明确替代旧规则的更新不算冲突。"
                 '语义重复可返回 "merge":{"lines":[原记忆行号],"replacement":"合并后的完整一句"}。'
                 "保留原意、条件和例外。有冲突、私密或不确定时省略 merge。"
-                '只可提议一项已明确写出的长期行为纠正，返回 "behavior_proposal":'
-                '{"feedback_id":证据编号}，不要重写原文。无发现时返回 {"conflicts":[]}。只返回 JSON 对象。'
+                '无发现时返回 {"conflicts":[]}。只返回 JSON 对象。'
             ),
         },
         {"role": "user", "content": wiki.dump(evidence)},
     ]
-    privacy = {"cloud_messages": user_feedback.cloud_safe(prompt)} if corrections else {}
-    result = aux_llm.complete(prompt, structured=True, timeout=40, **privacy)
+    result = aux_llm.complete(prompt, structured=True, timeout=40)
     if not isinstance(result, dict) or not result:
         return "", []
     pairs = conflict_pairs(result.get("conflicts"), memory)
@@ -426,25 +423,9 @@ def review_shared_memory():
             return "", []
         if not pairs:
             propose_merge(state, source, result.get("merge"))
-        draft = result.get("behavior_proposal")
-        if not pairs and isinstance(draft, dict) and type(fid := draft.get("feedback_id")) is int and fid in corrections:
-            propose_correction(state, source, corrections[fid])
         state["shared_memory_review"] = {"digest": digest, "pairs": pairs}
         save(state)
     return conflict_text(pairs, memory), [digest, pairs] if pairs else []
-
-
-def propose_correction(state, source, correction):
-    # The model may choose a feedback ID. Only the user's exact statement can
-    # appear in the proposal, and only confirmation can write shared memory.
-    pid = wiki.digest("user-feedback:" + correction)
-    if correction in memory_lines(source).values() or pid in (
-        *state["ignored_tombstones"], *state["accepted"], *(item["id"] for item in state["pending_proposals"])
-    ):
-        return
-    state["pending_proposals"].append({
-        "id": pid, "kind": "behavior", "text": correction, "version": wiki.digest(source),
-    })
 
 
 def discover_skills(briefing_day=None, *, now=None):
@@ -2077,6 +2058,12 @@ class Resolve(BaseModel):
     action: Literal["accept", "ignore", "dismiss"]
 
 
+_UNSAFE_LEGACY_CORRECTION = re.compile(
+    r"[\x00-\x1f<>`]|https?://|www\.|\\|\b(private|confidential)\b|机密|敏感|密钥|私密",
+    re.IGNORECASE,
+)
+
+
 @api.post("/proposals/{proposal_id}/resolve")
 def resolve(proposal_id: str, body: Resolve):
     with storage.preference_transaction() as db:
@@ -2103,10 +2090,19 @@ def resolve(proposal_id: str, body: Resolve):
             if p.get("kind") == "memory":
                 accept_merge(state, p, db)
             elif p.get("kind") == "behavior":
+                # Previously generated chat correction proposals can still be resolved.
                 source = storage.read_behavior()
                 if p["version"] != wiki.digest(source):
                     raise HTTPException(409, "共享记忆已变更，请忽略旧提案并重新整理")
-                correction = user_feedback.MessageFeedback(action="correction", correction=p["text"]).correction
+                text = p.get("text")
+                correction = text.strip() if isinstance(text, str) else ""
+                if (
+                    not correction
+                    or len(correction) > 240
+                    or _UNSAFE_LEGACY_CORRECTION.search(correction)
+                    or SECRET.search(correction)
+                ):
+                    raise HTTPException(422, "无法采纳该纠正")
                 updated = source.rstrip() + "\n- " + correction + "\n"
                 if len(updated) > 8192:
                     raise HTTPException(422, "偏好超过容量")

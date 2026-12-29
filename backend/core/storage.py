@@ -864,15 +864,10 @@ def init():
           id INTEGER PRIMARY KEY,kind TEXT,original TEXT,target TEXT,snippet TEXT,created_at TEXT);
         CREATE TABLE IF NOT EXISTS user_feedback(
           id INTEGER PRIMARY KEY AUTOINCREMENT,
-          source TEXT NOT NULL CHECK(source IN ('main_chat','dreaming_proposal')),
+          source TEXT NOT NULL CHECK(source='dreaming_proposal'),
           target TEXT NOT NULL,
-          action TEXT NOT NULL,
-          correction TEXT NOT NULL DEFAULT '',
-          created_at TEXT NOT NULL,
-          CHECK((source='main_chat' AND action IN ('like','dislike','correction'))
-             OR (source='dreaming_proposal' AND action IN ('accepted','ignored'))),
-          CHECK((action='correction') = (correction!='')));
-        CREATE INDEX IF NOT EXISTS user_feedback_target ON user_feedback(source,target,id DESC);
+          action TEXT NOT NULL CHECK(action IN ('accepted','ignored')),
+          created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wiki_page_hits(
           page_id INTEGER PRIMARY KEY REFERENCES wiki_pages(id) ON DELETE CASCADE,
           accessed_at TEXT NOT NULL);

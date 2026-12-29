@@ -221,11 +221,4 @@ export default {
   "操作未完成": "Action failed",
   "请刷新页面重新连接，登录信息已保留。": "Refresh to reconnect. Your sign-in details are safe.",
   "请输入正确的访问口令": "Enter the correct passphrase",
-  "这个回复有帮助": "Helpful reply",
-  "这个回复没有帮助": "Unhelpful reply",
-  "纠正此回复": "Correct this reply",
-  "用自己的话填写纠正": "Describe the correction in your own words",
-  "保存反馈": "Save feedback",
-  "已记录反馈": "Feedback saved",
-  "反馈未能保存，请重试": "Could not save feedback. Try again.",
 } satisfies Record<typeof keys[number], string>;

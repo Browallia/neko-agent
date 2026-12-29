@@ -24,7 +24,6 @@ from backend.knowledge import (
 )
 from backend.runtime import aux_llm, budget_guard
 from backend.runtime.adapters.base import RuntimeFailure
-from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 
 NOW = datetime(2026, 12, 30, 3, tzinfo=UTC)
 
@@ -132,9 +131,7 @@ def test_each_watermark_restarts_the_pipeline(
             case "friction_signals":
                 storage.friction(db, "route", "", "work", "")
             case "user_feedback":
-                user_feedback.message_feedback(
-                    mid, user_feedback.MessageFeedback(action="like")
-                )
+                user_feedback.record_proposal(db, "proposal", "accept")
             case "wiki":
                 db.execute(
                     "INSERT INTO wiki_mirror_revisions(created_at) VALUES(?)",
@@ -582,148 +579,125 @@ def test_missing_git_disables_archive_but_preserves_audit(
         assert db.execute("SELECT count(*) FROM wiki_pages").fetchone()[0] == 1
 
 
-def test_feedback_api_and_prompt_isolation(batch_a_home, monkeypatch):
-    with storage.database() as db:
-        mid = add_turn(db)
-        fake = [
-            add_turn(db, kind="plugin_event"),
-            add_turn(db, system=1),
-            add_turn(db, capture="drop"),
-        ]
-    client = TestClient(web.app)
-    master = {"Authorization": "Bearer batch-test-master"}
-    path = f"/api/messages/{mid}/feedback"
-    assert client.post(path, json={"action": "like"}).status_code == 401
-    assert (
-        client.post(
-            path, headers=master, json={"action": "like", "source": "plugin"}
-        ).status_code
-        == 422
-    )
-    for denied in fake:
-        assert (
-            client.post(
-                f"/api/messages/{denied}/feedback",
-                headers=master,
-                json={"action": "like"},
-            ).status_code
-            == 404
-        )
-    for bad in ("> External PR", "https://example.test/data", "Assistant response"):
-        assert (
-            client.post(
-                path, headers=master, json={"action": "correction", "correction": bad}
-            ).status_code
-            == 422
-        )
-    correction = "Use metric units for future measurements"
-    item = client.post(
-        path, headers=master, json={"action": "correction", "correction": correction}
-    ).json()
-    assert item["correction"] == correction
+def test_proposal_feedback_api_and_prompt_isolation(batch_a_home, monkeypatch):
+    storage.write_behavior("- Prefer short replies\n- Keep code examples runnable\n")
     state = dreaming.meta()
     state["pending_proposals"] = [
-        {"id": "sample", "kind": "preference", "text": "EXTERNAL PR BODY"}
+        {"id": "sample", "kind": "preference", "text": "EXTERNAL PR BODY"},
+        {"id": "accepted", "kind": "preference", "text": "Prefer local time"},
+        {"id": "dismissed", "kind": "preference", "text": "Prefer weekly updates"},
     ]
     dreaming.save(state)
-    assert (
-        client.post(
-            "/api/proposals/sample/resolve", headers=master, json={"action": "ignore"}
-        ).status_code
-        == 200
+    client = TestClient(web.app)
+    master = {"Authorization": "Bearer batch-test-master"}
+    response = client.post("/api/proposals/sample/resolve", json={"action": "ignore"})
+    assert response.status_code == 401
+    response = client.post(
+        "/api/messages/1/feedback", headers=master, json={"action": "like"}
     )
-    for action in ("like", "like", "dislike", "like"):
-        assert (
-            client.post(path, headers=master, json={"action": action}).status_code
-            == 200
-        )
-    rows = client.get("/api/dreaming/feedback", headers=master).json()
-    assert [r["action"] for r in rows] == [
-        "like",
-        "dislike",
-        "like",
-        "ignored",
-        "correction",
-    ]
-    assert "EXTERNAL PR BODY" not in json.dumps(rows)
-    assert "Assistant response" not in json.dumps(rows)
+    assert response.status_code in (404, 405)
+    assert user_feedback.evidence() == []
 
-    content = storage.read_behavior()
+    for pid, action in (
+        ("sample", "ignore"),
+        ("accepted", "accept"),
+        ("dismissed", "dismiss"),
+    ):
+        response = client.post(
+            f"/api/proposals/{pid}/resolve", headers=master, json={"action": action}
+        )
+        assert response.status_code == 200
+    assert client.post(
+        "/api/proposals/sample/resolve", headers=master, json={"action": "ignore"}
+    ).status_code == 404
+
+    rows = client.get("/api/dreaming/feedback", headers=master).json()
+    assert [(r["target"], r["action"]) for r in rows] == [
+        ("dismissed", "ignored"),
+        ("accepted", "accepted"),
+        ("sample", "ignored"),
+    ]
+    assert all(r["source"] == "dreaming_proposal" for r in rows)
+    assert "EXTERNAL PR BODY" not in json.dumps(rows)
+    assert "Prefer local time" in storage.read_profile()
+    before = storage.read_behavior()
+    evidence = [{k: r[k] for k in ("id", "source", "target", "action")} for r in rows]
+    stages = []
 
     def complete(prompt, **kwargs):
         assert "不得调用工具" in prompt[0]["content"]
+        assert kwargs["structured"] is True
         data = json.loads(prompt[-1]["content"])
-        evidence = data["explicit_user_feedback"]
-        assert correction in json.dumps(evidence)
-        assert "EXTERNAL PR BODY" not in json.dumps(evidence)
-        assert "Assistant response" not in json.dumps(evidence)
-        assert correction not in json.dumps(kwargs["cloud_messages"])
+        assert data["explicit_user_feedback"] == evidence
+        assert "EXTERNAL PR BODY" not in json.dumps(data)
         if "memory" in data:
-            return {
-                "conflicts": [],
-                "behavior_proposal": {"feedback_id": item["id"], "text": "overwrite"},
-            }
+            stages.append("memory")
+            return {"conflicts": []}
+        stages.append("skills")
         return {"skills": []}
 
     monkeypatch.setattr(aux_llm, "complete", complete)
+    monkeypatch.setattr(skill_discovery, "_prompt_episodes", lambda *_: [{"id": 1}])
     dreaming.review_shared_memory()
-    assert storage.read_behavior() == content
-    (proposal,) = dreaming.meta()["pending_proposals"]
-    assert proposal["text"] == correction and proposal["kind"] == "behavior"
-    monkeypatch.setattr(skill_discovery, "_prompt_episodes", lambda *_: [{"id": mid}])
     dreaming.discover_skills(now=NOW)
-    assert (
-        client.post(
-            f"/api/proposals/{proposal['id']}/resolve",
-            headers=master,
-            json={"action": "accept"},
-        ).status_code
-        == 200
-    )
-    assert storage.read_behavior().endswith("- " + correction + "\n")
+    assert stages == ["memory", "skills"]
+    assert storage.read_behavior() == before
+    assert dreaming.meta()["pending_proposals"] == []
 
 
-def test_private_correction_is_never_forwarded_on_cloud_fallback(
-    memory_trust_home, monkeypatch
-):
-    calls = []
-    local_adapter = OpenAICompatAdapter("http://127.0.0.1/v1/chat/completions", {})
-    cloud_adapter = OpenAICompatAdapter("https://example.test/v1/chat/completions", {})
-    monkeypatch.setattr(
-        aux_llm, "routes", lambda: [("local-test", "m"), ("cloud-test", "m")]
-    )
-    monkeypatch.setattr(
-        aux_llm.adapters,
-        "get_adapter",
-        {"local-test": local_adapter, "cloud-test": cloud_adapter}.get,
-    )
-
-    async def infer(provider, model, messages, structured, **kwargs):
-        calls.append((provider, messages))
-        if provider == "local-test":
-            assert kwargs["adapter"].url == local_adapter.url
-            raise TimeoutError
-        return "{}", None, {}
-
-    monkeypatch.setattr(aux_llm, "_invoke", infer)
-    prompt = [
-        {
-            "role": "user",
-            "content": json.dumps(
-                {"explicit_user_feedback": [{"id": 1, "correction": "local only"}]}
-            ),
-        }
-    ]
-    assert (
-        aux_llm.complete(
-            prompt, structured=True, cloud_messages=user_feedback.cloud_safe(prompt)
+def test_legacy_chat_feedback_is_excluded_from_proposal_reads(batch_a_home):
+    with storage.database() as db:
+        db.execute("DROP TABLE user_feedback")
+        db.execute(
+            """CREATE TABLE user_feedback(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL,
+                target TEXT NOT NULL, action TEXT NOT NULL,
+                correction TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)"""
         )
-        == {}
+        user_feedback.record_proposal(db, "old-proposal", "accept")
+        db.execute(
+            """INSERT INTO user_feedback(source,target,action,correction,created_at)
+               VALUES('main_chat','1','correction','private old text',?)""",
+            (NOW.isoformat(),),
+        )
+    storage.init()
+
+    client = TestClient(web.app)
+    rows = client.get(
+        "/api/dreaming/feedback", headers={"Authorization": "Bearer batch-test-master"}
+    ).json()
+    assert [r["target"] for r in rows] == ["old-proposal"]
+    assert user_feedback.evidence() == [
+        {"id": 1, "source": "dreaming_proposal", "target": "old-proposal", "action": "accepted"}
+    ]
+    with storage.database() as db:
+        assert dreaming_schedule.watermarks(db, [])["user_feedback"] == 1
+        user_feedback.record_proposal(db, "new-proposal", "ignore")
+        assert dreaming_schedule.watermarks(db, [])["user_feedback"] == 3
+        assert db.execute("SELECT correction FROM user_feedback WHERE id=2").fetchone()[0] == (
+            "private old text"
+        )
+
+
+def test_pending_legacy_correction_can_still_be_accepted(memory_trust_home):
+    source = storage.read_behavior()
+    state = dreaming.meta()
+    state["pending_proposals"] = [{
+        "id": "legacy",
+        "kind": "behavior",
+        "text": "Use metric units for future measurements",
+        "version": wiki.digest(source),
+    }]
+    dreaming.save(state)
+
+    dreaming.resolve("legacy", dreaming.Resolve(action="accept"))
+
+    assert storage.read_behavior().endswith(
+        "- Use metric units for future measurements\n"
     )
-    assert (
-        "local only" in calls[0][1][0]["content"]
-        and "local only" not in calls[1][1][0]["content"]
-    )
+    assert user_feedback.evidence() == [
+        {"id": 1, "source": "dreaming_proposal", "target": "legacy", "action": "accepted"}
+    ]
 
 
 def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch):

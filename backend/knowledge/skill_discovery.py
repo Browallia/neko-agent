@@ -587,8 +587,7 @@ def discover_skills(briefing_day=None, *, now=None, load_state, save_state):
             }),
         },
     ]
-    privacy = {"cloud_messages": user_feedback.cloud_safe(prompt)} if any("correction" in row for row in feedback) else {}
-    result = aux_llm.complete(prompt, structured=True, timeout=60, effort="medium", **privacy)
+    result = aux_llm.complete(prompt, structured=True, timeout=60, effort="medium")
     if not isinstance(result, dict) or not isinstance(
         drafts := result.get("skills"), list
     ):
