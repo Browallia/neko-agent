@@ -5,7 +5,7 @@ import { Check, Copy } from "lucide-react";
 import { localMarkdownPath, markdownLinkPath } from "../lib/markdown-artifacts";
 import { isWebLink, isWikiPageLink, secureWebLink } from "../lib/markdown-links";
 import { ArtifactText, MarkdownArtifactLink } from "./artifact-links";
-import { CollapsibleContent } from "./collapsible-content";
+import { CollapsibleContent } from "./collapsible-content.tsx";
 
 function CodeBlock({ lang, code, threshold, chatCode }: {
   lang: string; code: string; threshold?: number; chatCode?: boolean;

@@ -1,5 +1,5 @@
-import { CollapsibleContent } from "./collapsible-content";
-import { Markdown } from "./markdown";
+import { CollapsibleContent } from "./collapsible-content.tsx";
+import { Markdown } from "./markdown.tsx";
 
 export function ChatMarkdown({ text, user = false, preview = false }: {
   text: string;

@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
-import { tr } from "../i18n";
+import { tr } from "../i18n/index.ts";
 
 /** Clip only the visual preview; keep the original Markdown and nested controls mounted. */
 export function CollapsibleContent({ children, code = false, longCode = false, reveal = 0 }: {
