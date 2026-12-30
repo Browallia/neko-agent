@@ -2,13 +2,14 @@ import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { ChevronDown } from "lucide-react";
 import { tr } from "../i18n/index.ts";
 
-/** Clip only the visual preview; keep the original Markdown and nested controls mounted. */
-export function CollapsibleContent({ children, code = false, longCode = false, reveal = 0 }: {
+/** Clip only the visual preview; keep the original content and any nested controls mounted. */
+export function CollapsibleContent({ children, kind = "message", longCode = false, reveal = 0 }: {
   children: ReactNode;
-  code?: boolean;
+  kind?: "message" | "code" | "request";
   longCode?: boolean;
   reveal?: number;
 }) {
+  const code = kind === "code";
   const id = useId();
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -32,7 +33,7 @@ export function CollapsibleContent({ children, code = false, longCode = false, r
   }, [code, expanded, longCode]);
 
   const collapsed = !expanded && (!code || overflows);
-  return <div className={`content-fold ${code ? "content-fold-code" : "content-fold-message"}`}>
+  return <div className={`content-fold content-fold-${kind}`}>
     <div id={id} ref={viewport} className="content-fold-viewport"
       data-collapsed={collapsed} data-fade={!expanded && overflows}
       onFocusCapture={event => {
@@ -46,7 +47,7 @@ export function CollapsibleContent({ children, code = false, longCode = false, r
     {overflows && <button type="button" className="content-fold-toggle"
       aria-controls={id} aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
       <ChevronDown aria-hidden="true" />
-      {code ? tr(expanded ? "收起代码" : "展开全部") : tr(expanded ? "收起" : "展开全文")}
+      {expanded ? tr(code ? "收起代码" : "收起") : tr(kind === "message" ? "展开全文" : "展开全部")}
     </button>}
   </div>;
 }

@@ -11,6 +11,19 @@ const start = new Date(Date.now() - 293_000).toISOString();
 const stageTitles = ["定位现网刷屏来源", "已有事件通知，无需另开连接", "过程播报没有进入实时输出", "补充说明已有两种送达方式"];
 const stageDetails = ["原界面逐条显示执行步骤；短暂思考与探查命令挤占了结果的阅读空间。", "步骤变化会触发详情刷新，耗时与文件可以复用。", "Codex 能发出过程播报，但现网没有把这类消息送进实时输出。", "补充说明可以排队，也可以即时调整任务。"];
 const stages = stageTitles.map((summary, i) => ({ id: i + 1, summary, detail: stageDetails[i], elapsed_ms: (34 + i * 58) * 1000, created_at: start }));
+const prompt = [
+  "请对照现有的任务列表和聊天卡片，整理轻量的改版建议。",
+  "先梳理用户在执行期间最常查看的信息。",
+  "核对阶段进展和工具日志是否容易区分。",
+  "检查窄屏下的换行与对齐。",
+  "对照浅色和深色主题的可读性。",
+  "最后列出可独立验收的修改项。",
+  "将完整结论整理成一份简短报告。",
+].join("\n");
+const shortPrompt = "请检查窄屏布局。";
+const followUp = "也请检查键盘操作。";
+const threadMessage = (content, i = 0) => ({ id: i + 1, turn_seq: i + 1, role: "user",
+  source: i ? "drawer" : "main_chat", mode: "queue", content, status: "done", created_at: start });
 const makeTask = (message_id, id, title, status, fields) => ({ id, title, status, message_id, started_at: start,
   created_at: start, attempt: 1, tokens: 0, target_provider: "codex", target_model: "gpt-5", runner_meta: '{"duration_ms":272000}', ...fields });
 const tasks = [
@@ -73,8 +86,12 @@ test("built chat, mixed workflows, stage updates and execution drawer", async t 
           return route.fulfill({ json: {} });
         }
         if (path.endsWith("/report")) return route.fulfill({ json: { title: "界面验收报告", content: "报告正文", chars: 4 } });
-        if (path === "/api/subtasks/12/execution") return route.fulfill({ json: { ...running, steps: [], milestones,
-          execution_trace: trace, messages: [], workspace: { path: "/workspace/sample", branch: "sample" } } });
+        if (path === "/api/subtasks/12/execution") return route.fulfill({ json: { ...running, prompt, steps: [], milestones,
+          execution_trace: trace, workspace: { path: "/workspace/sample", branch: "sample" },
+          messages: [prompt, followUp].map(threadMessage),
+        } });
+        if (path === "/api/subtasks/18/execution") return route.fulfill({ json: { ...tasks.find(task => task.id === 18),
+          prompt: shortPrompt, steps: [], messages: [threadMessage(shortPrompt)] } });
         const data = { "/api/messages": { ...stats, messages }, "/api/chat/stats": stats,
           "/api/subtasks": { items, routes: {}, cursor: 0 }, "/api/subtasks/events": [], "/api/subtasks/12": running,
           "/api/tasks": [], "/api/spaces": [], "/api/briefing": { cards: [] } };
@@ -116,7 +133,28 @@ test("built chat, mixed workflows, stage updates and execution drawer", async t 
       await drawer.getByText(stageTitles[0], { exact: true }).waitFor();
       assert.ok(await drawer.evaluate(el => el.querySelector(".execution-title-wrap").getBoundingClientRect().bottom
         <= el.querySelector(".execution-scroll").getBoundingClientRect().top));
+      const request = drawer.locator(".execution-blocks > :first-child");
+      const requestHeading = request.getByRole("heading", { name: "派发给子任务的请求" });
+      assert.equal((await requestHeading.boundingBox()).x,
+        (await drawer.getByRole("heading", { name: "阶段进展" }).boundingBox()).x);
+      const toggle = request.getByRole("button", { name: "展开全部" });
+      await toggle.waitFor();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      const viewport = request.locator(".content-fold-viewport");
+      assert.ok(await viewport.evaluate(el => el.scrollHeight > el.clientHeight &&
+        Math.abs(el.clientHeight - 5 * parseFloat(getComputedStyle(el).lineHeight)) <= 1));
       await shot("drawer");
+      await toggle.press("Enter");
+      const collapse = request.getByRole("button", { name: "收起", exact: true });
+      assert.equal(await collapse.getAttribute("aria-expanded"), "true");
+      assert.ok(await viewport.evaluate(el => el.scrollHeight === el.clientHeight));
+      await collapse.click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      const thread = drawer.locator(".exec-thread-section");
+      await thread.locator("summary").click();
+      await thread.getByText(followUp, { exact: true }).waitFor();
+      assert.deepEqual(await thread.locator(".exec-msg-body").allTextContents(), [followUp]);
+      await thread.locator("summary").click();
       const traceDetails = drawer.locator(".execution-trace details").first();
       assert.equal(await traceDetails.evaluate(el => el.open), false);
       await traceDetails.locator("summary").press("Enter");
@@ -141,6 +179,13 @@ test("built chat, mixed workflows, stage updates and execution drawer", async t 
       await page.keyboard.press("Escape");
       await drawer.waitFor({ state: "hidden" });
       await stack.getByText(latest, { exact: true }).waitFor();
+      await stack.getByRole("button", { name: /排查窄屏布局/ }).click();
+      await drawer.getByText(shortPrompt, { exact: true }).waitFor();
+      assert.equal(await drawer.locator(".execution-request button").count(), 0);
+      assert.equal(await drawer.locator(".exec-thread-section").count(), 0);
+      await drawer.getByRole("textbox", { name: "补充说明" }).fill(shortPrompt);
+      await drawer.getByRole("textbox", { name: "补充说明" }).press("Enter");
+      await drawer.locator(".exec-thread-section[open]").getByText(shortPrompt, { exact: true }).waitFor();
       assert.deepEqual(errors, []);
     });
   }

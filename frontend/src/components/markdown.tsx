@@ -51,7 +51,7 @@ function CodeBlock({ lang, code, threshold, chatCode }: {
       {long && <button type="button" className="pill" aria-expanded={expanded}
         onClick={() => setExpanded(!expanded)}>{expanded ? tr("收起代码") : tr("展开全部")}</button>}
       {selectionHint && <small role="status">{tr("剪贴板不可用，请手动复制")}</small>}
-      {chatCode ? <CollapsibleContent code longCode={code.split("\n").length > 18} reveal={revealCode}>
+      {chatCode ? <CollapsibleContent kind="code" longCode={code.split("\n").length > 18} reveal={revealCode}>
         {pre}
       </CollapsibleContent> : pre}
     </div>

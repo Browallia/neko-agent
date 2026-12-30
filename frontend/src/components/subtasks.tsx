@@ -49,6 +49,7 @@ import {
 import { currentActivity, ExecutionProgress, type Milestone, type TraceGroup } from "./subtask-progress";
 import { formatModelDisplay, type CodexChannels } from "../lib/model-meta";
 import { Markdown } from "./markdown";
+import { CollapsibleContent } from "./collapsible-content";
 import { ApprovalCard } from "./approval-card";
 import type { ApprovalDecisionScope, ApprovalItem } from "../lib/approval-types";
 
@@ -825,9 +826,17 @@ export function ExecutionDrawer({
   const liveMs = useLiveElapsed(task?.started_at, task?.status === "running");
 
   const mergedSteps = useMemo(() => mergeExecutionSteps(task?.steps || []), [task?.steps]);
+  const request = task?.prompt?.trim();
+  const serverThread = useMemo(
+    () => (task?.messages || []).filter(msg =>
+      // The initial dispatch is also stored (or synthesized for older tasks) as the first user turn.
+      !(request && msg.turn_seq === 1 && msg.role === "user" && msg.source === "main_chat" && msg.content.trim() === request),
+    ),
+    [task?.messages, request],
+  );
   const threadMessages = useMemo(
-    () => mergeThreadMessages(task?.messages || [], optimisticMsgs),
-    [task?.messages, optimisticMsgs],
+    () => mergeThreadMessages(serverThread, optimisticMsgs),
+    [serverThread, optimisticMsgs],
   );
 
   // Reset transient drawer state when switching to another subtask
@@ -842,7 +851,10 @@ export function ExecutionDrawer({
   // Keep thread visible after sending a direct drawer message or receiving new replies near bottom
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || !threadMessages.length || !threadRef.current?.open) return;
+    const thread = threadRef.current;
+    if (!el || !thread || !threadMessages.length) return;
+    if (stickBottomRef.current) thread.open = true; // The first follow-up may have just mounted the thread.
+    if (!thread.open) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
     if (stickBottomRef.current || nearBottom) {
       stickBottomRef.current = false;
@@ -856,16 +868,16 @@ export function ExecutionDrawer({
 
   // Prune optimistic bubbles once reconciled by server
   useEffect(() => {
-    if (!optimisticMsgs.length || !task?.messages?.length) return;
+    if (!optimisticMsgs.length || !serverThread.length) return;
     const serverSet = new Set(
-      task.messages
+      serverThread
         .filter((m) => m.role === "user")
         .map((m) => `${m.mode}:${m.content.trim()}`),
     );
     setOptimisticMsgs((prev) =>
       prev.filter((m) => !serverSet.has(`${m.mode}:${m.content.trim()}`)),
     );
-  }, [task?.messages, optimisticMsgs.length]);
+  }, [serverThread, optimisticMsgs.length]);
 
   if (!task) return <ModalDialog sheet className="drawer execution execution-3band"
     aria-label={tr("后台任务执行记录")} onDismiss={close}>
@@ -894,7 +906,7 @@ export function ExecutionDrawer({
     if (!payload || sending || isBudgetPaused) return;
     setSendError("");
     setSending(true);
-    const nextSeq = (threadMessages.at(-1)?.turn_seq || 0) + 1;
+    const nextSeq = Math.max(task?.messages?.at(-1)?.turn_seq ?? 0, threadMessages.at(-1)?.turn_seq ?? 0) + 1;
     const optimistic = createOptimisticMessage(id, payload.content, payload.mode, nextSeq);
     if (threadRef.current) threadRef.current.open = true;
     stickBottomRef.current = true;
@@ -995,12 +1007,16 @@ export function ExecutionDrawer({
         </div>
       )}
 
-      {/* Scrollable Middle Area (4 Separated Blocks) */}
+      {/* Scrollable Middle Area */}
       <div className="execution-scroll" ref={scrollRef}>
         {failed && !snapshot ? (
           <p className="execution-empty-msg">{tr("暂时无法读取执行记录，正在自动重试…")}</p>
         ) : (
           <div className="subtask-detail execution-blocks">
+            {request && <section className="execution-request">
+              <div className="execution-section-head"><h2>{tr("派发给子任务的请求")}</h2></div>
+              <CollapsibleContent key={task.id} kind="request">{request}</CollapsibleContent>
+            </section>}
             <ExecutionProgress milestones={task.milestones} trace={task.execution_trace} steps={mergedSteps}
               attempt={task.attempt} active={isActive} pruned={task.details_pruned} />
             <PreviousConclusion task={task} />
@@ -1078,7 +1094,7 @@ export function ExecutionDrawer({
               </div>
             ) : null}
 
-            {/* Block 4: Multi-Turn Conversation Thread */}
+            {/* Multi-Turn Conversation Thread */}
             {threadMessages.length > 0 && (
               <details className="execution-secondary exec-thread-section" ref={threadRef}>
                 <summary>{tr("任务内追问（不会发到主对话）")}</summary>

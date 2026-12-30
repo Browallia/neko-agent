@@ -1,6 +1,7 @@
 import type keys from "../zh/tasks.ts";
 
 export default {
+  "派发给子任务的请求": "Request sent to the subtask",
   "阶段进展已清理。": "Milestone history has been cleared.",
   "正在执行命令…": "Running a command\u2026",
   "正在读取文件…": "Reading files\u2026",
