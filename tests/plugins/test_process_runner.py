@@ -135,7 +135,7 @@ def _process_lifecycle(memory_trust_home, monkeypatch, *, native=False):
             if native:
                 from backend.core import fs_security, process_control
 
-                staging = Path(instance.staging.name)
+                staging = await asyncio.to_thread(Path(instance.staging.name).resolve, strict=True)
                 fs_security.verify_private_path(staging, secret=True, is_dir=True)
                 assert Path(echoed.pop("cwd")) == staging
                 assert Path(echoed.pop("temp")) == staging / "_tmp"

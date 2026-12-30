@@ -223,13 +223,14 @@ class ProcessPlugin(sdk.PluginBase):
             _require_windows_trust(self.package)
             if _has_reparse(root):
                 raise PermissionError("Windows plugin staging must not be a reparse point")
+        root = await asyncio.to_thread(root.resolve, strict=True)
+        if native:
             fs_security.protect_private_path(root, is_dir=True)
             fs_security.verify_private_path(root, secret=True, is_dir=True)
             scratch = root / "_tmp"
             scratch.mkdir()
             launch = {"cwd": str(root), "env": _windows_plugin_env(scratch),
                       **process_control.subprocess_isolation_kwargs(suspended=True)}
-        root = await asyncio.to_thread(root.resolve, strict=True)
         await asyncio.to_thread(_stage, root, self.package.files)
         launch_args = (root, "neko-" + uuid.uuid4().hex)
         if native:

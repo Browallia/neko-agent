@@ -7,13 +7,13 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from time import sleep
 
-from backend.core import fs_security
+from backend.core import fs_security, process_control
 from backend.runtime.development import TOOL_ROOTS
 
-_PREAMBLE = """[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+_PREAMBLE = """$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try { [Console]::OutputEncoding = $OutputEncoding } catch {}
 $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'
 """
 _SYSTEM_ENV = set("""
@@ -22,9 +22,10 @@ PROCESSOR_ARCHITECTURE PROCESSOR_IDENTIFIER COMPUTERNAME PROGRAMFILES
 PROGRAMFILES(X86) PROGRAMDATA COMMONPROGRAMFILES
 """.split())
 _WIN_DANGER = re.compile(
-    r"\b(?:format|diskpart|bcdedit|bootrec|wbadmin|sfc|dism|shutdown|stop-computer|restart-computer|"
+    r"\b(?:diskpart|bcdedit|bootrec|wbadmin|sfc|dism|shutdown|stop-computer|restart-computer|"
     r"clear-disk|initialize-disk|format-volume|regedit|schtasks|netsh|icacls|takeown|set-acl|runas|"
     r"invoke-expression|iex|mshta|cmdkey|vaultcmd|get-storedcredential)\b"
+    r"|(?<!-)\bformat(?:\.com)?\s+[a-z]:"
     r"|\bprotecteddata::unprotect\b"
     r"|\b(?:vssadmin(?:\.exe)?\s+delete|cipher(?:\.exe)?\s+/w|"
     r"reg(?:\.exe)?\s+(?:add|delete|import|restore)|sc(?:\.exe)?\s+(?:create|config|delete|stop|start)|"
@@ -107,12 +108,22 @@ def validate_windows_command(command: str, sensitive_paths, agent_root: Path) ->
 
 @contextmanager
 def private_scratch():
-    with tempfile.TemporaryDirectory(prefix="neko-cmd-") as tmp:
-        root = Path(tmp).absolute()
+    scratch = tempfile.TemporaryDirectory(prefix="neko-cmd-")
+    try:
+        root = Path(scratch.name).absolute()
         reject_reparse(root)
         fs_security.protect_private_path(root, is_dir=True)
         fs_security.verify_private_path(root, secret=True, is_dir=True)
         yield root
+    finally:
+        for delay in (0.05, 0.1, 0.2, None):
+            try:
+                scratch.cleanup()
+                break
+            except PermissionError:
+                if not process_control.IS_WINDOWS or delay is None:
+                    raise
+                sleep(delay)
 
 
 def build_windows_env(base_env, scratch_root, *, development=False, git_env=None):

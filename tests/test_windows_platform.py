@@ -507,6 +507,7 @@ def test_windows_command_cwd_rejects_drive_root_and_junctions(tmp_path):
 @pytest.mark.parametrize("command", [
     "Invoke-Expression 'Write-Output ignored'", "pwsh -EncodedCommand YQ==", "reg.exe DELETE HKCU",
     "icacls .", "certutil -urlcache", "Remove-Item -Recurse C:/", "rd /s C:/Windows",
+    "format C:", "format.com D:", "Format-Volume -DriveLetter D",
     "rm -Recurse $env:USERPROFILE", "rmdir ~", "Start-Process something -Verb RunAs",
     "Get-Content .\\sec`rets.json", "Get-Content native\\copilot\\config.json",
     "Get-Content .docker\\config.json", "Get-Content .azure\\config", "Get-Content audit/safety.jsonl",
@@ -523,6 +524,16 @@ def test_windows_command_danger_and_credential_checks(memory_trust_home, tmp_pat
         (tmp_path / folder / (".ENV" if folder.startswith("spaced") else ".env")).write_text("APP_TOKEN=test-fixture")
     with pytest.raises(PermissionError):
         tools._validate_command(command.format(agent_root=memory_trust_home), tmp_path)
+
+
+@pytest.mark.parametrize("script", [
+    "Get-Process | Format-Table", "Get-Process | Format-List", "Get-Date -Format yyyy",
+    "git log --format=%H", "git format-patch", "ruff format", "npm run format", "str.format()",
+])
+def test_windows_command_allows_nondisk_formatting(tmp_path, script):
+    from backend.runtime._windows_command import validate_windows_command
+
+    validate_windows_command(script, (), tmp_path)
 
 
 def test_windows_command_preflight_and_env(tmp_path, monkeypatch):
@@ -544,7 +555,9 @@ def test_windows_command_preflight_and_env(tmp_path, monkeypatch):
     argv = command.build_powershell_argv("pwsh.exe", script)
     assert argv[1:-1] == ["-NoProfile", "-NonInteractive", "-NoLogo", "-EncodedCommand"]
     body = base64.b64decode(argv[-1]).decode("utf-16-le")
-    assert body.endswith(script) and "[Console]::OutputEncoding" in body
+    assert body.endswith(script)
+    assert "try { [Console]::OutputEncoding = $OutputEncoding } catch {}" in body
+    assert "[Console]::InputEncoding" not in body
     with pytest.raises(ValueError):
         command.build_powershell_argv("pwsh.exe", "a" * 8193)
     with pytest.raises(ValueError):
@@ -558,11 +571,31 @@ def test_windows_command_preflight_and_env(tmp_path, monkeypatch):
     assert not root.exists()
 
 
-def test_windows_standard_command_uses_exact_one_time_approval(memory_trust_home, tmp_path, monkeypatch):
+def test_windows_private_scratch_retries_transient_cleanup_failure(monkeypatch):
+    from backend.runtime import _windows_command as command
+
+    delays = []
+    cleanup = command.tempfile.TemporaryDirectory.cleanup
+
+    def flaky_cleanup(scratch):
+        if len(delays) < 3:
+            raise PermissionError("temporary file is still in use")
+        cleanup(scratch)
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(command, "sleep", delays.append)
+    monkeypatch.setattr(command.tempfile.TemporaryDirectory, "cleanup", flaky_cleanup)
+    with command.private_scratch() as root:
+        assert root.is_dir()
+    assert delays == [0.05, 0.1, 0.2] and not root.exists()
+
+
+@pytest.mark.parametrize(("script", "level"), [("Write-Output 'hello'", "L0"), ("git commit -m 'fixture'", "L1")])
+def test_windows_standard_command_uses_exact_one_time_approval(memory_trust_home, tmp_path, monkeypatch, script, level):
     from backend.core import storage
     from backend.runtime import local_tools
     from backend.safety.broker import ApprovalBroker
-    from backend.safety.policy import PolicyEngine
+    from backend.safety.policy import PolicyEngine, SafetyContext, safety_context
 
     monkeypatch.setattr(process_control, "IS_WINDOWS", True)
     monkeypatch.setattr(storage, "web_search_settings", lambda: SimpleNamespace(full_access=False))
@@ -579,9 +612,13 @@ def test_windows_standard_command_uses_exact_one_time_approval(memory_trust_home
     tools = local_tools.LocalTools(tmp_path)
     monkeypatch.setattr(tools, "run_command", run_command)
     registry = tools.register_into(local_tools.ToolRegistry())
-    args = {"command": "Write-Output 'hello'", "cwd": "."}
-    baseline = policy.evaluate("run_command", args, cwd=str(tools.base))
-    assert baseline.level == "L0"
+    args = {"command": script, "cwd": "."}
+    ctx = SafetyContext(workdir=str(tools.base))
+    with safety_context(ctx):
+        baseline = policy.evaluate("run_command", args, cwd=str(tools.base))
+    assert baseline.level == level
+    if level == "L1":
+        assert baseline.suggested_rule is not None
     call = {"function": {"name": "run_command", "arguments": args}}
 
     request = broker.request_and_wait
@@ -614,7 +651,8 @@ def test_windows_standard_command_uses_exact_one_time_approval(memory_trust_home
 
     tokens = []
     monkeypatch.setattr(broker, "request_and_wait", confirm)
-    assert "finished" in asyncio.run(registry.execute(call))
+    with safety_context(ctx):
+        assert "finished" in asyncio.run(registry.execute(call))
     assert calls == [args["command"]]
     assert not broker.verify_and_consume_token(tokens[0], baseline.fingerprint, action="run_command",
                                               payload=args, attempt=None, resource=baseline.canonical_resource)

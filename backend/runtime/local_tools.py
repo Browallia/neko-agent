@@ -279,12 +279,15 @@ class ToolRegistry:
                     sandbox=sandbox,
                     risk_hint=spec.risk_hint,  # type: ignore[arg-type]
                 )
-                if windows_command:
+                if windows_command and decision.level in ("L0", "L1"):
                     from backend.core.storage import web_search_settings
 
-                    if decision.level == "L0" and not web_search_settings().full_access:
-                        decision = replace(decision, level="L1", rule_id="windows.unsandboxed_command",
-                                           summary=t("subtask.command_permission"), suggested_rule=None)
+                    if not web_search_settings().full_access:
+                        if decision.level == "L0":
+                            decision = replace(decision, level="L1", rule_id="windows.unsandboxed_command",
+                                               summary=t("subtask.command_permission"), suggested_rule=None)
+                        elif decision.suggested_rule is not None:
+                            decision = replace(decision, suggested_rule=None)
                 if decision.level == "L3":
                     broker = get_approval_broker()
                     broker.record_audit(
