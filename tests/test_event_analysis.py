@@ -808,6 +808,23 @@ async def test_event_reference_and_private_task_context(source, monkeypatch, mod
         assert subtasks.task_messages(db, row)[-1] == {'role':'user', 'content':row['prompt']}
 
 
+def test_triage_prompt_requires_new_external_request_to_review_terminal_changes():
+    prompt = event_analysis.PROMPT.split("No tools.", 1)[0]
+    assert "merged or closed pull/merge requests" in prompt
+    assert "without a verified new external question or request" in prompt
+    assert "choose notify or silent; do not dispatch a review" in prompt
+
+
+def test_event_evidence_reserves_room_for_expanded_comments():
+    comments = {kind: ["评" * 3300] for kind in ("discussion", "inline", "reviews")}
+    raw = event_analysis._prepare_evidence(
+        {"comments": comments, "diff": "x" * event_analysis.MAX_CONTEXT_BYTES}, ()
+    )
+    result = json.loads(raw.split("\n", 1)[1].rsplit("\n", 1)[0])
+    assert result["host_truncated"] and result["comments"] == comments
+    assert len(raw.encode()) <= event_analysis.MAX_CONTEXT_BYTES
+
+
 def test_event_evidence_fits_exact_wrapped_utf8_budget():
     from backend.runtime import aux_llm
 
