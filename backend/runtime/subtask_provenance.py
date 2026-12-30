@@ -43,10 +43,19 @@ def begin(db, task):
         taint_policy.record_subtask_taint(initial, source)
     if task["attempt"] > 1 and meta.get("taint_checked") is not True and task.get("native_session_id"):
         taint_policy.record_subtask_taint(initial, "task:unknown_history")
-    if any(taint_policy.subtask_is_externally_tainted(row) for row in db.execute(
+    try:
+        dependencies = json.loads(task.get("depends_on_json") or "[]")
+    except (ValueError, TypeError):
+        dependencies = None
+    # A legacy malformed dependency list does not prevent recovery, but it
+    # cannot establish that the recovered result has a clean provenance chain.
+    valid = isinstance(dependencies, list) and all(
+        type(tid) is int and 0 < tid <= 2**63 - 1 for tid in dependencies
+    )
+    if not valid or any(taint_policy.subtask_is_externally_tainted(row) for row in db.execute(
         """SELECT owner,task_mode,runner_meta FROM subtasks WHERE id=? OR id IN (
-               SELECT value FROM json_each(?) WHERE type='integer')""",
-        (task.get("resume_from_subtask_id"), task.get("depends_on_json") or "[]"),
+               SELECT value FROM json_each(?))""",
+        (task.get("resume_from_subtask_id"), json.dumps(dependencies)),
     )):
         taint_policy.record_subtask_taint(initial, "task:upstream_context")
     meta.update(initial)

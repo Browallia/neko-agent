@@ -632,7 +632,11 @@ def execute_mcp_call(
             telemetry.record_event("card_validation_failed")
         result_obj = delivery.failure(str(result_obj.get("error") or "未生成有效选项卡"))
         record.update(ok=False, summary=result_obj["error"], decision=None, body="")
-    if not _append_event(events_file, record) and events_file and proposal:
+    try:
+        journaled = _append_event(events_file, record)
+    except OSError:
+        journaled = False
+    if not journaled and events_file and proposal:
         # With no journal the parent cannot recover this denial from the stream.
         from backend.agent.preference_confirmation import deliver
 

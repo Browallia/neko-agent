@@ -425,7 +425,9 @@ def test_p1_04_legacy_dirty_json_and_missing_snapshot(harness):
     continuations.recover()
     assert harness.plan_row(pid)["status"] == "failed"
     asyncio.run(harness.step_subtask())
-    assert harness.row(tid)["status"] == "done"
+    row = harness.row(tid)
+    assert row["status"] == "done"
+    assert "task:upstream_context" in metadata(row)["taint_sources"]
     assert subtasks.execution(tid)["delivery_status"] == "done"
     callback = harness.callbacks(tid)[0]
     with storage.database() as db:

@@ -383,13 +383,17 @@ def test_memory_retry_resumes_same_native_thread_with_web_disabled(home, monkeyp
     assert not seen[1].app_mcp_web and not seen[1].web_mcp
     assert stored_reply(mid) == "收到。"
     chat_events(new_message("继续聊天"))
-    assert [turn.session_id for turn in seen] == ["", "thread-1", "thread-1"]
+    # The retry stays on the same thread with web off. The committed profile
+    # revision invalidates that thread for the next ordinary turn.
+    assert [turn.session_id for turn in seen] == ["", "thread-1", ""]
     assert [turn.web_backend for turn in seen] == [backend, "off", backend]
+    assert storage.get_settings()[key_name] != before_retry[key_name]
     with storage.database() as db:
         counts = telemetry.event_summary(db)
     assert counts["memory_retry"] == counts["memory_verified"] == 1
     assert {event: n for event, n in counts.items() if event.startswith("thread_rebuilt_")} == {
         "thread_rebuilt_cold_start": 1,
+        "thread_rebuilt_static_prefix": 1,
     }
 
 
@@ -559,7 +563,8 @@ def test_hot_session_syncs_budget_pause_and_resolution_update(home, monkeypatch,
     delta = seen[-1].user_text.split("<turn_delta>", 1)[1].split("</turn_delta>", 1)[0]
     assert "【系统通知 · 今日后台任务已暂停】" in delta and "等待确认：1 项子任务" in delta
     with storage.database() as db:
-        assert "system:callback_context" in storage.turn_taint_sources(db, hot)
+        # Host-generated budget notices are not external subtask results.
+        assert "system:callback_context" not in storage.turn_taint_sources(db, hot)
     chat_events(new_message("还在吗？"))
     assert "【系统通知" not in seen[-1].user_text
 
