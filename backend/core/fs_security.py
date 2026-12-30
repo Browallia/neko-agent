@@ -78,6 +78,7 @@ if IS_WINDOWS:
     _FILE_SYNCHRONOUS_IO_NONALERT = 0x20
     _FILE_OPEN_REPARSE_POINT = 0x00200000
     _DELETE = 0x00010000
+    _WRITE_DAC = 0x00040000
     _FileDispositionInfoEx = 21
     _FileRenameInfoEx = 22
     _FILE_RENAME_REPLACE_IF_EXISTS = 0x01
@@ -502,15 +503,20 @@ if IS_WINDOWS:
         finally:
             _kernel32.LocalFree(descriptor)
 
-    def _windows_open_file(path: Path, flags: int, attributes=None) -> int:
+    def _windows_open_file(
+        path: Path, flags: int, attributes=None, *, write_dac: bool = False, share_delete: bool = True,
+    ) -> int:
         access = _GENERIC_READ if not flags & os.O_WRONLY else 0
         if flags & (os.O_RDWR | os.O_WRONLY):
             access |= _GENERIC_WRITE | _FILE_READ_ATTRIBUTES
+        if write_dac:
+            access |= _WRITE_DAC
         disposition = _OPEN_EXISTING
         if flags & os.O_CREAT:
             disposition = _CREATE_NEW if flags & os.O_EXCL else _OPEN_ALWAYS
+        share = _FILE_SHARE_READ_WRITE | (_FILE_SHARE_DELETE if share_delete else 0)
         handle = _kernel32.CreateFileW(
-            str(path), access, _FILE_SHARE_READ_WRITE | _FILE_SHARE_DELETE,
+            str(path), access, share,
             attributes, disposition, _FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
         if handle == _INVALID_HANDLE_VALUE:
@@ -587,9 +593,7 @@ if IS_WINDOWS:
         root: Path, relative: Path, *, writing: bool = False, create_parents: bool = False,
     ) -> int:
         parts = relative.parts
-        if relative.anchor or not parts or any(
-            p in ("", ".", "..") or ":" in p or "\0" in p or p.endswith((" ", ".")) for p in parts
-        ):
+        if any(":" in p or p.endswith((" ", ".")) for p in parts):
             raise ValueError("Invalid relative path")
         # Pin the entire ancestry without FILE_SHARE_DELETE until validation is
         # complete. A directory must not be moved outside the root mid-creation.
@@ -856,8 +860,11 @@ def open_regular_nofollow(
     path: Path,
     flags: int = os.O_RDONLY,
     mode: int = 0o600,
+    *,
+    write_dac: bool = False,
+    share_delete: bool = True,
 ) -> int:
-    """Open a regular file without following symlinks/reparse points."""
+    """Open without following links; optionally request WRITE_DAC or pin the name on Windows."""
     path = Path(path)
     if not IS_WINDOWS:
         open_flags = flags
@@ -869,8 +876,10 @@ def open_regular_nofollow(
 
     if flags & os.O_CREAT and not mode & 0o077:
         with _private_attributes() as attributes:
-            return _retry_sharing(_windows_open_file, path, flags, attributes)
-    return _retry_sharing(_windows_open_file, path, flags)
+            return _retry_sharing(
+                _windows_open_file, path, flags, attributes, write_dac=write_dac, share_delete=share_delete,
+            )
+    return _retry_sharing(_windows_open_file, path, flags, write_dac=write_dac, share_delete=share_delete)
 
 
 @contextmanager
@@ -885,6 +894,8 @@ def open_confined_regular(
     """Open a regular file confined under `root` without following any symlink/junction."""
     root = Path(root)
     relative = Path(relative)
+    if relative.anchor or not relative.parts or any(p in ("", ".", "..") or "\0" in p for p in relative.parts):
+        raise ValueError("Invalid relative path")
     if not IS_WINDOWS:
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         dir_fd = os.open(root, dir_flags)

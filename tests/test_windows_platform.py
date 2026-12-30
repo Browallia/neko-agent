@@ -42,6 +42,66 @@ def test_file_lock_non_blocking_contention_and_release(tmp_path):
     os.close(fd2)
 
 
+def test_windows_lock_uses_private_descriptor_without_reopening_new_file(tmp_path, monkeypatch):
+    path = tmp_path / "test.lock"
+    opened, protected = [], []
+
+    def open_file(path, flags, **options):
+        opened.append((flags, options))
+        return os.open(path, flags, 0o600)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs_security, "IS_WINDOWS", True)
+        patch.setattr(fs_security, "open_regular_nofollow", open_file)
+        patch.setattr(fs_security, "protect_private_fd", protected.append)
+        patch.setattr(fs_security, "verify_private_path", lambda *args, **kwargs: None)
+        first = file_lock.open_exclusive_lock_file(path)
+        os.close(first)
+        os.close(file_lock.open_exclusive_lock_file(path))
+    assert opened == [
+        (os.O_RDWR | os.O_CREAT | os.O_EXCL, {"write_dac": True, "share_delete": False}),
+        (os.O_RDWR | os.O_CREAT | os.O_EXCL, {"write_dac": True, "share_delete": False}),
+        (os.O_RDWR, {"share_delete": False}),
+    ]
+    assert protected == [first]
+
+
+@windows
+def test_file_lock_is_private_at_creation_and_never_reprotects_existing_file(tmp_path, monkeypatch):
+    path = tmp_path / "private.lock"
+    protect_fd = fs_security.protect_private_fd
+    protected = []
+
+    def check_then_protect(fd):
+        # Before SetSecurityInfo, the creation-time DACL must already be protected.
+        fs_security.verify_private_path(path, fd=fd, secret=True, protected=True)
+        protected.append(fd)
+        protect_fd(fd)
+
+    monkeypatch.setattr(fs_security, "protect_private_fd", check_then_protect)
+    fd = file_lock.open_exclusive_lock_file(path)
+    try:
+        with pytest.raises(PermissionError):
+            fs_security.unlink_force(path)
+    finally:
+        os.close(fd)
+    os.close(file_lock.open_exclusive_lock_file(path))
+    assert protected == [fd]
+
+
+@windows
+def test_file_lock_does_not_follow_reparse_point(tmp_path):
+    import _winapi
+
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "lock"
+    _winapi.CreateJunction(str(target), str(link))
+    with pytest.raises((OSError, ValueError)):
+        file_lock.open_exclusive_lock_file(link)
+    assert link.is_dir() and not list(target.iterdir())
+
+
 def test_private_dir_and_file_fail_closed_verification(tmp_path):
     private_dir = fs_security.ensure_private_dir(tmp_path / "runtime")
     fs_security.verify_private_path(private_dir, secret=True, is_dir=True)
@@ -59,6 +119,28 @@ def test_private_dir_and_file_fail_closed_verification(tmp_path):
             fs_security.verify_private_path(unprotected, secret=True, is_dir=False)
         fs_security.protect_private_path(unprotected, is_dir=False)
         fs_security.verify_private_path(unprotected, secret=True, is_dir=False)
+
+
+@pytest.mark.parametrize("kind", ["absolute", "empty", "traversal", "nested_traversal", "nul"])
+@pytest.mark.parametrize("writing", [False, True])
+def test_confined_regular_rejects_invalid_relative_path_before_io(tmp_path, kind, writing):
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"unchanged")
+    relative = {
+        "absolute": outside,
+        "empty": Path("."),
+        "traversal": Path("..", outside.name),
+        "nested_traversal": Path("new", "..", outside.name),
+        "nul": Path("new", "bad\0name"),
+    }[kind]
+    root = tmp_path / "workspace"
+    root.mkdir()
+    with pytest.raises(ValueError, match="Invalid relative path"), fs_security.open_confined_regular(
+        root, relative, writing=writing, create_parents=True,
+    ):
+        pytest.fail("accepted an invalid relative path")
+    assert outside.read_bytes() == b"unchanged"
+    assert not list(root.iterdir())
 
 
 def test_confined_regular_read_create_and_reject_directory_link(tmp_path):

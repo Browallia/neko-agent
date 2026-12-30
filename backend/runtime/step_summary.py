@@ -11,7 +11,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from backend.safety.secret_detector import redact_secrets
 
-MAIN_CHAT_STEP_BUDGET = 3
+MAIN_CHAT_STEP_BUDGET = 6
+
 
 VALID_KINDS = frozenset({
     "thinking",
@@ -599,6 +600,25 @@ def completed_tool_step(step: dict) -> bool:
         step.get("status") in {"done", "failed"}
     )
 
+
+def is_decision_card_tool(name: Any, *, server: Any = None, arguments: Any = None) -> bool:
+    """Recognize direct and routed host MCP calls, not display labels."""
+    from backend.runtime.app_mcp import APP_MCP_NAME
+
+    if not isinstance(name, str) or server not in (None, "", APP_MCP_NAME):
+        return False
+    prefixes = (f"mcp__{APP_MCP_NAME}__", f"mcp_{APP_MCP_NAME}_", f"{APP_MCP_NAME}__", f"{APP_MCP_NAME}-")
+    prefix = next((prefix for prefix in prefixes if name.startswith(prefix)), "")
+    if not prefix and server != APP_MCP_NAME:
+        return False
+    name = name.removeprefix(prefix)
+    if name == "invoke_app_tool" and isinstance(arguments, dict):
+        name = arguments.get("name")
+    return name == "present_options"
+
+
+def counts_for_main_chat_budget(step: dict, meta: dict) -> bool:
+    return not meta.get("decision_card_tool") and completed_tool_step(step)
 
 def format_progress_line(step: dict[str, Any]) -> str:
     """Format a compact single-line progress indicator for task cards and dock."""

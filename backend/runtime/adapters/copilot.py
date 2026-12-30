@@ -53,7 +53,11 @@ from backend.runtime.adapters.process import (
     subtask_env,
     wait_or_cancel,
 )
-from backend.runtime.step_summary import redact_sensitive, summarize_step
+from backend.runtime.step_summary import (
+    is_decision_card_tool,
+    redact_sensitive,
+    summarize_step,
+)
 from backend.safety import policy
 from backend.version import VERSION
 
@@ -162,12 +166,15 @@ def copilot_binary() -> str:
     return shutil.which(raw, path=cli_env().get("PATH")) or ""
 
 
+def check_isolated_home_path(home: Path) -> None:
+    if home.is_relative_to((Path.home() / ".copilot").resolve()):
+        raise RuntimeFailure("COPILOT_HOME 不能直接指向用户默认 ~/.copilot 目录")
+
+
 def ensure_isolated_home(home: Path | None = None) -> Path:
     """Use only Neko's configured home; never import a personal CLI account."""
     target = (home or config.resolve_copilot_home()).resolve()
-    real_user_copilot = (Path.home() / ".copilot").resolve()
-    if target.is_relative_to(real_user_copilot):
-        raise RuntimeFailure("COPILOT_HOME 不能直接指向用户默认 ~/.copilot 目录")
+    check_isolated_home_path(target)
     fs_security.ensure_private_dir(target)
     # --additional-mcp-config augments (never replaces) the user's JSONC configuration.
     # Refuse it rather than modifying a user-managed file or launching unknown servers.
@@ -370,7 +377,10 @@ class _CopilotRpcChannel(JsonRpcChannel):
     ) -> None:
         super().__init__(proc, version=True, **kwargs)
         self._on_server_request = on_server_request
-        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._pending: dict[int, tuple[
+            asyncio.Future[dict[str, Any]], Callable[[], asyncio.Future[bool]] | None,
+        ]] = {}
+        self._injection_ready: asyncio.Future[bool] | None = None
         self.prompt_id: int | None = None
         self._notif_callbacks: list[Callable[[dict[str, Any]], None]] = []
         self._reader_task: asyncio.Task[None] | None = None
@@ -402,14 +412,20 @@ class _CopilotRpcChannel(JsonRpcChannel):
                     self.proc, {**self.version, "id": rid, "result": _permission_cancelled()}
                 )
 
-    async def _dispatch_server_request(self, packet: dict[str, Any], prompt_id: int | None) -> None:
+    async def _dispatch_server_request(
+        self, packet: dict[str, Any], prompt_id: int | None, injection_ready: asyncio.Future[bool] | None,
+    ) -> None:
         permission = packet["method"] == "session/request_permission"
         task = asyncio.current_task()
         if permission and task not in self._permissions:
             return
         response = {**self.version, "id": packet["id"]}
-        if permission and (prompt_id is None or prompt_id != self.prompt_id):
+        ready = injection_ready is None or await asyncio.shield(injection_ready)
+        if permission and (not ready or prompt_id is None or prompt_id != self.prompt_id
+                           or injection_ready is not self._injection_ready):
             response["result"] = _permission_cancelled()
+        elif not ready and packet["method"] == "elicitation/create":
+            response["result"] = {"action": "decline"}
         elif self._on_server_request is not None:
             try:
                 reply = await self._on_server_request(packet)
@@ -426,7 +442,8 @@ class _CopilotRpcChannel(JsonRpcChannel):
                     if task not in self._permissions:
                         return
                     del self._permissions[task]
-                    if prompt_id != self.prompt_id or self._permission_cancelled and self._permission_cancelled():
+                    if (prompt_id != self.prompt_id or injection_ready is not self._injection_ready
+                            or self._permission_cancelled and self._permission_cancelled()):
                         response = {**self.version, "id": packet["id"], "result": _permission_cancelled()}
                 await send_jsonl(self.proc, response)
 
@@ -437,7 +454,9 @@ class _CopilotRpcChannel(JsonRpcChannel):
                 if packet is None:
                     raise RuntimeTransportClosed("Copilot closed the connection")
                 if "method" in packet and "id" in packet:
-                    task = asyncio.create_task(self._dispatch_server_request(packet, self.prompt_id))
+                    task = asyncio.create_task(
+                        self._dispatch_server_request(packet, self.prompt_id, self._injection_ready)
+                    )
                     if packet["method"] == "session/request_permission":
                         self._permissions[task] = packet["id"]
                     self._server_tasks.add(task)
@@ -445,9 +464,13 @@ class _CopilotRpcChannel(JsonRpcChannel):
                 elif "id" in packet and packet["id"] in self._pending:
                     if packet["id"] == self.prompt_id:
                         self.prompt_id = None
-                    fut = self._pending.pop(packet["id"])
+                    fut, on_injected = self._pending[packet["id"]]
                     if not fut.done():
+                        if on_injected is not None and _record(packet.get("result")).get("outcome") == "injected":
+                            # Gate requests after the ACK, even if they arrived in the same read.
+                            self._injection_ready = on_injected()
                         fut.set_result(packet)
+                    self._pending.pop(packet["id"])
                 elif "method" in packet:
                     if self._notif_callbacks:
                         for cb in list(self._notif_callbacks):
@@ -458,7 +481,7 @@ class _CopilotRpcChannel(JsonRpcChannel):
                         self._queued_packets.append(packet)
         except BaseException as exc:
             self._reader_error = exc
-            for fut in list(self._pending.values()):
+            for fut, _ in self._pending.values():
                 if not fut.done():
                     fut.set_exception(exc)
             self._pending.clear()
@@ -471,14 +494,16 @@ class _CopilotRpcChannel(JsonRpcChannel):
         cancel_event: asyncio.Event | None = None,
         on_notification: Callable[[dict[str, Any]], None] | None = None,
         on_sent: Callable[[], None] | None = None,
+        on_injected: Callable[[], asyncio.Future[bool]] | None = None,
     ) -> dict[str, Any]:
         self._ensure_reader()
         self._seq += 1
         seq = self._seq
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending[seq] = fut
+        self._pending[seq] = (fut, on_injected)
         if method == "session/prompt":
+            self._injection_ready = None
             self.prompt_id = seq
         if on_notification is not None:
             self._notif_callbacks.append(on_notification)
@@ -562,6 +587,18 @@ _SENSITIVE_READS = (
 )
 
 
+def _is_sensitive_read(path: Path) -> bool:
+    for pattern in _SENSITIVE_READS:
+        if pattern.endswith("/**"):
+            # Path.match does not give ** recursive semantics. Match the
+            # directory segment(s) on any ancestor instead.
+            if any(parent.match(pattern.removesuffix("/**")) for parent in path.parents):
+                return True
+        elif path.match(pattern):
+            return True
+    return False
+
+
 def _build_acp_argv(
     exe: str,
     turn: RuntimeTurn,
@@ -617,6 +654,7 @@ class _Projection:
         self.usage_totals: dict[str, Any] = {}
         self.assistant_idle = False
         self.session_idle = False
+        self._decision_tools: set[str] = set()
         self._tool_titles: dict[str, str] = {}
 
     def usage_event(self) -> RuntimeEvent | None:
@@ -646,6 +684,7 @@ class _Projection:
         status: str,
         detail: dict[str, Any] | str = "",
         agent_id: str = "",
+        decision_card_tool: bool = False,
     ) -> RuntimeEvent:
         tid = str(tool_id or "copilot-tool")
         safe_title = redact_sensitive(title, self.workdir) if title else ""
@@ -670,6 +709,10 @@ class _Projection:
             payload["subagent_id"] = safe_agent_id
         step = summarize_step(kind, payload, workdir=self.workdir, status=status)
         meta: dict[str, Any] = {"tool_name": resolved_title}
+        if decision_card_tool:
+            self._decision_tools.add(tid)
+        if tid in self._decision_tools:
+            meta["decision_card_tool"] = True
         if safe_agent_id:
             meta["agent_id"] = safe_agent_id
         if resolved_title.startswith(f"{app_mcp.APP_MCP_NAME}"):
@@ -934,8 +977,9 @@ class Connection:
             # An in-flight tool may itself need the host loop to finish.
             await _settle(asyncio.to_thread(self._revoke_mcp))
 
-    def begin_prompt(self) -> None:
-        if not self._turn_active:
+    def begin_prompt(self, *, renew: bool = False) -> None:
+        if not self._turn_active or renew:
+            self._turn_cancel_event.set()
             self._turn_nonce = uuid.uuid4().hex
             self._turn_cancel_event = asyncio.Event()
             self._turn_active = True
@@ -1069,7 +1113,7 @@ class Connection:
                 )
                 if canonical_tool == "read_file":
                     path = policy._normalize_path(eval_input["path"], self.cwd)
-                    if path is None or any(path.match(pattern) for pattern in _SENSITIVE_READS):
+                    if path is None or _is_sensitive_read(path):
                         return deny
                 if decision.level in ("L1", "L2"):
                     broker = get_approval_broker()
@@ -1244,6 +1288,7 @@ class Connection:
         cancel: asyncio.Event | None = None,
         *,
         on_sent: Callable[[], None] | None = None,
+        on_injected: Callable[[], asyncio.Future[bool]] | None = None,
     ) -> dict[str, Any]:
         """Send native `_session/steering` on an active Copilot turn without killing the process."""
         if self.channel is None or not self.session:
@@ -1253,6 +1298,7 @@ class Connection:
             {"sessionId": self.session, "prompt": prompt_blocks},
             cancel_event=cancel,
             on_sent=on_sent,
+            on_injected=on_injected,
         )
 
     async def interrupt(self, task: asyncio.Task[Any]) -> bool:
@@ -1294,6 +1340,7 @@ class MainConnection:
         self.lock = asyncio.Lock()
         self.current: Connection | None = None
         self.expiry: asyncio.Task[None] | None = None
+        self.retire_tasks: set[asyncio.Task[None]] = set()
 
     async def close(self) -> None:
         expiry, self.expiry = self.expiry, None
@@ -1412,16 +1459,24 @@ def retire_main_session() -> None:
         async with pool.lock:
             await pool.close()
 
+    def schedule() -> None:
+        if _main_connection is pool:
+            task = asyncio.create_task(retire(), context=Context())
+            pool.retire_tasks.add(task)
+            task.add_done_callback(pool.retire_tasks.discard)
+
     with suppress(RuntimeError):
-        loop.call_soon_threadsafe(lambda: asyncio.create_task(retire()))
+        loop.call_soon_threadsafe(schedule)
 
 
 async def shutdown() -> None:
     global _main_loop, _main_connection
-    if _main_connection is not None:
-        async with _main_connection.lock:
-            await _main_connection.close()
+    pool = _main_connection
     _main_loop = _main_connection = None
+    if pool is not None:
+        async with pool.lock:
+            await pool.close()
+        await asyncio.gather(*pool.retire_tasks, return_exceptions=True)
 
 
 @asynccontextmanager
@@ -1533,12 +1588,18 @@ def _translate_notification(
         )
         raw_input = update.get("rawInput") if kind == "tool_call" else None
         detail: dict[str, Any] | str = raw_input if isinstance(raw_input, dict) else ""
+        tool_name, arguments, is_app_mcp = _canonicalize_acp_tool_call(
+            update, app_mcp_enabled=True, request_meta=params.get("_meta"),
+        ) if kind == "tool_call" else (None, None, False)
         return projection.tool(
             update.get("toolCallId"),
             _text(update.get("title")),
             status=status,
             detail=detail,
             agent_id=agent_id,
+            decision_card_tool=is_app_mcp and is_decision_card_tool(
+                tool_name, server=app_mcp.APP_MCP_NAME, arguments=arguments,
+            ),
         )
 
     if kind == "usage_update":
@@ -1626,11 +1687,20 @@ class _Inbox:
         self.deferred_prompts.append(delivery)
         return delivery
 
-    async def started(self, delivery: _Delivery, current: Connection) -> RuntimeEvent:
+    async def started(
+        self, delivery: _Delivery, current: Connection, *,
+        injection_ready: asyncio.Future[bool] | None = None, previous_text: str = "",
+    ) -> RuntimeEvent:
         if delivery.message is not None:
-            self.deferred_prompts.remove(delivery)
             assert self.control is not None
             msg = delivery.message
+            if injection_ready is not None:
+                # The worker grant stays bound to its subtask, not the inbox row.
+                # Renew the approval lifetime without cancelling the live ACP prompt.
+                current.begin_prompt(renew=True)
+                injection_ready.set_result(True)
+                await self.complete(previous_text, "done")
+            self.deferred_prompts.remove(delivery)
             self.message_id, self.running = msg.id, True
             if self.control.on_message_started:
                 await self.control.on_message_started(msg)
@@ -1640,6 +1710,9 @@ class _Inbox:
         self.midloop.commit_claimed(ids)
         self.deferred_prompts.remove(delivery)
         await current.rebind_steer(self.midloop.reply_id(), delivery.blocks[0].get("text", ""))
+        if injection_ready is not None:
+            current.begin_prompt(renew=True)
+            injection_ready.set_result(True)
         return RuntimeEvent("steered", ids)
 
     async def complete(self, text: str, status: str) -> None:
@@ -1737,14 +1810,28 @@ async def _run_prompt_with_steering(
         if delivery is not None:
             delivery.sent()
 
+    injection_ready: asyncio.Future[bool] | None = None
+    accepting_injection = True
+
     async def steer() -> None:
         nonlocal interrupted
         item = await inbox.reserve(current)
         if not item or task.done() or current._is_cancelled() or item.message and item.message.mode != "steer":
             return
         if current.steering_supported:
+            def on_injected() -> asyncio.Future[bool]:
+                nonlocal injection_ready
+                ready = loop.create_future()
+                if not accepting_injection:
+                    ready.set_result(False)
+                else:
+                    injection_ready = ready
+                    frames.append(("injected", (item, ready)))
+                    changed.set()
+                return ready
+
             try:
-                result = await current.steer_in_place(item.blocks, on_sent=item.sent)
+                result = await current.steer_in_place(item.blocks, on_sent=item.sent, on_injected=on_injected)
             except JsonRpcError as exc:
                 if exc.code in _PRE_EXECUTION_REJECTIONS:
                     item.unconfirmed = False
@@ -1753,11 +1840,9 @@ async def _run_prompt_with_steering(
                 current.steering_supported = False
             else:
                 outcome = _text(result.get("outcome"))
-                if outcome == "injected":
-                    frames.append(("injected", item))
-                elif outcome == "promptRequired":
+                if outcome == "promptRequired":
                     item.unconfirmed = False
-                else:
+                elif outcome != "injected":
                     raise CopilotIndeterminateTurn("chat.unconfirmed_turn")
                 return
         if not task.done():
@@ -1849,6 +1934,9 @@ async def _run_prompt_with_steering(
         current.broken = True
         raise
     finally:
+        accepting_injection = False
+        if injection_ready is not None and not injection_ready.done():
+            injection_ready.set_result(False)
         await current.end_prompt()
         tasks = [task, *guards]
         if steering:
@@ -1942,12 +2030,12 @@ async def _stream_prompts(
                         event = _translate_notification(payload, current.session, projection)
                         if event is not None:
                             yield event
-                    elif kind in ("injected", "started"):
-                        if kind == "injected":
-                            await current.end_prompt()
-                            await inbox.complete("".join(projection.chunks), "done")
-                            projection.chunks.clear()
-                            current.begin_prompt()
+                    elif kind == "injected":
+                        injected, ready = payload
+                        previous_text = "".join(projection.chunks)
+                        projection.chunks.clear()
+                        yield await inbox.started(injected, current, injection_ready=ready, previous_text=previous_text)
+                    elif kind == "started":
                         yield await inbox.started(payload, current)
                     else:
                         interrupted, result = kind == "interrupted", payload
@@ -1960,7 +2048,9 @@ async def _stream_prompts(
                 yield usage
             await inbox.complete(turn_text, "cancelled" if cancelled else "failed" if failed else "done")
             if projection.usage_totals:
-                copilot_catalog.record_usage_sample({**projection.usage_totals, "model": turn.model})
+                await asyncio.to_thread(
+                    copilot_catalog.record_usage_sample, {**projection.usage_totals, "model": turn.model}
+                )
             if cancelled or cancel and cancel.is_set():
                 raise asyncio.CancelledError
             if reason == "max_tokens":
@@ -2063,6 +2153,8 @@ class CopilotAcpAdapter:
             raise
         except JsonRpcError as exc:
             raise CopilotFailure(_rpc_error_key(exc.code)) from None
+        except RuntimeIdleTimeout:
+            raise CopilotIdleTimeout("chat.timeout") from None
         except TimeoutError:
             raise CopilotFailure("chat.timeout") from None
         except (RuntimeFailure, OSError, ValueError):

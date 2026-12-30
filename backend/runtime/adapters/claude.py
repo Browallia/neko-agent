@@ -32,7 +32,7 @@ from backend.runtime.adapters.process import (
 )
 from backend.runtime.app_mcp import APP_MCP_NAME, app_mcp_server
 from backend.runtime.development import environment
-from backend.runtime.step_summary import summarize_step
+from backend.runtime.step_summary import is_decision_card_tool, summarize_step
 from backend.runtime.web_cli import MCP_NAME, mcp_server
 from backend.runtime.web_routing import (
     NativeCapability,
@@ -606,7 +606,10 @@ class ClaudeBareAdapter:
                                         duration_ms=dur_ms,
                                     )
                                     builtin_web = _builtin_web_tool(info["name"])
-                                    yield RuntimeEvent("step", step, {"builtin_web": builtin_web})
+                                    meta = {"builtin_web": builtin_web}
+                                    if is_decision_card_tool(info["name"], arguments=info.get("input")):
+                                        meta["decision_card_tool"] = True
+                                    yield RuntimeEvent("step", step, meta)
                                     # In hybrid, an individual failure leaves the model free to
                                     # use the built-in tools in this turn. Turn-level rejection
                                     # is handled by the result frame.

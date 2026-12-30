@@ -1,6 +1,7 @@
 """Provider diagnostics and short-lived sign-in sessions. Never expose CLI output."""
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -170,14 +171,41 @@ def _copilot_login_command(exe: str, home: Path) -> str:
 
 
 def _copilot_account_key(exe: str, home: Path) -> tuple:
-    # Also notice a terminal login/logout without reading any credentials.
+    # Copilot also writes ordinary preferences during session startup. Track
+    # account changes without invalidating an attestation on those writes.
     try:
-        modified = (home / "config.json").stat().st_mtime_ns
-    except OSError:
-        modified = None
-    # Environment authentication can change without touching config.json. Do not cache the tokens.
-    auth_environment = hash(tuple(os.getenv(name) for name in copilot_adapter._AUTH_ENV_KEYS))
-    return exe, home, modified, auth_environment
+        copilot_adapter.check_isolated_home_path(home)
+        auth = _copilot_config_auth(home)
+        auth_environment = [os.getenv(name) for name in copilot_adapter._AUTH_ENV_KEYS]
+        fingerprint = hashlib.sha256(json.dumps((auth, auth_environment), sort_keys=True).encode()).digest()
+    except (OSError, ValueError, RuntimeError):
+        fingerprint = None
+    return exe, home, fingerprint
+
+
+def _copilot_config_auth(home: Path) -> dict:
+    try:
+        with fs_security.open_confined_regular(home, Path("config.json")) as handle:
+            fd = handle.fileno()
+            info = os.fstat(fd)
+            if info.st_nlink != 1 or not fs_security.is_owned_by_current_user(info=info, fd=fd):
+                raise ValueError("Untrusted Copilot config")
+            config_bytes = handle.read(1024 * 1024 + 1)
+        if len(config_bytes) > 1024 * 1024:
+            raise ValueError("Copilot config too large")
+        settings = json.loads(config_bytes)
+        if not isinstance(settings, dict):
+            raise ValueError("Invalid Copilot config")
+    except FileNotFoundError:
+        return {}
+    return {
+        key: value for key, value in settings.items()
+        if key.lower().replace("_", "") in {
+            "loggedinusers", "lastloggedinuser", "token", "oauthtoken", "githubtoken",
+            # Changes that can make the isolated home unsafe also revoke readiness.
+            "installedplugins", "enabledplugins", "plugins", "hooks", "permissions",
+        }
+    }
 
 
 async def _invalidate_copilot_probe() -> None:
@@ -205,8 +233,8 @@ async def _probe_copilot(exe: str, home: Path, budget_sec: float = 25.0) -> dict
         status.update(status="unavailable", notice="未能完成检测，请稍后重试")
     if _copilot_probe_task is asyncio.current_task():
         key = _copilot_account_key(exe, home)
-        if _copilot_probe_key != key:
-            # Account changed during the probe; do not attest the new identity.
+        if _copilot_probe_key != key or (key[-1] is None and status["status"] == "ready"):
+            # Never attest a changed account or one whose config could not be read.
             return {**status, "status": "unavailable"}
         _copilot_probe_until = time.monotonic() + _COPILOT_PROBE_TTL
         _copilot_last_check = (key, status["status"], _copilot_probe_until + _COPILOT_PROBE_TTL)

@@ -2028,6 +2028,30 @@ def test_plugin_install_rejects_invalid_gzip(install_index, content, cause):
     assert response.json()["detail"] == "无效的 tar.gz 插件包"
 
 
+@pytest.mark.parametrize("name", [
+    "C:note.txt", "C:/note.txt", "pkg/report.txt:stream", "pkg/AUX.txt",
+    "pkg/LpT1/docs.txt", "pkg/COM¹.txt", "pkg/conin$", "pkg/NUL .txt",
+    "pkg/notes.", "pkg/dir /notes.txt",
+])
+def test_archive_rejects_windows_unsafe_components_on_all_platforms(name):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as archive_file:
+        archive_file.addfile(tarfile.TarInfo(name))
+    with pytest.raises(installer.SourceError, match="无效路径"):
+        installer.archive_files(data.getvalue())
+
+
+def test_stage_rejects_files_outside_destination(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    escaped = tmp_path / "escape.txt"
+    # Exercise stage's containment check separately from the package parser.
+    monkeypatch.setattr(installer, "pick_package", lambda *_: (EXTERNAL, {str(escaped): b"x"}))
+    with pytest.raises(installer.SourceError, match="位于安装目录内"):
+        installer.stage(tmp_path, "local", str(source), EXTERNAL)
+    assert not escaped.exists()
+
+
 def test_installer_rejects_archive_escape_links_and_private_dns(tmp_path, monkeypatch):
     source = external_source(tmp_path / "source")
     for name, member_type in [

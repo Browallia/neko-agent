@@ -26,7 +26,11 @@ from backend.runtime.adapters.process import (
     wait_or_cancel,
 )
 from backend.runtime.development import environment
-from backend.runtime.step_summary import redact_sensitive, summarize_step
+from backend.runtime.step_summary import (
+    is_decision_card_tool,
+    redact_sensitive,
+    summarize_step,
+)
 from backend.runtime.web_routing import (
     NativeCapability,
     NativeSearchFailure,
@@ -482,7 +486,10 @@ class AgyAdapter:
                                 )
                                 if step_key != last_step:
                                     last_step = step_key
-                                    yield RuntimeEvent("step", step_obj)
+                                    meta = {}
+                                    if is_decision_card_tool(tool_name, arguments=item_payload["input"]):
+                                        meta["decision_card_tool"] = True
+                                    yield RuntimeEvent("step", step_obj, meta)
                                 if skind == "web" and st == "failed" and turn.web_backend == "native":
                                     raise NativeSearchFailure("AGY 原生搜索失败")
                             else:
