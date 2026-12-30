@@ -49,7 +49,7 @@ family = f"neko-plugin-family-{slug}"
     write(repo, "backend/test_example.py", 'plugin = "neko-plugin-other-fixture"')
     write(repo, "backend/docs/example.py", 'plugin = "neko-plugin-docs"')
     write(repo, "backend/README.md", 'plugin = "neko-plugin-docs"')
-    assert list(check_guardrails.check_plugin_ids(repo)) == []
+    assert list(check_guardrails.check_backend(repo)) == []
 
 
 def test_plugin_ids_reject_code_literals_and_reuse_of_legacy_id(repo):
@@ -61,7 +61,7 @@ def test_plugin_ids_reject_code_literals_and_reuse_of_legacy_id(repo):
         'legacy = "neko-plugin-custom-providers"\n'
         'route_with_param = f"/api/plugins/neko-plugin-calendar/{action}"\n',
     )
-    assert list(check_guardrails.check_plugin_ids(repo)) == [
+    assert list(check_guardrails.check_backend(repo)) == [
         f"backend/example.py:{line}: hardcoded external plugin ID {plugin_id!r}"
         for line, plugin_id in enumerate(
             ("neko-plugin-weather", "neko-plugin-music", "neko-plugin-abc",
@@ -69,6 +69,102 @@ def test_plugin_ids_reject_code_literals_and_reuse_of_legacy_id(repo):
             start=1,
         )
     ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "backend/runtime/aux_llm.py",
+        "backend/runtime/runners.py",
+        "backend/plugins/new/session.py",
+        "backend/agent/runtime_chat.py",
+    ],
+)
+def test_cli_rejects_literal_main_session_outside_main_entrypoint(repo, monkeypatch, capsys, name):
+    write(repo, name, "turn = RuntimeTurn(\n    messages=[],\n    main_session=True,\n)\n")
+    check_guardrails.git(repo, "add", "--", name)
+    monkeypatch.setattr("sys.argv", ["check_guardrails.py"])
+    assert check_guardrails.main() == 1
+    assert capsys.readouterr().err == f"{name}:3: non-main RuntimeTurn must not set main_session=True\n"
+
+
+def test_non_main_guard_allows_only_the_exact_main_entrypoint(repo, monkeypatch, capsys):
+    source = "turn = RuntimeTurn(messages=[], main_session=True)\n"
+    write(repo, "backend/agent/cli_chat.py", source)
+    monkeypatch.setattr("sys.argv", ["check_guardrails.py"])
+    assert check_guardrails.main() == 0
+    assert not capsys.readouterr().err
+
+    name = "backend/agent/cli_chat_split.py"
+    write(repo, name, source)
+    assert check_guardrails.main() == 1
+    assert capsys.readouterr().err == f"{name}:1: non-main RuntimeTurn must not set main_session=True\n"
+
+
+def test_main_entrypoint_still_checks_plugin_ids(repo):
+    name = "backend/agent/cli_chat.py"
+    write(repo, name, 'plugin = "neko-plugin-weather"\n')
+    assert list(check_guardrails.check_backend(repo)) == [
+        f"{name}:1: hardcoded external plugin ID 'neko-plugin-weather'"
+    ]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "sdk.RuntimeTurn(messages=[], main_session=True)",
+        "replace(turn, main_session=True)",
+        "dataclasses.replace(turn, main_session=True)",
+        'RuntimeTurn(messages=[], **{"main_session": True})',
+        'sdk.RuntimeTurn(messages=[], **{"main_session": False, **{"main_session": True}})',
+        'replace(turn, **{**options, "main_session": True})',
+    ],
+)
+def test_non_main_guard_rejects_explicit_opt_ins(repo, monkeypatch, capsys, source):
+    name = "backend/runtime/runners.py"
+    write(repo, name, source)
+    monkeypatch.setattr("sys.argv", ["check_guardrails.py"])
+    assert check_guardrails.main() == 1
+    assert capsys.readouterr().err == f"{name}:1: non-main RuntimeTurn must not set main_session=True\n"
+
+
+def test_non_main_guard_ignores_non_opt_ins_and_non_production_files(repo, monkeypatch):
+    violation = "turn = RuntimeTurn(messages=[], main_session=True)\n"
+    write(repo, "backend/tests/helper.py", violation)
+    write(repo, "backend/plugins/test_turns.py", violation)
+    write(repo, "backend/docs/turns.py", violation)
+    write(repo, "backend/plugins/session.py", '''# RuntimeTurn(messages=[], main_session=True)
+example = "RuntimeTurn(messages=[], main_session=True)"
+other = other_call(main_session=True)
+other = other_call(**{"main_session": True})
+other = helper.replace(turn, main_session=True)
+turn = RuntimeTurn(messages=[])
+turn = sdk.RuntimeTurn(messages=[], main_session=False)
+turn = replace(turn, main_session=mode)
+turn = RuntimeTurn(messages=[], main_session=1)
+turn = RuntimeTurn(messages=[], **options)
+turn = RuntimeTurn(messages=[], **{"other": True})
+turn = RuntimeTurn(messages=[], **{"main_session": "True"})
+turn = RuntimeTurn(messages=[], **{"main_session": True, "main_session": False})
+turn = RuntimeTurn(messages=[], **{"main_session": True, **{"main_session": False}})
+turn = RuntimeTurn(messages=[], **{"main_session": True, **options})
+turn = RuntimeTurn(messages=[], **{"main_session": True, key: False})
+''')
+    monkeypatch.setattr("sys.argv", ["check_guardrails.py"])
+    assert check_guardrails.main() == 0
+
+
+def test_cli_base_ref_still_checks_new_backend_modules(repo, monkeypatch, capsys):
+    source = 'turn = sdk.RuntimeTurn(messages=[], **{"main_session": True})\n'
+    write(repo, "backend/agent/cli_chat.py", source)
+    monkeypatch.setattr("sys.argv", ["check_guardrails.py", "--base-ref", "main"])
+    assert check_guardrails.main() == 0
+    assert not capsys.readouterr().err
+
+    name = "backend/plugins/session.py"
+    write(repo, name, source)
+    assert check_guardrails.main() == 1
+    assert capsys.readouterr().err == f"{name}:1: non-main RuntimeTurn must not set main_session=True\n"
 
 
 @pytest.mark.parametrize(
