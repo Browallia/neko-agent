@@ -3704,7 +3704,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           ) : (
                             <>
                               {isStreaming ? (
-                                <CatThinking liveStatus={liveStatus} since={t.created_at} theme={pluginAppearance.current?.thinking}
+                                <CatThinking liveStatus={liveStatus} theme={pluginAppearance.current?.thinking}
                                   stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
                                   {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                 </CatThinking>

@@ -126,7 +126,6 @@ export default {
   "钻进纸箱翻翻看…": "Peeking inside the box…",
   "正在把零散线索拼起来…": "Piecing the clues together…",
   "在百宝箱里翻找答案…": "Digging for answers…",
-  "本轮已用时间": "Time elapsed",
   "{0} {1}技术步骤": "{0} · {1} steps",
   "停止回复": "Stop reply",
   "正在停止…": "Stopping…",

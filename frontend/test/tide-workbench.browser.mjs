@@ -137,14 +137,26 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       await page.locator(".composer textarea[aria-label=消息]").fill("补充要求");
       assert.equal(await page.locator(".composer button.send").count(), 1);
       assert.equal(await page.locator(".composer .stop-reply-btn").count(), 0);
-      const stop = page.locator("#turn3 .cat-thinking").getByRole("button", { name: "停止回复" });
+      const thinking = page.locator("#turn3 .cat-thinking");
+      const stop = thinking.getByRole("button", { name: "停止回复" });
+      const face = stop.locator(".cat-thinking__stop-face");
+      assert.doesNotMatch(await thinking.textContent(), /\b\d{2}:\d{2}\b/);
       assert.equal(await stop.textContent(), "");
-      assert.deepEqual(await stop.evaluate(el => [el.offsetWidth, el.offsetHeight]), [26, 26]);
+      assert.equal(await stop.getAttribute("title"), "停止回复");
+      const targetSize = phone ? 44 : 24;
+      assert.deepEqual(await stop.evaluate(el => [el.offsetWidth, el.offsetHeight]), [targetSize, targetSize]);
+      assert.deepEqual(await face.evaluate(el => [el.offsetWidth, el.offsetHeight]), [24, 24]);
       await page.locator(".cat-thinking__toggle").focus();
       await page.keyboard.press("Tab");
-      assert.ok(await stop.evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineWidth === "2px"));
+      assert.ok(await stop.evaluate(el => el.matches(":focus-visible")));
+      assert.equal(await face.evaluate(el => getComputedStyle(el).outlineWidth), "2px");
       const cancel = page.waitForRequest("**/api/chat/3/cancel");
-      await page.locator(".stop-reply-btn").click();
+      if (phone) {
+        // Exercise the transparent hit area outside the visible circle.
+        await thinking.locator(".stop-reply-btn").click({ position: { x: 4, y: 22 } });
+      } else {
+        await page.keyboard.press("Enter");
+      }
       assert.equal((await cancel).method(), "POST");
       assert.equal(await page.locator(".composer textarea[aria-label=消息]").inputValue(), "补充要求");
       await page.locator(".cc-trigger").click();

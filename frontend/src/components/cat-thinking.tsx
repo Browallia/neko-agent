@@ -1,7 +1,7 @@
 import { tr } from "../i18n/index.ts";
 import type { ThinkingTheme } from "../lib/theme-runtime";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { ChevronDown, Loader2, Square } from "lucide-react";
+import { ChevronDown, Loader2 } from "lucide-react";
 import "./cat-thinking.css";
 
 const scenes = [
@@ -91,22 +91,8 @@ function pickScene(groupRoll: number, lineRoll: number, previous: Scene) {
   return { scene, line: scene.lines[Math.floor(lineRoll * scene.lines.length)] };
 }
 
-function TurnElapsed({ since }: { since: string }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const seconds = Math.floor((now - Date.parse(since)) / 1000);
-  if (!Number.isFinite(seconds) || seconds < 0) return null;
-  const minutes = String(Math.floor(seconds / 60)).padStart(2, "0");
-  return <span className="cat-thinking__elapsed" aria-hidden="true" title={tr("本轮已用时间")}>
-    {minutes}:{String(seconds % 60).padStart(2, "0")}
-  </span>;
-}
-
-export function CatThinking({ liveStatus, since, children, stop, stopping, theme }: {
-  liveStatus?: string; since?: string; children?: ReactNode; stop?: () => void; stopping?: boolean; theme?: ThinkingTheme;
+export function CatThinking({ liveStatus, children, stop, stopping, theme }: {
+  liveStatus?: string; children?: ReactNode; stop?: () => void; stopping?: boolean; theme?: ThinkingTheme;
 }) {
   const [{ scene, line, roll = 0 }, setCurrent] = useState<{ scene: Scene; line: Scene["lines"][number]; roll?: number }>({
     scene: scenes[0], line: scenes[0].lines[2],
@@ -163,13 +149,16 @@ export function CatThinking({ liveStatus, since, children, stop, stopping, theme
       ) : (
         <div className="cat-thinking__row">{caption}</div>
       )}
-      <div className="cat-thinking__actions">
-        {since && <TurnElapsed since={since} />}
-        {stop && <button type="button" className="stop-reply-btn" aria-label={tr("停止回复")}
-          title={stopping ? tr("正在停止…") : tr("停止回复")} aria-busy={stopping} disabled={stopping} onClick={stop}>
-          {stopping ? <Loader2 className="spin" aria-hidden="true" /> : <Square fill="currentColor" aria-hidden="true" />}
-        </button>}
-      </div>
+      {stop && <button type="button" className="stop-reply-btn" aria-label={tr("停止回复")}
+        title={stopping ? tr("正在停止…") : tr("停止回复")} aria-busy={stopping} disabled={stopping} onClick={stop}>
+        <span className="cat-thinking__stop-face" aria-hidden="true">
+          {stopping ? <Loader2 className="spin" /> : (
+            <svg width="9" height="9" viewBox="0 0 9 9" fill="currentColor">
+              <rect width="9" height="9" rx="1.5" />
+            </svg>
+          )}
+        </span>
+      </button>}
       {hasStatus && (
         <div className="tide-fold" inert={!expanded} id={detailId}>
           <div><div className="cat-thinking__detail">
