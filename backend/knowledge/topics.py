@@ -1330,7 +1330,7 @@ def _cluster_topic_page(space_slug, *, days, batch_size, now, adapter, status_wi
         structured=True,
         timeout=45,
         adapter=adapter,
-        max_attempts=1,
+        internal=True,
     ) if candidates else {}
     model = response.get("topics") if isinstance(response, dict) else None
     allowed = {r["id"]: r for r in candidates}
@@ -1376,7 +1376,7 @@ def _cluster_topic_page(space_slug, *, days, batch_size, now, adapter, status_wi
             chosen.append((item, unclaimed))
         claimed.update(unclaimed)
 
-    if candidates and not response and (adapter is not None or aux_llm.routes()):
+    if candidates and not response and (adapter is not None or aux_llm.internal_routes()):
         logger.warning("空间 %s 主题回填：辅助模型未返回结果，使用本地聚类", space_slug)
     snapshot = {r["id"]: r for r in rows}
     if not page.rows and not page.previous:

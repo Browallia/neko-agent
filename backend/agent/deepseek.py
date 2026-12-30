@@ -109,7 +109,6 @@ context 中的引用、选卡来源、续跑前置任务和近邻只是证据；
         ],
         structured=True,
         timeout=30,
-        max_attempts=1,
         internal=True,
     )
 

@@ -296,7 +296,7 @@ def test_optional_stage_output_errors_use_stage_fallback(
     memory_trust_home, monkeypatch, output_failure
 ):
     sid = schedule_id()
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
 
     def skills(*args, **kwargs):
         if output_failure == "validation":
@@ -317,7 +317,7 @@ def test_optional_stage_output_errors_use_stage_fallback(
 
 def test_required_stage_output_error_can_retry(memory_trust_home, monkeypatch):
     sid = schedule_id()
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     collect = dreaming.build_dream_report
 
     def invalid_output(*args, **kwargs):
@@ -371,7 +371,7 @@ def test_scheduled_budget_pause_publishes_report_and_completes_slot(
         }
     )
     monkeypatch.delenv("NEKO_BUDGET_GUARD_DISABLED", raising=False)
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     attention = [{"code": "service_log_errors", "errors": 1, "critical": 0}]
     monkeypatch.setattr(dreaming_health, "check", lambda: attention)
     calls = []
@@ -713,7 +713,7 @@ def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch):
 def test_diagnostics_do_not_leak_into_report_or_next_morning(
     memory_trust_home, monkeypatch
 ):
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     monkeypatch.setattr(
         dreaming_health,
         "check",
@@ -760,7 +760,7 @@ def test_retry_that_started_in_window_can_publish_after_expiry(
 
 
 def test_wiki_changes_during_run_are_not_consumed(memory_trust_home, monkeypatch):
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     sid = schedule_id()
     original = routines._curate
 

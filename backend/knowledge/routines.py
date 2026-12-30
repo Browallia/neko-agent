@@ -803,7 +803,7 @@ def _incremental_topics(now):
         last = topics.activity_instant(topic_backfill.setting(db, key))
         if last is not None and now - last < timedelta(hours=2):
             return
-    if not aux_llm.routes():
+    if not aux_llm.internal_routes():
         return
     with events.activity("topic_backfill", start_work=True) as admitted:
         if not admitted:
@@ -826,12 +826,14 @@ def _incremental_topics(now):
                 start = order.index(last_kind) + 1 if last_kind in order else 0
                 selected = next(kind for kind in order[start:] + order[:start] if kind in kinds)
                 topic_backfill.save_setting(db, f"{lane}:last-kind", selected)
-            if selected == "domain":
-                dreaming.reclassify_unassigned_turns(now=now, days=1, limit=12, lane=lane)
-            elif selected == "topic":
-                dreaming.cluster_all_spaces(now=now, days=1, max_batches=1, lane=lane)
-            else:
+            if selected == "merged":
                 topics._backfill_merged_turns(now=now, days=1, batch_size=25, max_batches=1, lane=lane)
+            else:
+                with budget_guard.dreaming_run():
+                    if selected == "domain":
+                        dreaming.reclassify_unassigned_turns(now=now, days=1, limit=12, lane=lane)
+                    else:
+                        dreaming.cluster_all_spaces(now=now, days=1, max_batches=1, lane=lane)
 
 
 _maintenance_lock = threading.Lock()

@@ -196,3 +196,116 @@ def test_codex_auxiliary_disables_inherited_tools(monkeypatch, tmp_path):
     assert asyncio.run(adapter._prepare_thread(
         Rpc(), turn, str(tmp_path), False, False, "", "", False, False, None, False, {},
     )) == ("disposable", False, False)
+
+
+@pytest.mark.parametrize("error", ["closed", "exit", "spawn", "used"])
+def test_cli_startup_fallback_and_cooldown(memory_trust_home, monkeypatch, error):
+    from backend.runtime import budget_guard
+    from backend.runtime.adapters import RuntimeEvent
+    from backend.runtime.adapters.process import RuntimeTransportClosed
+
+    now = [100]
+    seen = []
+    enabled = [False]
+
+    class CLI:
+        supports_auxiliary_cli = True
+
+        def __init__(self, name):
+            self.name = name
+
+        async def stream(self, turn, cancel):
+            assert turn.isolated_auxiliary and turn.sandbox == "read-only" and not turn.allow_native_tools
+            seen.append(self.name)
+            if self.name == "first" and not enabled[0]:
+                if error == "spawn":
+                    raise FileNotFoundError("missing test executable")
+                if error == "exit":
+                    yield RuntimeEvent("meta", {"exit_code": 1})
+                    return
+                if error == "used":
+                    yield RuntimeEvent("usage", 7, {"input_tokens": 7, "output_tokens": 0})
+                raise RuntimeTransportClosed("closed test pipe")
+            yield RuntimeEvent("delta", json.dumps({"route": self.name}))
+
+    fake = {name: CLI(name) for name in ("first", "second")}
+    monkeypatch.setattr(aux_llm.adapters, "get_adapter", fake.get)
+    monkeypatch.setattr(aux_llm, "internal_routes", lambda: [(name, "m") for name in fake])
+    monkeypatch.setattr(aux_llm, "monotonic", lambda: now[0])
+    monkeypatch.setattr(aux_llm, "_cli_retry_at", {})
+    monkeypatch.setenv("NEKO_BUDGET_GUARD_DISABLED", "0")
+    monkeypatch.setattr(budget_guard, "check", lambda *a, **kw: None)
+    reservations, settled = [], []
+    monkeypatch.setattr(budget_guard, "record", lambda *a, **kw: reservations.append(a[2]))
+    monkeypatch.setattr(budget_guard, "settle_call", lambda _r, tokens, _text, **kw: settled.append(tokens))
+    with budget_guard.dreaming_run():
+        assert aux_llm.complete([], structured=True, internal=True) == (
+            {} if error == "used" else {"route": "second"}
+        )
+        enabled[0] = True
+        # A cooled route doesn't consume the attempt or budget slots of the next route.
+        assert aux_llm.complete([], structured=True, internal=True, max_attempts=1) == {
+            "route": "first" if error == "used" else "second"
+        }
+        now[0] += 31
+        assert aux_llm.complete([], structured=True, internal=True) == {"route": "first"}
+    assert seen == reservations == (
+        ["first", "first", "first"] if error == "used" else ["first", "second", "second", "first"]
+    )
+    if error == "used":
+        assert settled[0] == 7
+
+
+def test_cli_only_dreaming_uses_internal_routes_without_sending_private_profile(memory_trust_home, monkeypatch):
+    from datetime import datetime
+
+    from backend.knowledge import dreaming, topics
+    from backend.runtime import budget_guard
+
+    now = datetime.now().astimezone()
+    monkeypatch.setattr(aux_llm.runners, "http_routes", dict)
+    monkeypatch.setattr(aux_llm.runners, "_builtin_routes", lambda: {"codex": ["m"]})
+    monkeypatch.setattr(preferences, "read", lambda: "main: codex")
+    monkeypatch.setenv("NEKO_BUDGET_GUARD_DISABLED", "0")
+    storage.set_settings({"include_profile_in_cloud": "false"})
+    storage.write_behavior("- Follow rule A\n- Follow rule B\n")
+    storage.write_profile("- Private detail A\n- Private detail B\n")
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived) VALUES(?,?,?,0)",
+            ("Compare our cache layouts", "Use two tiers.", now.isoformat()),
+        ).lastrowid
+        wiki.compile_to_wiki(db, space_slug="work", title="Cache layout", content="Use two tiers.", source="turn")
+
+    seen = []
+
+    async def collect(adapter, turn, **kwargs):
+        assert adapter.name == "codex" and turn.isolated_auxiliary and turn.workdir
+        assert turn.sandbox == "read-only" and not turn.allow_native_tools and not turn.app_mcp_context
+        messages = json.loads(turn.user_text.split("\n", 1)[1])
+        data = json.loads(messages[-1]["content"])
+        if "turns" in data:
+            seen.append("domain")
+            result = {"assignments": [{"id": mid, "domain": "work", "confidence": "high"}]}
+        elif "messages" in data:
+            seen.append("topic")
+            result = {"topics": [{"title": "Cache layout", "message_ids": [mid]}]}
+        elif "editable_pages" in data:
+            seen.append("wiki")
+            result = {"keep": []}
+        else:
+            seen.append("preferences")
+            assert data["memory"] == {"1": "Follow rule A", "2": "Follow rule B"}
+            result = {"conflicts": []}
+        return json.dumps(result), 7, {}
+
+    monkeypatch.setattr(aux_llm, "_collect_adapter", collect)
+    with budget_guard.dreaming_run() as budget:
+        assert budget is not None
+        backfill = topics.backfill_topics(now, max_batches=1)
+        assert [row["id"] for row in backfill["reclassified"]] == [mid]
+        assert backfill["spaces"]["work"]["assigned"] == 1
+        with storage.database() as db:
+            assert dreaming.curate_wiki(db, now, scope="all")["kept_count"] == 1
+        dreaming.review_preferences(now)
+    assert seen == ["domain", "topic", "wiki", "preferences"]

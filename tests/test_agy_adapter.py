@@ -431,3 +431,42 @@ def test_image_acp_native_web_uses_opaque_guard_and_projects_known_calls(
         assert db.execute("SELECT tainted FROM native_session_trust").fetchone()[0] == any(
             taint_policy.is_sticky_source(source) for source in expected
         )
+
+
+def test_isolated_auxiliary_acp_uses_supported_logging_flag(monkeypatch, tmp_path):
+    monkeypatch.setattr(agy.config, "AGY_BIN", "agy-test")
+    calls = []
+
+    @asynccontextmanager
+    async def process(cmd, cwd, *_args, **_kwargs):
+        acp = cmd[cmd.index("acp") + 1:]
+        assert acp == ["--sandbox", "--disable-telemetry", "--include-default-customizations=false",
+                       "--log-file", str(tmp_path / "acp.log")]
+        assert cwd == str(tmp_path)
+        yield object()
+
+    class Rpc:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def request(self, method, params, **_kwargs):
+            calls.append(method)
+            if method == "session/new":
+                assert params == {"cwd": str(tmp_path), "mcpServers": []}
+                return {"sessionId": "test", "modes": {"currentModeId": "plan"}}
+            if method == "session/prompt":
+                return {"text": '{"assignments":[]}'}
+            return {}
+
+        def drain_notifications(self):
+            return ()
+
+    async def collect():
+        turn = RuntimeTurn(messages=[{"role": "user", "content": "Classify turns"}], workdir=str(tmp_path),
+                           auxiliary=True, isolated_auxiliary=True, sandbox="read-only", allow_native_tools=False)
+        return [ev.value async for ev in agy.AgyAdapter().stream(turn) if ev.kind == "delta"]
+
+    monkeypatch.setattr(agy, "managed_process", process)
+    monkeypatch.setattr(agy, "JsonRpcChannel", Rpc)
+    assert asyncio.run(collect()) == ['{"assignments":[]}']
+    assert calls == ["initialize", "session/new", "session/set_mode", "session/prompt"]

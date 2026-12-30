@@ -1588,7 +1588,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, tmp_path, auxiliar
             assert set(json.loads(cmd[2])["permissions"]["deny"]) == AGY_DENY
             assert cmd[3:] == [
                 "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false",
-                "--log-file", str(tmp_path / "acp.log"), "--cli-log-file", str(tmp_path / "cli.log"),
+                "--log-file", str(tmp_path / "acp.log"),
             ]
         else:
             assert cmd[-2:] == ["acp", "--sandbox"]

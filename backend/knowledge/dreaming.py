@@ -521,11 +521,11 @@ def review_shared_memory(*, kind="behavior", incremental=False):
     ]
     options = {}
     if kind == "profile" and storage.get_settings().get("include_profile_in_cloud") != "true":
-        route = next((route for route in aux_llm.routes() if aux_llm.route_is_local(route)), None)
+        route = next((route for route in aux_llm.internal_routes() if aux_llm.route_is_local(route)), None)
         if route is None:
             return "", []
         options.update(route=route, require_local=True)
-    result = aux_llm.complete(prompt, structured=True, timeout=40, **options)
+    result = aux_llm.complete(prompt, structured=True, timeout=40, internal=True, **options)
     if not isinstance(result, dict) or not result:
         return "", []
     pairs = conflict_pairs(result.get("conflicts"), memory)
@@ -573,7 +573,7 @@ def reclassify_unassigned_turns(
     *, days=14, limit=60, batch_size=12, now=None, adapter=None, lane="nightly",
 ) -> list[dict]:
     """Advance the domain sweep even past abstentions; retry leftovers next sweep."""
-    if adapter is None and not aux_llm.routes():
+    if adapter is None and not aux_llm.internal_routes():
         return []
     now = now or datetime.now().astimezone()
     batch_size = max(1, min(12, batch_size))
@@ -830,7 +830,7 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         "pruned": [],
         "kept_count": 0,
     }
-    if not aux_llm.routes():
+    if not aux_llm.internal_routes():
         return result
 
     query = "SELECT * FROM wiki_pages"
@@ -899,6 +899,7 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         ],
         structured=True,
         timeout=35,
+        internal=True,
     )
     if not isinstance(plan, dict):
         return result

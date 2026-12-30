@@ -263,7 +263,6 @@ class AgyAdapter:
             cmd.extend([
                 "--disable-telemetry", "--include-default-customizations=false",
                 "--log-file", str(Path(turn.workdir) / "acp.log"),
-                "--cli-log-file", str(Path(turn.workdir) / "cli.log"),
             ])
         async with (
             turn.timeout_context(),

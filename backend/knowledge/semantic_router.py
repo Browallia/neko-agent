@@ -158,7 +158,6 @@ def classify_turn_semantic(
     subtask_summary: str = "",
     timeout: float = 35,
     adapter: RuntimeAdapter | None = None,
-    max_attempts: int | None = None,
     internal: bool = False,
 ) -> SemanticDecision:
     """Classify a single turn (optionally with subtask summary) via unified RuntimeAdapter."""
@@ -190,8 +189,7 @@ def classify_turn_semantic(
         {"role": "system", "content": _SINGLE_SYSTEM_PROMPT},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
-    options = {"max_attempts": max_attempts} if max_attempts is not None else {}
-    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter, internal=internal, **options)
+    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter, internal=internal)
     if not isinstance(raw, dict) or not raw:
         return SemanticDecision(None, "low", "no model response")
     valid_slugs = {s["slug"] for s in spaces}
@@ -268,10 +266,10 @@ def subtask_wiki_context_domain(db, mid, tid, active_slugs):
 
 
 def match_subtask_wiki_space(title, summary, spaces):
-    """One tool-free semantic attempt with a conservative keyword fallback."""
+    """Tool-free semantic routing with a conservative keyword fallback."""
     decision = classify_turn_semantic(
         "", "", [_space_prompt_fields(s) for s in spaces],
-        subtask_title=title, subtask_summary=summary, timeout=15, max_attempts=1, internal=True,
+        subtask_title=title, subtask_summary=summary, timeout=15, internal=True,
     )
     if decision.domain and decision.confidence in ("high", "medium"):
         return decision.domain
@@ -300,7 +298,7 @@ def classify_batch_semantic(
     timeout: float = 45,
     adapter: RuntimeAdapter | None = None,
 ) -> dict[int, SemanticDecision]:
-    """Batch-classify unassigned turns for Dreaming via unified RuntimeAdapter."""
+    """Batch-classify unassigned turns for Dreaming via an internal auxiliary route."""
     if not items or not spaces:
         return {}
     payload = {"spaces": spaces, "turns": items}
@@ -311,7 +309,7 @@ def classify_batch_semantic(
         {"role": "system", "content": _BATCH_SYSTEM_PROMPT},
         {"role": "user", "content": raw_json},
     ]
-    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter, max_attempts=1)
+    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter, internal=True)
     if not isinstance(raw, dict):
         return {}
     assignments = raw.get("assignments")
