@@ -23,7 +23,7 @@ from backend.core import (
     network_addresses,
     process_control,
 )
-from backend.ops import server_ctl, server_runner
+from backend.ops import release, server_ctl, server_runner, update_deploy, win_junction
 from backend.ops import server_runtime as runtime
 
 windows = pytest.mark.skipif(sys.platform != "win32", reason="native Windows contract")
@@ -1175,7 +1175,8 @@ foreach ($config in @($service, $example)) {
         throw "Unexpected service account permissions: $($config.service.securityDescriptor)"
     }
 }
-@{service=$service.OuterXml; example=$example.OuterXml; task=$task.Task.OuterXml} | ConvertTo-Json -Compress
+$launcher = & $installer -Manager startup-task @params
+@{service=$service.OuterXml; example=$example.OuterXml; task=$task.Task.OuterXml; launcher=$launcher} | ConvertTo-Json -Compress
 """
     result = _powershell("-Command", script, check=False)
     assert result.returncode == 0, result.stderr
@@ -1202,54 +1203,135 @@ foreach ($config in @($service, $example)) {
     assert task.findtext(".//{*}RestartOnFailure/{*}Count") == "255"
     assert task.findtext(".//{*}RestartOnFailure/{*}Interval") == "PT1M"
     assert task.findtext(".//{*}Principal/{*}LogonType") == "Password"
+    launcher = definitions["launcher"]
+    assert launcher.index("while ($true)") < launcher.index("Set-Location -LiteralPath")
+    assert "'rolling_back'" in launcher
 
 
-@windows
-@pytest.mark.parametrize("source", [False, True], ids=["release-junction", "source-checkout"])
-def test_windows_updates_are_manual_without_disabling_restart(tmp_path, monkeypatch, source):
-    import _winapi
-
+@pytest.mark.parametrize("layout,policy,readonly,can_apply", [
+    ("slot", "standalone", False, True),
+    ("slot", "requires_policy", False, False),
+    ("slot", "standalone", True, False),
+    ("checkout", "standalone", False, False),
+    ("copied", "standalone", False, False),
+])
+def test_windows_update_capabilities(tmp_path, monkeypatch, layout, policy, readonly, can_apply):
     from fastapi.testclient import TestClient
 
     from backend import app as web
     from backend.api.updates import Discovery
-    from backend.ops import release, update_deploy, updater
+    from backend.ops import updater
 
     home = tmp_path / "data"
-    root = tmp_path / ("checkout" if source else "releases/v1.0.0")
+    root = tmp_path / ("releases/v1.0.0" if layout == "slot" else layout)
     root.mkdir(parents=True)
-    if source:
+    current = tmp_path / "current"
+    if not fs_security.IS_WINDOWS:
+        monkeypatch.setattr(update_deploy, "sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setattr(win_junction, "is_junction", lambda path: path == current and path.is_symlink())
+    if layout == "checkout":
         (root / ".git").mkdir()
-    else:
-        (root / "RELEASE_META.json").write_text("{}", encoding="utf-8")
-        _winapi.CreateJunction(str(root), str(tmp_path / "current"))
+    elif layout == "slot":
+        (root / "RELEASE_META.json").touch()
+        (root / "start.ps1").touch()
+        if fs_security.IS_WINDOWS:
+            win_junction.create_junction(current, root)
+        else:
+            current.symlink_to(root)
     monkeypatch.setattr(web.config, "ROOT", home)
     monkeypatch.setattr(web.config, "PROJECT_ROOT", root)
     monkeypatch.setattr(web, "TOKEN", "")
     monkeypatch.setenv("NEKO_UPDATE_ENABLED", "1")
-    monkeypatch.setenv("NEKO_UPDATE_READONLY", "0")
+    monkeypatch.setenv("NEKO_UPDATE_READONLY", str(int(readonly)))
     discovery = Discovery()
     discovery.latest = {"version": "999.0.0"}
     monkeypatch.setitem(web.app.state._state, "update_discovery", discovery)
-    monkeypatch.setitem(web.app.state._state, "server_launch", {"policy": ("standalone", [])})
-    assert release.venv_python(root / ".venv") == root / ".venv" / "Scripts" / "python.exe"
-    assert update_deploy.deployment(root) == "external"
-    expected = "git pull --ff-only" if source else "install.ps1"
-    for action in ("apply", "rollback"):
-        with pytest.raises(updater.UpdateError, match=expected):
-            updater.launch(home / "runtime", root, action)
-    with pytest.raises(updater.UpdateError, match=expected):
-        update_deploy.stage(root, home / "runtime", discovery.latest, "test")
+    monkeypatch.setitem(web.app.state._state, "server_launch", {"policy": (policy, [])})
     client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 1234))
     info = client.get("/api/version").json()
-    assert info["update_available"] and info["can_check"] and info["can_restart"]
-    assert not info["can_apply"] and info["update_block_reason"] == "windows_manual"
-    assert expected in info["manual_update_commands"][0]
-    if source:
-        assert r"Scripts\python.exe -m pip install -r requirements.txt" in info["manual_update_commands"][1]
-    result = client.post("/api/system/update/apply")
-    assert result.status_code == 409 and expected in result.json()["detail"]
-    assert not (home / "runtime").exists()
+    assert info["update_available"] and info["can_check"]
+    assert info["can_restart"] is (not readonly and policy == "standalone")
+    assert info["can_apply"] is can_apply
+    if layout == "slot":
+        assert info["deploy_mode"] == "release_slot"
+        assert "update_block_reason" not in info and "manual_update_commands" not in info
+
+        def launch(path, project, command, *, expected):
+            assert (path, project, command, expected) == (home / "runtime", root, "apply", "999.0.0")
+            return {"status": "downloading"}
+
+        monkeypatch.setattr(updater, "launch", launch)
+        assert client.post("/api/system/update/apply").status_code == (202 if can_apply else 403 if readonly else 409)
+    else:
+        assert info["deploy_mode"] == "external" and info["update_block_reason"] == "windows_manual"
+        expected = "git pull --ff-only" if layout == "checkout" else "install.ps1"
+        assert expected in info["manual_update_commands"][0]
+        result = client.post("/api/system/update/apply")
+        assert result.status_code == 409 and expected in result.json()["detail"]
+        for command in ("apply", "rollback"):
+            with pytest.raises(updater.UpdateError, match=expected):
+                updater.launch(home / "runtime", root, command)
+        assert not (home / "runtime").exists()
+
+
+@windows
+def test_windows_live_junction_switch_recovery_and_shared_venv(tmp_path, monkeypatch):
+    current = tmp_path / "current"
+    old, new = [tmp_path / "releases" / tag for tag in ("v1.0.0", "v1.1.0")]
+    cache = tmp_path / "venvs" / ("a" * 64)
+    python = release.venv_python(cache)
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"shared interpreter sentinel")
+    for slot in (old, new):
+        slot.mkdir(parents=True)
+        (slot / "start.ps1").touch()
+        (slot / "RELEASE_META.json").touch()
+        win_junction.create_junction(slot / ".venv", cache)
+    win_junction.create_junction(current, old)
+    assert update_deploy.deployment(old) == update_deploy.deployment(current) == "release_slot"
+    win_junction.replace_junction(current, new)
+    assert current.resolve() == new.resolve()
+    # Simulate both an exception in the second rename and a hard interruption
+    # between renames, with the old active link still parked alongside current.
+    rename = Path.rename
+
+    def fail_promotion(path, destination):
+        if path.name.startswith(".current.next."):
+            raise PermissionError("injected promotion failure")
+        return rename(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail_promotion)
+        with pytest.raises(PermissionError, match="injected"):
+            win_junction.replace_junction(current, old)
+    assert current.resolve() == new.resolve()
+    current.rename(tmp_path / ".current.prev.interrupted")
+    win_junction.create_junction(tmp_path / ".current.next.interrupted", old)
+    assert not current.exists()
+    update_deploy.recover_current(tmp_path.resolve())
+    assert current.resolve() == new.resolve()
+    assert not list(tmp_path.glob(".current.*"))
+    win_junction.replace_junction(current, old)
+    win_junction.create_junction(new / "..venv.next.interrupted", cache)
+    win_junction.create_junction(new / "..venv.prev.interrupted", cache)
+    win_junction.remove_slot(new)
+    assert not new.exists()
+    assert (old / ".venv").resolve() == cache.resolve()
+    assert python.read_bytes() == b"shared interpreter sentinel"
+
+
+@windows
+def test_windows_dependency_cache_uses_base_python(tmp_path, monkeypatch):
+    assert sys.prefix != sys.base_prefix  # The Windows CI job runs in its native venv.
+    cache = tmp_path / "venvs" / ("a" * 64)
+    requirements = tmp_path / "requirements.txt"
+    requirements.touch()
+    monkeypatch.setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+    python = release.prepare_venv(cache, requirements)
+    cfg = dict(line.split(" = ", 1) for line in (cache / "pyvenv.cfg").read_text(encoding="utf-8").splitlines())
+    assert Path(cfg["home"]).resolve() == Path(sys._base_executable).resolve().parent
+    assert not Path(cfg["home"]).resolve().is_relative_to(Path(sys.prefix).resolve())
+    assert python.is_file() and (cache / ".neko-ready").is_file()
 
 
 def test_build_release_includes_windows_launch_scripts():

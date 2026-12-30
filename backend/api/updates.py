@@ -177,7 +177,7 @@ def restart_info(request):
 
 def version_info(request):
     mode = update_deploy.deployment(config.PROJECT_ROOT)
-    manual = update_deploy.manual_update_commands(config.PROJECT_ROOT)
+    manual = update_deploy.manual_update_commands(config.PROJECT_ROOT, mode=mode)
     state = discover_state(request)
     manifest = state.latest or {}
     current = getattr(request.app.state, "server_launch", None) or {}

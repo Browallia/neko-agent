@@ -234,6 +234,7 @@ WantedBy=default.target""")
             "ProgramArguments": [entry],
             "EnvironmentVariables": {"PERSONAL_AGENT_HOME": data, "NEKO_RESTART_MODE": "supervised"},
             "KeepAlive": True,
+            "AbandonProcessGroup": True,
         }).decode().rstrip())
     elif service == "runit":
         print(f"#!/bin/sh\nexport {shlex.quote(env)} NEKO_RESTART_MODE=supervised\nexec {shlex.quote(entry)}")

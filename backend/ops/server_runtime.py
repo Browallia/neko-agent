@@ -182,12 +182,13 @@ def launch_policy(root):
     manager = process_control.parent_process_name()
     if manager == "runsv":
         return "supervised", []
+    xpc_service = os.getenv("XPC_SERVICE_NAME", "0")
     supervised = (
         os.getpid() == 1
         or manager in {"supervisord", "containerd-shim", "tini", "dumb-init", "winsw.exe", "nssm.exe", "services.exe"}
         or (manager == "systemd" and os.getppid() != 1)
         or any(os.getenv(key) for key in ("INVOCATION_ID", "SUPERVISOR_ENABLED", "KUBERNETES_SERVICE_HOST"))
-        or os.getenv("XPC_SERVICE_NAME", "0") not in {"", "0"}
+        or (xpc_service not in {"", "0"} and not xpc_service.startswith("application."))
     )
     if supervised:
         return "requires_policy", []

@@ -12,6 +12,7 @@ import sys
 import sysconfig
 import tarfile
 import time
+import venv
 from contextlib import asynccontextmanager, closing, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,14 @@ from fastapi.testclient import TestClient
 
 from backend import app as web
 from backend.core import events, fs_security, storage
-from backend.ops import release, server_ctl, update_deploy, update_gate, updater
+from backend.ops import (
+    release,
+    server_ctl,
+    update_deploy,
+    update_gate,
+    updater,
+    win_junction,
+)
 from backend.ops import server_runtime as runtime
 from backend.version import DB_SCHEMA_VERSION, PROJECT_ROOT, VERSION, build_id
 
@@ -31,7 +39,7 @@ TARGET = f"{MAJOR}.{MINOR + 1}.0"
 SHA = "f" * 40
 posix_cutover = pytest.mark.skipif(
     sys.platform == "win32",
-    reason="POSIX in-app cutover only; Windows offline installation and refusal are tested in test_windows_platform",
+    reason="requires POSIX symlinks, signals, or shell launcher",
 )
 
 
@@ -86,6 +94,141 @@ def test_unpack_rejects_unsafe_files(tmp_path, bad_file):
     with pytest.raises(updater.UpdateError, match="unsafe"):
         release.unpack(archive_bytes({bad_file: None if bad_file.endswith("link") else b"x"}), tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("paths", [
+    ["CON.txt"], ["dir/nul"], ["a:b"], ["trailing "], ["trailing."], ["a|b"],
+    ["a\x01b"], ["LPT¹.txt"], [".VeNv/Scripts/python.exe"], ["Foo/a.py", "foo/a.py"],
+    ["Foo/a.py", "foo/b.py"], ["dir/File.py", "dir/file.py"],
+])
+def test_windows_unpack_rejects_unsafe_names(tmp_path, monkeypatch, paths):
+    monkeypatch.setattr(release, "sys", SimpleNamespace(platform="win32"))
+    with pytest.raises(updater.UpdateError, match="unsafe"):
+        release.unpack(archive_bytes(dict.fromkeys(paths, b"data")), tmp_path)
+
+
+def test_windows_release_requires_powershell_launcher(tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "sys", SimpleNamespace(platform="win32"))
+    deps = b"fixture requirements"
+    manifest, metadata = manifest_for(deps=deps)
+    (tmp_path / "RELEASE_META.json").write_text(json.dumps(metadata))
+    (tmp_path / "requirements.txt").write_bytes(deps)
+    (tmp_path / "frontend/dist").mkdir(parents=True)
+    (tmp_path / "frontend/dist/index.html").touch()
+    (tmp_path / "start.sh").touch()
+    with pytest.raises(updater.UpdateError, match="launcher"):
+        release.validate_slot(tmp_path, manifest)
+    (tmp_path / "start.ps1").touch()
+    assert release.validate_slot(tmp_path, manifest) == metadata
+
+
+def test_windows_preflight_isolates_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_deploy, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("SYSTEMROOT", "fixture-systemroot")
+    monkeypatch.setenv("PYTHONPATH", "fixture-source")
+    monkeypatch.setenv("NEKO_TEST_SECRET", "fixture-secret")
+    home = tmp_path / "runtime"
+    home.mkdir()
+    calls = []
+
+    def run(argv, *, cwd, env, **kwargs):
+        calls.append(argv)
+        assert Path(cwd).parent == home
+        assert env["SYSTEMROOT"] == "fixture-systemroot"
+        for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "PERSONAL_AGENT_HOME"):
+            assert env[name] == cwd
+        assert env["PYTHONUTF8"] == "1"
+        assert "NEKO_TEST_SECRET" not in env and "PYTHONPATH" not in env
+        assert argv[1:4] == ["-I", "-X", "utf8"]
+
+    monkeypatch.setattr(release, "run", run)
+    manifest, _ = manifest_for()
+    update_deploy.preflight(tmp_path, Path(sys.executable), manifest, home)
+    assert len(calls) == 1 and not list(home.iterdir())
+
+
+@pytest.mark.parametrize("xpc,policy", [
+    ("application.com.googlecode.iterm2.123", "standalone"),
+    ("application.com.microsoft.VSCode.456", "standalone"),
+    ("org.example.neko", "requires_policy"), ("0", "standalone"),
+])
+def test_launch_policy_distinguishes_gui_terminal_from_launchd(tmp_path, monkeypatch, xpc, policy):
+    for name in ("INVOCATION_ID", "SUPERVISOR_ENABLED", "KUBERNETES_SERVICE_HOST", "NEKO_RESTART_CMD", "NEKO_ROLLBACK_CMD"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NEKO_RESTART_MODE", "auto")
+    monkeypatch.setenv("XPC_SERVICE_NAME", xpc)
+    monkeypatch.setattr(runtime.process_control, "parent_process_name", lambda: "fixture")
+    assert runtime.launch_policy(tmp_path) == (policy, [])
+
+
+@pytest.mark.parametrize("blocked", [False, "timeout", "wrong-id"])
+def test_windows_update_worker_handoff(tmp_path, monkeypatch, blocked):
+    from threading import Event, Thread
+
+    path = runtime.runtime_dir(tmp_path)
+    root = tmp_path / "releases" / f"v{VERSION}"
+    monkeypatch.setenv("PERSONAL_AGENT_HOME", str(tmp_path))
+    monkeypatch.setattr(updater, "HANDOFF_TIMEOUT", 0 if blocked == "timeout" else 2)
+    updater.save(path, {"id": "one"}, "downloading")
+    handoff = path / updater.HANDOFF
+    runtime.write_json(handoff, {"pid": os.getpid(), "id": "two" if blocked == "wrong-id" else "one"})
+    enter = Event()
+    calls = []
+    real_lock = runtime.lock_file
+
+    def checked_lock(file):
+        enter.set()
+        return real_lock(file)
+
+    def worker(rt, project, command, expected):
+        calls.append((rt, project, command, expected))
+        assert not handoff.exists()
+        with pytest.raises(BlockingIOError):
+            real_lock(rt / "update.lock")
+        return 0
+
+    monkeypatch.setattr(runtime, "lock_file", checked_lock)
+    monkeypatch.setattr(updater, "worker", worker)
+    args = ["reacquire", "apply", TARGET, str(root)]
+    if blocked == "wrong-id":
+        assert updater.worker_main(args) == 1
+        assert not calls and not handoff.exists()
+        return
+    result = []
+    with updater.lock(path, "update.lock"):
+        enter.clear()
+        thread = Thread(target=lambda: result.append(updater.worker_main(args)))
+        thread.start()
+        assert enter.wait(2)
+        if blocked:
+            thread.join(timeout=2)
+        assert handoff.exists()
+    thread.join(timeout=3)
+    assert result == ([1] if blocked else [0])
+    assert calls == ([] if blocked else [(path, root, "apply", TARGET)])
+    assert handoff.exists() is bool(blocked)
+
+
+def test_remove_slot_detaches_junctions_before_rmtree(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    junctions = [slot / name for name in (".venv", "..venv.next.1", "..venv.prev.2")]
+    for junction in junctions:
+        junction.mkdir()
+    monkeypatch.setattr(win_junction, "is_junction", lambda path: path in junctions and path.exists())
+    rmtree = shutil.rmtree
+    calls = []
+
+    def remove(path):
+        calls.append(path)
+        assert not any(p.exists() for p in junctions)
+        rmtree(path)
+
+    monkeypatch.setattr(win_junction.shutil, "rmtree", remove)
+    win_junction.remove_slot(slot)
+    assert calls == [slot] and cache.is_dir() and not slot.exists()
 
 
 def test_unpack_caps_entire_gzip_stream(tmp_path, monkeypatch):
@@ -439,6 +582,14 @@ def test_failed_venv_creation_is_cleaned_up_and_reaches_version_api(tmp_path, mo
 
 def sealed_cache(venvs, deps):
     cache = venvs / hashlib.sha256(deps).hexdigest()
+    if sys.platform == "win32":
+        venv.EnvBuilder(with_pip=False).create(cache)
+        # Reuse CI's installed packages without copying or downloading any wheels.
+        (cache / "Lib/site-packages/fixture.pth").write_text(
+            sysconfig.get_paths()["purelib"] + "\n", encoding="utf-8",
+        )
+        (cache / ".neko-ready").touch()
+        return cache
     (cache / "bin").mkdir(parents=True)
     (cache / "pyvenv.cfg").write_text(
         f"home = {Path(sys._base_executable).parent}\ninclude-system-site-packages = false\n",
@@ -930,17 +1081,20 @@ def test_in_place_recovery_preserves_changed_registration(tmp_path, monkeypatch,
 
 
 @pytest.mark.slow
-@posix_cutover
 @pytest.mark.parametrize(("deployment", "mode", "failure"), [
-    ("slot", "standalone", None), ("slot", "standalone", "candidate"),
-    ("slot", "supervised", "candidate"), ("slot", "hook", "candidate"),
-    ("git", "standalone", None), ("git", "supervised", None),
-    ("git", "standalone", "candidate"), ("git", "standalone", "before_stop"),
-    ("git", "supervised", "candidate"), ("git", "hook", "candidate"),
-    ("git", "standalone", "crash"),
+    ("slot", "standalone", None), ("slot", "standalone", "candidate"), ("slot", "standalone", "crash"),
+    *(pytest.param(deployment, mode, failure, marks=posix_cutover) for deployment, mode, failure in [
+        ("slot", "supervised", "candidate"), ("slot", "hook", "candidate"),
+        ("git", "standalone", None), ("git", "supervised", None),
+        ("git", "standalone", "candidate"), ("git", "standalone", "before_stop"),
+        ("git", "supervised", "candidate"), ("git", "hook", "candidate"),
+        ("git", "standalone", "crash"),
+    ]),
 ])
 def test_real_update_and_rollback(tmp_path, monkeypatch, deployment, mode, failure):
+    windows = sys.platform == "win32"
     fail = failure == "candidate"
+    rolled_back = fail or failure == "crash"
     in_place = deployment == "git"
     # Leave enough time for cold imports in the isolated server processes.
     monkeypatch.setattr(updater, "TIMEOUT", 12)
@@ -954,9 +1108,11 @@ def test_real_update_and_rollback(tmp_path, monkeypatch, deployment, mode, failu
     shutil.copytree(PROJECT_ROOT / "backend", root / "backend", ignore=shutil.ignore_patterns("__pycache__"))
     db = home / "agent.sqlite3"
     with closing(sqlite3.connect(db)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("CREATE TABLE documents (text TEXT)")
         connection.execute("INSERT INTO documents VALUES ('before update')")
         connection.commit()
+    (home / "user-notes.txt").write_text("preserved outside release slots")
     deps = b"dependencies used by this test"
     target_schema = DB_SCHEMA_VERSION + 1
     manifest, target_meta = manifest_for(deps=deps, schema=target_schema)
@@ -973,9 +1129,16 @@ def test_real_update_and_rollback(tmp_path, monkeypatch, deployment, mode, failu
     else:
         (root / "RELEASE_META.json").write_text(json.dumps({"version": VERSION, "build_id": old_build}))
         current = tmp_path / "current"
-        current.symlink_to(root)
         cache = sealed_cache(tmp_path / "venvs", deps)
-    (root / ".venv").symlink_to(cache)
+        if windows:
+            (root / "start.ps1").write_bytes((PROJECT_ROOT / "start.ps1").read_bytes())
+            win_junction.create_junction(current, root)
+        else:
+            current.symlink_to(root)
+    if windows:
+        win_junction.create_junction(root / ".venv", cache)
+    else:
+        (root / ".venv").symlink_to(cache)
     with socket.socket() as available:
         available.bind(("127.0.0.1", 0))
         port = available.getsockname()[1]
@@ -984,7 +1147,6 @@ def test_real_update_and_rollback(tmp_path, monkeypatch, deployment, mode, failu
     # migration failure. Production storage/ASGI behavior is tested separately.
     fixture_app = """
 import os
-import signal
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from fastapi import FastAPI
@@ -1002,7 +1164,7 @@ async def lifespan(app):
     app.state.build = build_id()
     with runtime.registration(home, app.state.server_launch, app.state.started):
         if {crash!r} and DB_SCHEMA_VERSION == {target_schema}:
-            os.kill(os.getpid(), signal.SIGKILL)
+            os._exit(17)  # Abrupt exit: no registration cleanup.
         yield
 
 app = FastAPI(lifespan=lifespan, version=VERSION)
@@ -1012,17 +1174,19 @@ def health():
     if {fail!r} and DB_SCHEMA_VERSION == {target_schema}:
         return {{'status': 'migration failed'}}
     return {{'status': 'ok', 'pid': os.getpid(), 'started_at': app.state.started,
-            'version': VERSION, 'build_id': app.state.build, 'active_chat': False, 'active_subtasks': 0}}
+            'version': VERSION, 'build_id': app.state.build, 'active_chat': False, 'active_subtasks': 0,
+            'pythonpath': os.getenv('PYTHONPATH')}}
 """
     (root / "backend/app.py").write_text(fixture_app.format(fail=False, crash=False, target_schema=target_schema))
     version_source = (root / "backend/version.py").read_text()
     package = {
-        str(file.relative_to(root)): file.read_bytes()
+        file.relative_to(root).as_posix(): file.read_bytes()
         # The release ships runtime package data as well as Python sources.
         for file in (root / "backend").rglob("*") if file.suffix in {".py", ".json"} and file.is_file()
     }
     package.update({
         "start.sh": b"#!/bin/sh",
+        "start.ps1": (PROJECT_ROOT / "start.ps1").read_bytes(),
         "frontend/dist/index.html": b"<html>candidate</html>",
         "RELEASE_META.json": json.dumps(target_meta).encode(),
         "requirements.txt": deps,
@@ -1048,8 +1212,35 @@ def health():
         manifest, target_meta = manifest_for(deps=deps, commit=target_sha, schema=target_schema)
         package["RELEASE_META.json"] = json.dumps(target_meta).encode()
 
-    monkeypatch.setattr(release, "discover", lambda: (manifest, ""))
-    monkeypatch.setattr(release, "artifact_bytes", lambda _: archive_bytes(package))
+    if windows:
+        # Inject only HTTP responses in the old checkout so the real detached
+        # worker still validates the manifest and both checksums before staging.
+        archive = archive_bytes(package)
+        manifest, _ = manifest_for(archive, deps=deps, schema=target_schema)
+        fixture = {
+            release.DEFAULT_MANIFEST: json.dumps(manifest).encode(),
+            manifest["tarball_url"]: archive,
+            manifest["tarball_url"].rsplit("/", 1)[0] + "/SHA256SUMS.txt": (
+                f'{manifest["sha256"]}  neko-agent-v{TARGET}.tar.gz\n'.encode()
+            ),
+        }
+        for i, body in enumerate(fixture.values()):
+            (home / f"response-{i}").write_bytes(body)
+        with (root / "backend/ops/release.py").open("a", encoding="utf-8") as source:
+            source.write(f"""
+
+def fetch(url, limit, *, etag=None):
+    from pathlib import Path
+    data = (Path({str(home)!r}) / ('response-' + str({list(fixture)!r}.index(url)))).read_bytes()
+    return (data, '') if url == DEFAULT_MANIFEST else data
+""")
+        monkeypatch.delenv("NEKO_UPDATE_MANIFEST_URL", raising=False)
+        monkeypatch.setenv("NEKO_UPDATE_ENABLED", "1")
+        monkeypatch.setenv("PYTHONPATH", str(current))
+        monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    else:
+        monkeypatch.setattr(release, "discover", lambda: (manifest, ""))
+        monkeypatch.setattr(release, "artifact_bytes", lambda _: archive_bytes(package))
     monkeypatch.setenv("PERSONAL_AGENT_HOME", str(home))
     monkeypatch.setenv("NEKO_RESTART_MODE", mode if mode != "hook" else "auto")
     monkeypatch.delenv("NEKO_RESTART_CMD", raising=False)
@@ -1072,7 +1263,8 @@ subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runn
 """)
         monkeypatch.setenv("NEKO_RESTART_CMD", f"{sys.executable} {hook}")
 
-    command = [str(current / ".venv/bin/python"), "-m", "backend.ops.server_runner", "--host", "127.0.0.1", "--port", str(port)]
+    command = [str(release.venv_python(current / ".venv")), "-m", "backend.ops.server_runner",
+               "--host", "127.0.0.1", "--port", str(port)]
     if in_place:
         command = ["sh", str(root / "start.sh"), "--host", "127.0.0.1", "--port", str(port)]
     if mode == "supervised":
@@ -1082,7 +1274,17 @@ subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runn
         # Relaunch the failed candidate once, then stop restarting so the test can
         # inspect the restored live database before any new startup migrates it.
         command[2] = 'for attempt in 1 2; do (cd "$1" && shift && "$@"); sleep .15; done'
-    initial = subprocess.Popen(command, cwd=current, start_new_session=True)
+    initial = subprocess.Popen(command, cwd=current, **updater.process_control.subprocess_isolation_kwargs())
+    candidate = tmp_path / "releases" / f"v{TARGET}"
+
+    def run_updater(slot, action):
+        # Invoke the real CLI from the selected slot, including manual rollback
+        # with PYTHONSAFEPATH so a leaked candidate PYTHONPATH would win imports.
+        return subprocess.run(
+            [str(release.venv_python(slot / ".venv")), "-m", "backend.ops.updater", action],
+            cwd=slot, env={**os.environ, "PYTHONPATH": str(slot), "PYTHONSAFEPATH": "1"},
+            capture_output=True, text=True, encoding="utf-8", timeout=105,
+        )
     try:
         with httpx.Client(timeout=0.5, trust_env=False) as client:
             def running():
@@ -1106,7 +1308,12 @@ subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runn
                 monkeypatch.setattr(update_deploy, "git", git_without_move)
 
             tx = {"id": "test-update"}
-            updater.perform(path, root, tx, "apply", TARGET)
+            if windows:
+                invocation = run_updater(root, "apply")
+                assert invocation.returncode == int(rolled_back), (invocation.stdout, invocation.stderr)
+                assert not (path / updater.HANDOFF).exists()
+            else:
+                updater.perform(path, root, tx, "apply", TARGET)
             result = update_gate.transaction(path)
             if in_place:
                 assert result.get("git_already_at_target") is True, result
@@ -1145,27 +1352,51 @@ subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runn
                     updater.launch(path, root, "rollback", wait=True)
                 assert wait_for(running)["pid"] == live["pid"]
                 return
-            assert result["status"] == ("rolled_back" if fail else "verified"), result
+            assert result["status"] == ("rolled_back" if rolled_back else "verified"), result
             live = wait_for(running)
             assert live["pid"] != old["pid"]
-            assert current.resolve().name == f"v{VERSION if fail else TARGET}"
-            assert live["version"] == (VERSION if fail else TARGET)
+            assert current.resolve().name == f"v{VERSION if rolled_back else TARGET}"
+            assert live["version"] == (VERSION if rolled_back else TARGET)
+            assert live["build_id"] == (old_build if rolled_back else target_meta["build_id"])
+            assert storage.schema_version(db) == (DB_SCHEMA_VERSION if rolled_back else target_schema)
+            with closing(sqlite3.connect(result["backup_path"])) as backup:
+                assert backup.execute("SELECT text FROM documents").fetchone() == ("before update",)
             with closing(sqlite3.connect(db)) as connection:
                 assert connection.execute("SELECT text FROM documents").fetchone() == (
-                    "before update" if fail else "migrated",
+                    "before update" if rolled_back else "migrated",
                 )
-            if not fail:
-                updater.perform(path, root, result, "rollback", None)
+            if not rolled_back:
+                invocation = run_updater(candidate, "rollback")
+                assert invocation.returncode == 0, (invocation.stdout, invocation.stderr)
                 assert update_gate.transaction(path)["status"] == "rolled_back"
-                assert wait_for(running)["version"] == VERSION
                 assert Path(update_gate.transaction(path)["displaced_backup"]).exists()
+            restored = wait_for(running)
+            assert restored["version"] == VERSION and restored["build_id"] == old_build
+            if mode == "standalone":
+                assert Path(restored["pythonpath"]).resolve() == root.resolve()
+            assert current.resolve() == root and not candidate.exists()
+            assert storage.schema_version(db) == DB_SCHEMA_VERSION
+            with closing(sqlite3.connect(db)) as connection:
+                assert connection.execute("SELECT text FROM documents").fetchone() == ("before update",)
+            assert release.venv_python(cache).is_file()
+            assert (home / "user-notes.txt").read_text() == "preserved outside release slots"
+            assert not update_gate.withheld(path)
     finally:
         server = updater.active_server(path)
-        if server:
+        if windows:
+            if server:
+                with suppress(OSError, server_ctl.RestartError):
+                    state = updater.restart_state(path, server)
+                    server_ctl.request(server, {"action": "stop", "id": state["id"]})
+                    wait_for(lambda: updater.active_server(path) is None)
+            if initial.poll() is None:
+                updater.process_control.terminate_process_tree(initial.pid, force=True)
+            initial.wait(timeout=10)
+        elif server:
             with suppress(ProcessLookupError):
                 os.kill(server["pid"], signal.SIGTERM)
         # Reap an exited launcher first. On macOS killpg on a zombie can return EPERM.
-        if initial.poll() is None:
+        if not windows and initial.poll() is None:
             with suppress(ProcessLookupError):
                 os.killpg(initial.pid, signal.SIGTERM)
         initial.wait(timeout=5)

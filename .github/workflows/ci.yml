@@ -69,7 +69,7 @@ jobs:
         run: |
           python -m venv .venv
           .\.venv\Scripts\python.exe -m pip install -r requirements.txt pytest
-      - name: Test NTFS, suspended Jobs, installer, offline updates and restart handoff
+      - name: Test NTFS, suspended Jobs, installer, smooth update and rollback, and restart handoff
         shell: pwsh
         run: |
           $env:PYTHONPATH = $PWD.Path
