@@ -304,7 +304,7 @@ def test_mac_bound_tree_blocks_shared_git_config_credentials(repo):
     assert not any(arg.startswith("GIT") and arg.endswith(f"={shared_config}") for arg in definitions)
     private = next(arg.split("=", 1)[0] for arg in definitions if arg.endswith(f"={shared_config}"))
     profile = argv[argv.index("-p") + 1]
-    assert f'(deny file-read* file-write* (subpath (param "{private}")))' in profile
+    assert f'(deny file-read* file-write* (with errno ENOENT) (subpath (param "{private}")))' in profile
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox")
@@ -321,6 +321,8 @@ def test_mac_bound_tree_cannot_read_tokenized_git_config(repo):
         binding["path"], {"PATH": "/usr/bin:/bin"}, development=True,
         git_dir=binding["git_dir"],
     )
+    code, output = asyncio.run(tools.run_command_result("git status --short && git remote -v"))
+    assert code == 0 and "origin" not in output and token not in output
     code, output = asyncio.run(tools.run_command_result(f'cat "{repo}/.git/config"'))
     assert code != 0
     assert token not in output

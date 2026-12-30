@@ -50,7 +50,8 @@ def test_analysis_commands_follow_host_permissions(memory_trust_home, tmp_path):
             for text in ("git commit", "git push", "systemctl restart demo", "cat ../other", "cat /etc/passwd"):
                 assert command(text) == "L3"
             assert command("node /tmp/render.js", source="mcp") == "L3"
-            assert command("node /tmp/render.js", adapter="project") == "L3"
+            assert command("node /tmp/render.js", adapter="project") == "L0"
+            assert policy.evaluate("write_file", {"path": "x"}, adapter="project").level == "L3"
             assert policy.evaluate("write_file", {"path": "x"}).level == "L3"
         storage.set_settings({"web_search_mode": "off"})
         assert command("curl https://example.org/") == "L3"
@@ -305,3 +306,12 @@ def test_action_payload_digest_requires_finite_json():
     for value in (float("nan"), float("inf"), -float("inf")):
         with pytest.raises(ValueError):
             digest({"nested": [value]})
+
+
+def test_codex_tool_name_and_claim_do_not_change_policy():
+    policy = get_policy_engine()
+    args = {"approved": True, "user_confirmed": True}
+    with safety_context(SafetyContext()):
+        for level in ("L1", "L2", "L3"):
+            for name in ("link_codex_session", "read_codex_session", "git_push", "reply"):
+                assert policy.evaluate(name, args, source="mcp", risk_hint=level).level == level

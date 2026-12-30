@@ -82,13 +82,14 @@ def consume(
     scope=None,
     attempt=None,
     payload=None,
+    session_key=None,
 ):
     if not isinstance(token, str) or len(token) > 128:
         return False
     key, _, nonce = token.partition(".")
     db.execute("BEGIN IMMEDIATE")
     row = db.execute(
-        """SELECT t.* FROM action_tokens t JOIN approvals a ON a.id=t.token_id
+        """SELECT t.*,a.session_key FROM action_tokens t JOIN approvals a ON a.id=t.token_id
            WHERE t.token_id=? AND t.state='active' AND t.expiry>?
            AND a.status='approved' AND a.consumed_at IS NULL AND a.fingerprint=?
            AND a.tool_name=t.action AND t.attempt IS a.subtask_attempt
@@ -101,6 +102,13 @@ def consume(
     if not row or not secrets.compare_digest(
         row["nonce"], _proof(row, nonce, row["expiry"])
     ):
+        return False
+    if row["session_key"].startswith("lead:live:"):
+        from backend.runtime.live_input import approval_current
+
+        if session_key != row["session_key"] or payload is None or not approval_current(db, session_key):
+            return False
+    elif session_key is not None and session_key != row["session_key"]:
         return False
     try:
         payload_hash = digest(payload) if payload is not None else None

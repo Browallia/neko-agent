@@ -892,6 +892,7 @@ def stream(
     trust_turn_id: int | None = None,
     ref_context=None,
     isolated_cwd=None,
+    scope=None,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
     adapter = get_adapter(provider)
@@ -915,7 +916,8 @@ def stream(
     memory_retry = memory_retry or bool((mcp_turn_ctx or {}).get("memory_delivery_retry"))
     agy_acp = (provider == "agy" and allow_tools and not memory_retry and mcp_turn_ctx is not None
                and agy_resident.selected())
-    if provider == "agy" and allow_tools and not agy_acp:
+    private_session = bool(scope and scope.owner_key != "main")
+    if provider == "agy" and allow_tools and not agy_acp and not private_session:
         # The legacy path doesn't advance an ACP thread. Don't resume across
         # a gap after a memory retry or a rollback to the legacy path.
         settings = storage.get_settings()
@@ -998,7 +1000,7 @@ def stream(
             storage.mark_turn_tainted(trust_turn_id, "native:external_mcp_available")
         is_followup_round = bool(
             in_turn_session
-            and (in_turn_key == session_key or (not in_turn_key and web_settings is None))
+            and (in_turn_key == session_key or (not in_turn_key and (private_session or web_settings is None)))
         )
         settings = storage.get_settings() if native_prompt is not None else None
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
@@ -1168,7 +1170,7 @@ def stream(
         clean = SECRET.sub("[已脱敏]", " ".join(title.splitlines())).strip()
         return clean[:96]
 
-    workdir = isolated_cwd or str(config.router_workspace())
+    workdir = isolated_cwd or (scope and scope.workdir) or str(config.router_workspace())
 
     async def bind_session(sid, resumed):
         await asyncio.to_thread(storage.bind_native_session_turn, provider, sid, trust_turn_id, resuming=resumed)
@@ -1255,6 +1257,7 @@ def stream(
                 messages=[],
                 model=model or "default",
                 workdir=workdir,
+                require_session=bool(scope and scope.require_session),
                 effort=effort,
                 sandbox="danger-full-access" if full_access else "read-only",
                 allow_native_tools=allow_native_tools,
@@ -1332,7 +1335,8 @@ def stream(
     def forget_session(sid):
         if isolated_cwd:
             return
-        _invalidate_native_session(provider, sid)
+        if not private_session:
+            _invalidate_native_session(provider, sid)
         if session_state is not None and session_state.get("session_id") == sid:
             session_state.pop("session_id", None)
             session_state.pop("session_key", None)
@@ -1351,9 +1355,10 @@ def stream(
                         return broker.is_waiting_for_message(steer_hook.reply_id() if steer_hook else turn_mid)
 
                 safety_hook_url = app_mcp.safety_hook_url()
-                if safety_hook_url and broker.hook_secret:
+                secret = scope.grant if private_session else broker.hook_secret
+                if safety_hook_url and secret:
                     path = ctx_path.with_suffix(".secret")
-                    app_mcp.write_safety_secret_file(path, broker.hook_secret)
+                    app_mcp.write_safety_secret_file(path, secret)
                     safety_secret_path = path
             except Exception:
                 safety_hook_url = ""
@@ -1476,6 +1481,8 @@ def stream(
                 if isinstance(evt.value, int):
                     reported_tokens = evt.value
                 telemetry.usage(evt.meta)
+                if scope and scope.on_usage:
+                    scope.on_usage(reported_tokens, evt.meta)
             elif evt.kind == "progress" and isinstance(evt.value, str) and evt.value.strip():
                 status_line = SECRET.sub("[已脱敏]", evt.value.strip())[:96]
                 if status_line and status_line != last_status:
@@ -1499,7 +1506,10 @@ def stream(
                 status_line = _format_step_status(evt.value)
                 if status_line and status_line != last_status:
                     last_status = status_line
-                    yield {"status": status_line}
+                    step = {"title": status_line}
+                    if scope and scope.budget_scope == "lead":
+                        step["kind"] = kind
+                    yield {"status": status_line, "step": step}
             elif evt.kind in ("delta", "message_phase") and isinstance(evt.value, str):
                 message_id = evt.meta.get("message_id")
                 phase = evt.value if evt.kind == "message_phase" else evt.meta.get("phase")

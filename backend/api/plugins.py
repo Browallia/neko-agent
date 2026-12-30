@@ -130,6 +130,26 @@ async def plugin_api(plugin_id: str, subpath: str, request: Request):
     return await run(plugin_http.invoke, service, service.packages.get(plugin_id), request, subpath)
 
 
+@router.post("/api/session-input/{plugin_id}/{subpath:path}")
+async def workbench_input(plugin_id: str, subpath: str, request: Request):
+    from backend.api.versioned_static import workbench_request
+    from backend.plugins.manifest import workspace_nav_spec
+
+    if not workbench_request(request):
+        raise HTTPException(403, "请在工作台中直接发送消息")
+    service = get_host()
+    package = service.packages.get(plugin_id)
+    if (not package or "runtime:owner" not in package.manifest["permissions"]
+            or not any(slot.get("slot") == "workspace.nav"
+                       and workspace_nav_spec(package.manifest, slot)["isolation"] == "trusted_esm"
+                       for slot in package.manifest.get("ui_slots", ()))):
+        raise HTTPException(403, "此插件没有独立会话权限")
+    # Keep the workbench credential out of the plugin request.
+    headers = [(k, v) for k, v in request.scope["headers"] if k != b"cookie"]
+    incoming = Request(dict(request.scope, headers=headers), request.receive)
+    return await run(plugin_http.invoke, service, package, incoming, subpath, interactive=True)
+
+
 @router.get("/api/plugins")
 async def list_plugins(response: Response):
     response.headers["Cache-Control"] = "no-store"
@@ -564,7 +584,7 @@ async def internal_mcp(request: Request):
             raise HTTPException(403, "工具授权已失效")
         if lead is not None:
             if (
-                operation != "owner_tool" or not isinstance(body.get("name"), str)
+                operation != "session_tool" or not isinstance(body.get("name"), str)
                 or not isinstance(body.get("arguments"), dict)
                 or not isinstance(body.get("call_id"), str)
                 or not lead.access.active() or lead.cancel.is_set() or lead.closed.is_set()

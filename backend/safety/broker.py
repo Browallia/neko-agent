@@ -277,6 +277,10 @@ class ApprovalBroker:
         )
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
+            from backend.runtime.live_input import approval_current
+
+            if not approval_current(db, ctx.session_key):
+                raise ValueError("项目执行已结束")
             if ctx.subtask_id is not None and self._attempt_ended(db, ctx.subtask_id, ctx.subtask_attempt):
                 raise ValueError("本次任务已结束")
             if ctx.scope_type == "main_chat" and ctx.message_id is not None:
@@ -393,8 +397,10 @@ class ApprovalBroker:
                 raise ValueError("禁止批准 L3 操作")
             if existing["tool_name"] == "native_command" and decision_scope not in ("once", "deny"):
                 raise ValueError("此命令只能批准一次或拒绝")
-            if existing["session_key"].startswith("lead:") and decision_scope == "rule":
-                raise ValueError("项目审批不能设为全局规则")
+            from backend.runtime.live_input import approval_current
+
+            if not approval_current(db, existing["session_key"]):
+                raise decision_state.conflict(decision_state.approval_state(existing), existing)
             if decision_state.check(
                 guard, decision_state.approval_state(existing), existing, row["idempotency_key"],
                 compatible_replay=decision_scope == row["decision_scope"],
@@ -439,7 +445,16 @@ class ApprovalBroker:
 
         if decision_scope in ("rule", "session"):
             match_key = suggested.get("match_key") or f"fp:{existing['tool_name']}:{existing['fingerprint']}"
-            self._policy.allow_for_session(existing["session_key"], match_key)
+            key = existing["session_key"]
+            if key.startswith("lead:live:"):
+                # A stop can commit between recording the decision and installing
+                # its session grant. Serialize the final check with retirement.
+                with database() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if approval_current(db, key):
+                        self._policy.allow_for_session(key, match_key)
+            else:
+                self._policy.allow_for_session(key, match_key)
 
         grant = ApprovalGrant(
             approved=(new_status == "approved"),
@@ -503,6 +518,19 @@ class ApprovalBroker:
             if self._finalize_terminal(row["id"], "cancelled", reason) is not None:
                 count += 1
         return count
+
+    def revoke_execution(self, db, session_key, *, clear_session=True):
+        reason = "项目已收到新要求或已停止本次执行"
+        rows = db.execute("""SELECT id FROM approvals WHERE session_key=?
+                             AND (status='pending' OR (status='approved' AND consumed_at IS NULL))""",
+                          (session_key,)).fetchall()
+        for (aid,) in rows:
+            record = self._write_terminal(db, aid, "cancelled", reason, _now_iso())
+            if record:
+                grant = ApprovalGrant(approved=False, status="cancelled", approval_id=aid, reason=reason)
+                db.after_commit(lambda r=record, g=grant: self._release_waiter(r, g))
+        if clear_session:
+            db.after_commit(lambda: self._policy.clear_session(session_key))
 
     def revoke_message(self, db, message_id):
         reason = "确认卡已关闭或被替代"
@@ -640,10 +668,11 @@ class ApprovalBroker:
             )
             entered_subtask_wait = True
 
-        events.publish("approval_required", approval_id, {"approval": record})
-        item = pending_approval_item(record)
-        events.publish("decision_updated", approval_id, {**item, "inbox_item": item})
-        if eff_ctx.emit_event is not None:
+        if waiter.result is None:
+            events.publish("approval_required", approval_id, {"approval": record})
+            item = pending_approval_item(record)
+            events.publish("decision_updated", approval_id, {**item, "inbox_item": item})
+        if waiter.result is None and eff_ctx.emit_event is not None:
             with suppress(Exception):
                 eff_ctx.emit_event({"approval_required": record})
 

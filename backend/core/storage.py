@@ -20,6 +20,7 @@ from backend.core import (
     fs_security,
     i18n,
     media,
+    owned_storage,
     retrieval,
     telemetry,
     watch_delivery_schema,
@@ -1013,6 +1014,7 @@ def init():
           UPDATE action_tokens SET state='revoked',nonce=NULL WHERE token_id=NEW.id AND state!='used';
         END;
         CREATE INDEX IF NOT EXISTS approvals_status_idx ON approvals(status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS approvals_session_idx ON approvals(session_key,status);
         CREATE INDEX IF NOT EXISTS approvals_subtask_idx ON approvals(subtask_id, status);
         CREATE INDEX IF NOT EXISTS approvals_message_idx ON approvals(message_id, status);
         CREATE TABLE IF NOT EXISTS safety_audit_log(
@@ -1057,21 +1059,7 @@ def init():
         _migrate_subtasks(db)
         db.executescript("""
             BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS owned_calls(
-                owner TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
-                response TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY(owner,request_id)
-            );
-            CREATE TABLE IF NOT EXISTS owned_outbox(
-                id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE,
-                task_ids TEXT NOT NULL CHECK(json_valid(task_ids)),
-                instruction TEXT, trigger_mode TEXT, status TEXT NOT NULL DEFAULT 'pending',
-                payload TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS owned_by_owner ON owned_outbox(owner,status,id);
-            CREATE INDEX IF NOT EXISTS owned_due ON owned_outbox(next_at,id)
-                WHERE status IN ('ready','queued','running');
+        """ + owned_storage.SCHEMA + """
             CREATE TABLE IF NOT EXISTS subtask_workspaces (
                 subtask_id INTEGER PRIMARY KEY REFERENCES subtasks(id) ON DELETE CASCADE,
                 repo TEXT NOT NULL,
@@ -1438,15 +1426,7 @@ def init():
         if "builtin_digest" not in {r[1] for r in db.execute("PRAGMA table_info(plugins)")}:
             db.execute("ALTER TABLE plugins ADD COLUMN builtin_digest TEXT NOT NULL DEFAULT ''")
         wiki.export(db)
-        # Early v4 previews had no timestamp. Keep request keys even after
-        # discarding old responses, so retries cannot repeat a side effect.
-        if "created_at" not in {r[1] for r in db.execute("PRAGMA table_info(owned_calls)")}:
-            db.execute("ALTER TABLE owned_calls ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
-        db.execute("UPDATE owned_calls SET created_at=strftime('%s','now') WHERE created_at=0")
-        db.execute("UPDATE owned_calls SET response='' WHERE response!='' AND created_at<strftime('%s','now','-30 days')")
-        db.execute("""DELETE FROM owned_outbox
-                    WHERE status IN ('done','failed','archived','expired','absorbed','cancelled')
-                      AND julianday(updated_at)<julianday('now','-30 days')""")
+        owned_storage.migrate(db)
         if "details_pruned_attempt" not in sub_cols:
             db.execute("ALTER TABLE subtasks ADD COLUMN details_pruned_attempt INTEGER")
         if db.execute("INSERT OR IGNORE INTO settings VALUES ('internal:dreaming:weekly-seeded','1')").rowcount:

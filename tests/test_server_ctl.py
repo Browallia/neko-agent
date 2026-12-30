@@ -390,6 +390,7 @@ class Backend:
 
     def close(self):
         groups = {self.old.pid} if self.old else set()
+        killed = set()
         try:
             if process_control.IS_WINDOWS:
                 if self.old:
@@ -399,18 +400,24 @@ class Backend:
                 # Always reap known groups, even if a helper disappears while
                 # inspecting it. Recheck after TERM for a late replacement.
                 try:
+                    # Reap an exited direct child before signalling its group.
+                    # Darwin returns EPERM for a group containing only a zombie.
+                    if self.old:
+                        self.old.poll()
                     groups.update(self.detached_groups())
                 finally:
                     for group in groups:
                         with suppress(ProcessLookupError, PermissionError):
                             os.killpg(group, sig)
+                            if sig == signal.SIGKILL:
+                                killed.add(group)
                 if sig == signal.SIGTERM:
                     time.sleep(0.35)
         finally:
             self.job.close()
             self.http.close()
             if self.old:
-                if not process_control.IS_WINDOWS and self.old.poll() is None:
+                if not process_control.IS_WINDOWS and self.old.pid not in killed and self.old.poll() is None:
                     with suppress(ProcessLookupError, PermissionError):
                         os.killpg(self.old.pid, signal.SIGKILL)
                 self.old.wait(timeout=3)

@@ -106,7 +106,7 @@ class CodexConnection(resident_common.ResidentMcpHandle):
         return {"config": {"mcp_servers": {app_mcp.APP_MCP_NAME: {
             "url": self.url,
             "http_headers": self.headers,
-            "required": True, "enabled": True,
+            "required": True, "enabled": True, "tool_timeout_sec": app_mcp.APP_TOOL_TIMEOUT,
             "default_tools_approval_mode": "approve",
         }}}}
 

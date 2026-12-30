@@ -219,6 +219,39 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 
 这两项是受信任的进程内插件权限。宿主检查当前授权和实例，插件仍需核对用户指定的目录与会话。授权历史查阅不代表可以向原会话发送消息。
 
+### 宿主会话与后台任务
+
+独立会话和主会话使用同一个模型运行入口，沿用宿主当前的执行权限、联网配置和审批策略。两者各自提供工作目录、上下文和应用工具。项目负责人负责排查、协调和验收，正式代码修改默认通过 `dispatch_subtask` 派发。这个分工不构成文件写入限制，开启完全访问前请确认工作目录和授权范围。
+
+支持 `live_input_version == 1` 的宿主默认提供 `live_session(owner_id)`。用户插话时，宿主按顺序合并尚未处理的要求，并使旧执行失效。插件通过 `finish()` 提交最终答复后才能续接原生线程。插件重载或切换模型、目录后，从项目资料恢复上下文。旧客户端仍可使用 `bind_session_input`，同一项目启用即时输入后不能混用两种接口。
+
+即时会话中，负责人可以在调用 `get_subtask_result` 时设置 `include_in_reply=true`，将已完成的结果引用附在本轮用户答复中。插件提交这条答复后，传入 `skip_seen_receipt=True` 处理同一任务、同一次执行的普通回执时，宿主返回 `meta.receipt_seen`。插件应确认回执，不再插入助手消息。仅查看结果、答复失败或中断时仍会投递。多任务回执、需要确认的事项和已安排的后续工作独立处理。
+
+`on_step` 中的任务进度包含 `kind=task`、`task_id`、`attempt` 和面向用户的 `title`。请求失败时，`meta.failure_kind` 可取 `quota_exhausted`、`login_required`、`model_unavailable` 或 `temporary`。未识别的错误可以没有此字段。切换模型后应让用户核对原要求及已经执行的操作，避免重复写入。
+
+用户直发消息和有原交办的任务回执使用相同的应用工具。外部事件本身不能授予新权限。缺少原交办时，宿主在隔离环境中分析所给资料，不提供项目工具或复用原生线程。主会话的事件分诊可以使用宿主已核实的事件引用派发只读任务。
+
+实时会话的临时授权跨正常答复保留。停止、打断、暂停或退出即时输入时清除。插件自行管理暂停期间的收件箱时，可调用支持该方法的宿主提供的 `end_session()` 结束当前执行并清除授权，保留排队消息。需要丢弃未处理的输入时使用 `pause()`。
+
+`run_turn` 的 `on_delta("")` 表示清空预览，后续文本从头累加。`on_step` 接收含 `title` 的进展。插件应始终提供完整上下文，另可通过任务字段 `resumed_context=(prompt, messages)` 提供续接用的增量。宿主仅在上一轮已提交、原生会话编号和运行配置均匹配时选用增量。
+
+### 指定 Codex 会话的查阅与关联
+
+同时申请 `runtime:invoke`、`runtime:owner` 和 `runtime:codex_history`。两个工具都声明 `"owner_binding": {"id": "project_id"}`，不使用网络。项目会话的 `project_id` 由宿主注入。调用时必须仍是已授权的同一插件实例。
+
+| 工具 | 参数 | 风险与副作用 | SDK 操作 |
+| --- | --- | --- | --- |
+| `read_codex_session` | `session_id`，可选 `before`，主会话省略 `project_id` | `L0`、`none` | `read` |
+| `link_codex_session` | `session_id`、`project_id`、整数 `expected_revision` | `L1`、`write` | `link` |
+
+用户可发送“查阅 codex://threads/<完整 UUID>”或“关联 <完整 UUID> 到项目 A”。A 为项目编号。项目会话可用“关联 <完整 UUID> 到当前项目”。请把工具参数中的 UUID 转成带连字符的小写形式。宿主核对用户直接提供的编号和当前调用参数。消息中的动词不授予权限，关联操作按工具声明审批。缺少操作或目标时询问用户，避免自动重试。关联调用可以返回第一页和最新版本。已关联记录继续由 `inspect_project` 核对当前项目和关联。
+
+受信任工作台（`trusted_esm`）在原生提交、点击或回车事件回调内，清空输入框前调用 `bridge.api.fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({request_id, text: editor.value.trim()}), userInput: {event, editor}})`。React 使用 `event.nativeEvent`。`editor` 是当前输入框，路由唯一的路径参数为项目编号。沿用 `bind_session_input` 和 `run_turn`，两处传同一正文和请求编号。普通插件 API、桌面桥、模型转交、事件与回执不产生此授权。
+
+在读取正文、写入关联前及返回内容前调用 `ctx.runtime.require_codex_session_access(session_id, operation=operation, project_id=project_id)`，主会话纯读时项目传 `None`。成功返回 `None`，拒绝抛出 `PermissionError`。缺少此方法时提示升级宿主，禁止转用目录权限执行新工具。旧版合并工具沿用原审批。
+
+插件负责项目可见性、归档、版本、关联和数量限制。解除关联时调用 `ctx.runtime.invalidate_codex_session_access(session_id, project_id=project_id)`，使该项目和 UUID 的待处理与执行中授权失效。提交和返回前仍需复查数据库。宿主不保存历史正文，授权仅用于当前交办，插件重载后失效。
+
 ### 独立会话接续已确认的工作
 
 新建或替换续跑关联前检查 `getattr(ctx.runtime, "supports_followup_confirmation", False)`。旧宿主缺少该能力时仅支持普通关注，要求续跑时提示升级。新宿主将旧标记 `supports_session_followup` 设为 False，阻止按旧流程提前替换关联。已登记的编号仍能使用。只返回 `_followup_id` 不会获得新授权。

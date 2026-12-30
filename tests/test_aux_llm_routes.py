@@ -178,7 +178,7 @@ def test_codex_auxiliary_disables_inherited_tools(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "CODEX_BIN", "codex")
     adapter = CodexAppServerAdapter()
     monkeypatch.setattr(adapter, "_mcp_configs", lambda _: [("external", {}), (APP_MCP_NAME, {})])
-    argv = adapter._command(auxiliary=True) + adapter._project_overrides(tmp_path, auxiliary=True)
+    argv = adapter._command(auxiliary=True) + adapter._isolated_overrides(tmp_path)
     for flag in ("shell_tool", 'web_search="disabled"', "features.plugins=false",
                  "mcp_servers.external.enabled=false", f"mcp_servers.{APP_MCP_NAME}.enabled=false"):
         assert flag in argv

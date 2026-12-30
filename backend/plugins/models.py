@@ -79,6 +79,7 @@ class Package:
     active_streams: set[asyncio.Task] = field(default_factory=set)
     call_released: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     waiting_calls: int = 0
+    control_calls: int = 0
     owner_turns: set[asyncio.Task] = field(default_factory=set, repr=False)
     router: APIRouter | None = None
     badge: dict = field(

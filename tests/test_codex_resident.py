@@ -147,7 +147,7 @@ def test_eligibility_rejects_non_main_and_off_loop(fake):
         assert not resident.eligible(turn)
         async with resident.resident_scope():
             assert resident.eligible(turn)
-            for fields in ({"subtask_id": 1}, {"owner_tools": True}, {"auxiliary": True},
+            for fields in ({"subtask_id": 1}, {"auxiliary": True},
                            {"main_session": False}, {"allow_native_tools": False}, {"web_mcp": True}):
                 assert not resident.eligible(replace(turn, **fields))
             assert not resident.eligible(turn, use_bridge=True)

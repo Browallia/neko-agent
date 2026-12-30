@@ -28,7 +28,7 @@ from backend.plugins.sdk import (
     ProviderHealth,
     RuntimeProvider,
 )
-from backend.runtime.request_errors import RuntimeRequestRejected
+from backend.runtime.request_errors import ModelFailure, RuntimeRequestRejected
 
 
 class ManagedAdapter:
@@ -120,6 +120,8 @@ class ManagedAdapter:
             await task
         except Exception as exc:
             self._result(False)
+            if isinstance(exc, ModelFailure):
+                raise ModelFailure(exc.kind) from None
             if isinstance(exc, RuntimeRequestRejected):
                 raise RuntimeRequestRejected(
                     secrets.redact(str(exc)), invalid_history=exc.invalid_history,

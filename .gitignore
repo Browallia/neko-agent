@@ -195,3 +195,8 @@ tests/*
 !tests/test_context_precompute_backoff.py
 !tests/test_scheduler_busy.py
 !tests/test_windows_platform.py
+
+!tests/test_host_sessions.py
+!tests/test_preference_stdio.py
+!tests/test_project_gateway.py
+!tests/session-upstream.mjs

@@ -133,7 +133,7 @@ def test_main_slot_hit_and_excludes_other_turns(fake):
             assert first.meta == {"resumed": False, "resident_reused": 0}
             hot = await drain(adapter, replace(turn, session_id=first.value))
             assert hot.value == first.value and hot.meta == {"resumed": True, "resident_reused": 1}
-            for fields in ({"main_session": False}, {"subtask_id": 1}, {"owner_tools": True},
+            for fields in ({"main_session": False}, {"subtask_id": 1},
                            {"auxiliary": True}, {"isolated_checkout": True}):
                 e = await drain(adapter, replace(turn, **fields))
                 assert "resident_reused" not in e.meta

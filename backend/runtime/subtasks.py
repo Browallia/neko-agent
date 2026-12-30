@@ -54,6 +54,11 @@ from backend.runtime import pipeline as relay
 from backend.runtime.adapters import dsh_config
 from backend.runtime.adapters.base import PendingMessage, TurnControl
 from backend.runtime.provider_registry import registry as runtime_registry
+from backend.runtime.request_errors import (
+    describe_failure,
+    failure_kind,
+    failure_notice,
+)
 
 api = APIRouter(prefix="/api/subtasks")
 TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -316,6 +321,16 @@ def is_runner_quota_exhausted(provider):
     return quotas.is_runner_quota_exhausted(provider)
 
 
+def route_exhausted(provider, model):
+    if provider == "codex" and model:
+        if model in codex_deepseek.MODELS:
+            return is_runner_quota_exhausted("deepseek")
+        if codex_catalog.provider_for(model):
+            # The default Codex subscription says nothing about a gateway model.
+            return False
+    return is_runner_quota_exhausted(provider)
+
+
 def dispatch_preference(prompt, kind=None):
     """Resolve only an already requested subtask, never a main chat message."""
     rules = preferences.parse(preferences.read())
@@ -339,6 +354,7 @@ def dispatch_preference(prompt, kind=None):
 
 
 def resolve_route(provider, model=None, prompt="", kind=None, effort="", *, allow_quota_fallback=True):
+    pinned = provider != "auto" and model not in (None, "", "default")
     available = routes()
     if provider == "auto" and prompt:
         rule = dispatch_preference(prompt, kind)
@@ -380,7 +396,7 @@ def resolve_route(provider, model=None, prompt="", kind=None, effort="", *, allo
     if provider == "codex" and codex_catalog.provider_for(chosen_model):
         return provider, chosen_model, None
     if is_runner_quota_exhausted(provider):
-        if not allow_quota_fallback:
+        if pinned or not allow_quota_fallback:
             raise HTTPException(429, "所选执行器额度已耗尽")
         for backup in ("agy", "codex", "ollama", "deepseek"):
             if backup == "deepseek" and not config.USE_DEEPSEEK:
@@ -484,6 +500,7 @@ def enqueue_for_message(
     _dispatch_fingerprint: str | None = None,
     _instruction: str | None = None,
     _event_ref: str | None = None,
+    _operation=None,
 ):
     """Share runner and workspace setup; the trusted caller supplies the origin."""
     from backend.core import event_analysis
@@ -548,8 +565,12 @@ def enqueue_for_message(
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         if project:
+            if _operation:
+                _operation.reserve(db)
             existing = owned_tasks.find_dispatch(db, _owner, _dispatch_key, _dispatch_fingerprint)
             if existing:
+                if _operation:
+                    _operation.complete(db, {"subtask_id": existing["id"]}, task_id=existing["id"])
                 return existing
         else:
             message_id = storage.reply_anchor(db, message_id)
@@ -657,6 +678,8 @@ def enqueue_for_message(
         if domain:
             db.notify("topics")
         event(db, row)
+        if _operation:
+            _operation.complete(db, {"subtask_id": row["id"]}, task_id=row["id"])
         return dict(row)
 
 
@@ -2398,6 +2421,10 @@ def continuation_task_item(row):
 
 
 def _fallback_route(db, row, error, result=None) -> tuple[str, str] | None:
+    if _json_object(row["runner_meta"]).get("failure_kind") in (
+        "quota_exhausted", "login_required", "model_unavailable",
+    ):
+        return None
     if blocker_kind(row, db=db) in ("human_gate", "env_sandbox"):
         return None
     context = _json_object(row["retry_context"])
@@ -2670,6 +2697,9 @@ def finish(
         result = redact_plugin_secret(result)
     if isinstance(error, str):
         error = redact_plugin_secret(error)
+        if status == "failed" and (kind := failure_kind(error)):
+            meta = {**(meta or {}), "failure_kind": kind}
+            error = failure_notice(kind)
     with ExitStack() as staged:
         image_fields = closeout.image_fields(result)
         images = []
@@ -2728,6 +2758,7 @@ def finish(
         stored_report_chars = new_report_chars if new_report_path else row["report_chars"]
 
         merged_meta = _json_object(row["runner_meta"])
+        merged_meta.pop("failure_kind", None)
         if isinstance(meta, dict):
             merged_meta.update({k: v for k, v in meta.items() if k != "resumed_from_subtask_id"})
         delivery_reply = _delivery_reply(
@@ -3045,7 +3076,7 @@ def _cancel(db, tid):
 def _signal_cancel(tid, row):
     from backend.safety.broker import get_approval_broker
 
-    get_approval_broker().cancel_for_subtask(tid, "子任务已停止")
+    get_approval_broker().cancel_for_subtask(tid, "子任务已停止", attempt=row["attempt"])
     with _waiting_approval_lock:
         _waiting_approval_counts.pop(tid, None)
         _waiting_approval_tids.discard(tid)
@@ -4234,17 +4265,23 @@ async def execute(task: dict):
         error = str(exc)
         auto_fallback = False
     except runners.RuntimeFailure as exc:
-        error = str(exc) or "模型服务执行失败"
+        meta = meta or {}
+        error = describe_failure(exc, meta) or "模型服务执行失败"
         if isinstance(exc, runners.RuntimeIndeterminateTurn):
             auto_fallback = False
             meta = {**(meta or {}), "indeterminate_turn": True}
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
-        error = f"模型服务返回 HTTP {code}"
+        meta = meta or {}
+        error = describe_failure(exc, meta) if failure_kind(exc) else f"模型服务返回 HTTP {code}"
         auto_fallback = code >= 500 or code in (408, 429)
     except HTTPException as exc:
         error = str(exc.detail)
         auto_fallback = exc.status_code == 429
+        if auto_fallback and failure_kind(error, 429) == "quota_exhausted":
+            meta = {**(meta or {}), "failure_kind": "quota_exhausted"}
+            error = failure_notice("quota_exhausted")
+            auto_fallback = False
     except (
         httpx.HTTPError,
         ValueError,

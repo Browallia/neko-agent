@@ -450,7 +450,8 @@ async def submit(mid, card, mode, text, guard, client_id):
             from backend.runtime import session_input
 
             choice = answer.get("custom_text") or answer.get("label")
-            with session_input.incoming(package, {"choice": choice}, [key.rsplit(":", 1)[-1]]):
+            with session_input.incoming(package, {"choice": choice}, [key.rsplit(":", 1)[-1]],
+                                        source="decision", reference=[key, revision, mid]):
                 result = await host.perform(package, instance, resolve)
         except HTTPException as exc:
             raise HTTPException(exc.status_code, clean(exc.detail)) from None

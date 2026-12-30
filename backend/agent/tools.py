@@ -523,7 +523,10 @@ def execute_tool(
                     from backend.runtime import session_input
 
                     subjects = [v for k, v in args.items() if k.endswith("_id") and k != "request_id"]
-                    with session_input.incoming(package, args, subjects, message_id=caller.user_message_id):
+                    with session_input.incoming(package, args, subjects, message_id=caller.user_message_id,
+                                                source="neko", reference=caller.user_message_id,
+                                                direct=caller.user_message_id == caller.message_id == turn.get("id")
+                                                and "_continuation_context" not in turn):
                         result = service.invoke_sync(name, args, binding)
                 else:
                     result = service.invoke_sync(name, args, binding)
@@ -737,7 +740,7 @@ def execute_tool(
                     raise ValueError("未知执行器")
                 # An explicit Hub selection already reflects the current turn and memory.
                 # Only auto should fall back to legacy routing rules.
-                if provider != "auto" and subtasks.is_runner_quota_exhausted(provider):
+                if provider != "auto" and subtasks.route_exhausted(provider, model):
                     raise HTTPException(
                         429, "指定执行器额度不足，未改派。请确认是否更换执行器。"
                     )

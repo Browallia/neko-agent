@@ -6,8 +6,11 @@ import importlib.abc
 import importlib.util
 import inspect
 import sys
+from collections import OrderedDict
 from pathlib import PurePosixPath
+from threading import Lock
 from types import MappingProxyType
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from backend.plugins import secrets
@@ -194,14 +197,42 @@ def validate_entry(package, instance, resolve_channel):
         resolve_channel(instance, channel["id"])
 
 
+class AccessEpochs:
+    """Per generation. Eviction expires old turns and queued inputs, never revives them."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._epochs = OrderedDict()
+
+    def issue(self, project, sid):
+        key = project, sid
+        with self._lock:
+            if key not in self._epochs:
+                if len(self._epochs) >= 128:
+                    self._epochs.popitem(last=False)
+                self._epochs[key] = uuid4().hex
+            self._epochs.move_to_end(key)
+            return self._epochs[key]
+
+    def current(self, project, sid):
+        with self._lock:
+            return self._epochs.get((project, sid))
+
+    def invalidate(self, project, sid):
+        with self._lock:
+            self._epochs.pop((project, sid), None)
+
+
 class PluginGeneration:
     """Bind callbacks to this instance, never to the plugin ID alone on reload."""
 
     def __init__(self, package, *, deliver, perform, note_result):
         self.package = package
+        self.codex_epochs = AccessEpochs()
         self.permissions = frozenset(package.manifest["permissions"])
         self.instance = None
         self.loading = True
+        self.owner_ready = asyncio.Event()
         self._deliver = deliver
         self._perform = perform
         self._note_result = note_result

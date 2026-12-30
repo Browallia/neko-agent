@@ -34,6 +34,8 @@ from backend.runtime.tool_output import POLICIES, encode, format_tool_output
 
 APP_MCP_NAME = "neko_app"
 APP_MCP_ADAPTER = "app_mcp"
+# Allow for approval and the HTTP bridge timeout before Codex cancels a tool.
+APP_TOOL_TIMEOUT = 680
 PLUGIN_BRIDGE_PATH = "/internal/plugins/mcp"
 
 # Native workers never receive the host-wide hook secret. These grants only
@@ -44,7 +46,7 @@ _DISPATCH_PROCESS = uuid.uuid4().hex
 
 @contextmanager
 def scoped_grant(turn, lead=None):
-    key = ("owner:" if lead else "worker:") + secrets.token_urlsafe(32)
+    key = ("session:" if lead else "worker:") + secrets.token_urlsafe(32)
     _grants[key] = (turn, lead)
     try:
         yield key
@@ -53,7 +55,10 @@ def scoped_grant(turn, lead=None):
 
 
 def lookup_grant(key):
-    return _grants.get(key)
+    grant = _grants.get(key)
+    if grant and (lead := grant[1]) and (lead.cancel.is_set() or lead.closed.is_set()):
+        return None
+    return grant
 
 
 _INVOKE_APP_TOOL = types.Tool(
@@ -175,6 +180,13 @@ def _safety_secret() -> str:
         return ""
 
 
+def matches_session(ctx, key):
+    """A scoped bearer can only serve its explicit catalog, never personal tools."""
+    if key.startswith("session:"):
+        return isinstance(ctx.get("session_tools"), dict)
+    return ":" not in key and "session_tools" not in ctx
+
+
 def _load_context() -> dict[str, Any]:
     ctx_path = os.getenv("NEKO_APP_CONTEXT_FILE", "").strip()
     if not ctx_path:
@@ -183,11 +195,11 @@ def _load_context() -> dict[str, Any]:
         data = json.loads(Path(ctx_path).read_text(encoding="utf-8"))
         if isinstance(data, dict):
             key = _safety_secret()
-            if ":" in key and not key.startswith(("owner:", "worker:")):
+            if ":" in key and not key.startswith(("session:", "worker:")):
                 return {"unavailable": True}  # Unknown or retired scoped grant.
             if key.startswith("worker:") or os.getenv("NEKO_SUBTASK_ID"):
                 return {"plugin_only": True, "turn": data.get("turn") or {}}
-            if key.startswith("owner:") and "owner_tools" not in data:
+            if not matches_session(data, key):
                 return {"unavailable": True}
             return data
     except (OSError, json.JSONDecodeError):
@@ -433,11 +445,11 @@ def execute_mcp_call(
     args = arguments if isinstance(arguments, dict) else {}
     if ctx.get("unavailable"):
         return {"ok": False, "error": "当前工具授权不可用"}
-    if "owner_tools" in ctx:
-        if request_id is None or name not in ctx["owner_tools"]:
+    if "session_tools" in ctx:
+        if request_id is None or name not in ctx["session_tools"]:
             return {"ok": False, "error": "本会话不能使用此工具"}
         return _plugin_rpc({
-            "operation": "owner_tool", "name": name, "arguments": args,
+            "operation": "session_tool", "name": name, "arguments": args,
             "call_id": str(request_id),
         }, timeout=660) or {"ok": False, "error": "会话工具授权已失效"}
     turn = ctx.setdefault("turn", {})
@@ -633,6 +645,8 @@ def execute_mcp_call(
 def _exposed_tools(ctx):
     from backend.agent import tool_schemas
 
+    if "session_tools" in ctx:
+        return set(ctx["session_tools"])
     if ctx.get("plugin_only"):
         exposed = {"search_tools"}
     else:
@@ -644,7 +658,7 @@ def _exposed_tools(ctx):
 
 
 def advertises_list_subtasks(ctx):
-    return bool(ctx is not None and not ctx.get("unavailable") and "owner_tools" not in ctx
+    return bool(ctx is not None and not ctx.get("unavailable")
                 and "list_subtasks" in _exposed_tools(ctx))
 
 
@@ -664,15 +678,10 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
         return []
     if (ctx.get("turn") or {}).get("_plugin_event"):
         return []
-    if "owner_tools" in ctx:
-        return [
-            types.Tool(name=name, description=schema["function"]["description"],
-                       inputSchema=schema["function"]["parameters"])
-            for name, schema in ctx["owner_tools"].items()
-        ]
     exposed = _exposed_tools(ctx)
     tools: list[types.Tool] = []
-    for schema in tool_schemas.TOOLS:
+    catalog = ctx.get("session_tools")
+    for schema in catalog.values() if catalog is not None else tool_schemas.TOOLS:
         fn = schema["function"]
         name = fn["name"]
         if name in exposed:
@@ -683,7 +692,8 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
                     inputSchema=_wire_parameters(fn["parameters"]) if name == "present_options" else fn["parameters"],
                 )
             )
-    tools.append(_INVOKE_APP_TOOL)
+    if catalog is None:
+        tools.append(_INVOKE_APP_TOOL)
     return tools
 
 
@@ -712,13 +722,15 @@ class ReloadingContext:
                 secret_file = os.getenv("PA_SAFETY_SECRET_FILE")
                 key = _safety_secret()
                 if (os.getenv("NEKO_SUBTASK_ID") or (secret_file and not key)
-                        or ":" in key):
+                        or key.startswith("worker:")):
                     raise ValueError
                 if raw == self.raw:
+                    if self.state is None or not matches_session(self.state.ctx, key):
+                        raise ValueError
                     return self.state
                 ctx = json.loads(raw)
                 if (not isinstance(ctx, dict) or ctx.get("active") is not True
-                        or ctx.get("plugin_only") or "owner_tools" in ctx or ctx.get("unavailable")):
+                        or ctx.get("plugin_only") or not matches_session(ctx, key) or ctx.get("unavailable")):
                     raise ValueError
                 turn, nonce, seq = ctx["turn"], ctx["turn_nonce"], ctx["steer_seq"]
                 if (not isinstance(turn, dict) or turn.get("subtask_id") or not isinstance(nonce, str)
@@ -868,7 +880,7 @@ async def main() -> None:
     web = None
     web_names = frozenset()
     if (os.getenv("NEKO_APP_WEB_TOOLS") == "1" and not ctx.get("plugin_only")
-            and "owner_tools" not in ctx and not ctx.get("unavailable")):
+            and not ctx.get("unavailable")):
         from backend.runtime import web_mcp
         from backend.runtime.web_tools import WEB_TOOLS
 

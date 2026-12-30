@@ -31,14 +31,17 @@ from backend.runtime.adapters.process import (
     JsonRpcError,
     RuntimeOutputTooLarge,
     RuntimeTransportClosed,
+    bounded_cleanup,
     cli_env,
     managed_process,
     subtask_env,
 )
-from backend.runtime.app_mcp import APP_MCP_NAME, codex_app_mcp_args
+from backend.runtime.app_mcp import APP_MCP_NAME, APP_TOOL_TIMEOUT, codex_app_mcp_args
 from backend.runtime.development import effective_workdir, environment
 from backend.runtime.request_errors import (
+    ModelFailure,
     RuntimeRequestRejected,
+    failure_kind,
     runtime_request_failure,
 )
 from backend.runtime.step_summary import (
@@ -111,6 +114,12 @@ def _turn_failure(label, error):
             (v.get("httpStatusCode") for v in info.values() if isinstance(v, dict)),
             None,
         ) if isinstance(info, dict) else None
+        # When Codex intends to reconnect, message only contains the counter.
+        # Use the provider detail for classification, never display that body.
+        if status in (401, 402, 403, 429):
+            kind = failure_kind(f"{message} {error.get('additionalDetails') or ''}", status)
+            if kind:
+                return ModelFailure(kind)
     else:
         message, status = str(error or ""), None
     return runtime_request_failure(f"{label}：{message or '未知错误'}", status=status)
@@ -305,7 +314,7 @@ def _thread_id(result, turn: RuntimeTurn) -> str:
     value = thread.get("id") if isinstance(thread, dict) else None
     if not isinstance(value, str) or not value:
         raise RuntimeFailure("Codex 未返回有效 thread_id")
-    if turn.owner_tools or turn.require_session:
+    if turn.require_session:
         try:
             actual = str(uuid.UUID(value))
             expected = str(uuid.UUID(turn.session_id)) if turn.session_id else None
@@ -410,14 +419,13 @@ class CodexAppServerAdapter:
             resident_common.digest(configs),
         )
 
-    def _project_overrides(self, workdir, *, auxiliary=False, web_mcp=False):
+    def _isolated_overrides(self, workdir, *, web_mcp=False):
         # Codex merges TOML tables: `mcp_servers={}` does not clear lower layers.
         argv = ["-c", "features.apps=false", "-c", "features.plugins=false",
                 "-c", "features.code_mode=false"]
-        if auxiliary:
-            argv.extend(["-c", "features.skill_mcp_dependency_install=false",
+        argv.extend(["-c", "features.skill_mcp_dependency_install=false",
                          "-c", "features.in_app_browser=false"])
-        reserved = set() if auxiliary else {APP_MCP_NAME, MCP_NAME}
+        reserved = set()
         if web_mcp:
             reserved.add(MCP_NAME)
         for name, _ in self._mcp_configs(workdir):
@@ -655,10 +663,11 @@ class CodexAppServerAdapter:
             raise RuntimeFailure("DeepSeek 模型或密钥不可用")
 
         allow_native_tools = turn.allow_native_tools and not turn.auxiliary
-        argv = self._command(
+        command = dict(
             model=model, allow_native_tools=allow_native_tools, auxiliary=turn.auxiliary,
-            web_search=turn.web_backend in ("", "native", "hybrid")
+            web_search=turn.web_backend in ("", "native", "hybrid"),
         )
+        argv = self._command(**command)
         if not self.profile and model.startswith("provider/"):
             try:
                 model = codex_catalog.upstream_model(model, codex_catalog.provider_for(model))
@@ -671,21 +680,13 @@ class CodexAppServerAdapter:
             # Enable networking without expanding filesystem grants.
             argv.extend(["-c", "sandbox_workspace_write.network_access=true",
                          "-c", "sandbox_workspace_write.writable_roots=[]"])
-        if turn.owner_tools:
-            if allow_native_tools:
-                raise RuntimeFailure("项目工具配置不可用")
-            if not turn.app_mcp_context or turn.app_mcp_web:
-                raise RuntimeFailure("项目工具配置不可用")
-            if not turn.owner_web and (turn.web_mcp or turn.web_backend != "off"):
-                raise RuntimeFailure("项目工具配置不可用")
-            argv.extend(self._project_overrides(turn.workdir))
         app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
         standalone_web = turn.web_mcp and not app_web
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
         if turn.isolated_auxiliary and turn.app_mcp_context:
             raise RuntimeFailure("Auxiliary inference does not support app tools")
         if turn.isolated_auxiliary:
-            argv.extend(await asyncio.to_thread(self._project_overrides, workdir, auxiliary=True, web_mcp=standalone_web))
+            argv.extend(await asyncio.to_thread(self._isolated_overrides, workdir, web_mcp=standalone_web))
         if standalone_web:
             argv.extend(codex_mcp_args(turn.trust_turn_id, public_only=turn.isolated_auxiliary))
         development = bool(turn.development and turn.subtask_id and allow_native_tools
@@ -693,7 +694,7 @@ class CodexAppServerAdapter:
         base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)
         c1 = bool(
             turn.app_mcp_list_subtasks and turn.app_mcp_context and not use_bridge
-            and not (turn.owner_tools or turn.auxiliary or turn.subtask_id is not None)
+            and not (turn.auxiliary or turn.subtask_id is not None)
             and os.getenv("NEKO_CODEX_LIST_SUBTASKS_C1") != "0"
         )
         pool = codex_resident.eligible_host(turn, use_bridge=use_bridge)
@@ -724,10 +725,18 @@ class CodexAppServerAdapter:
         ) if pool else None)
 
         def app_args(ctx_path, secret_path):
-            return codex_app_mcp_args(
+            if not turn.app_mcp_context:
+                return []
+            args = codex_app_mcp_args(
                 ctx_path, safety_hook_url=turn.safety_hook_url,
                 safety_secret_file=secret_path, web_tools=app_web,
-            ) if turn.app_mcp_context else []
+            )
+            if turn.main_session:
+                # Tool search can run before an optional server finishes starting.
+                # Keep approvals alive for the duration of the host broker wait.
+                prefix = f"mcp_servers.{APP_MCP_NAME}"
+                args.extend(["-c", f"{prefix}.required=true", "-c", f"{prefix}.tool_timeout_sec={APP_TOOL_TIMEOUT}"])
+            return args
 
         @asynccontextmanager
         async def connection():
@@ -749,7 +758,7 @@ class CodexAppServerAdapter:
                 return
             cold_argv = argv + app_args(turn.app_mcp_context, turn.safety_secret_file)
             bridge = (codex_deepseek.bridge(
-                model, cold_argv, base_env, allow_tools=allow_native_tools or turn.owner_tools or turn.web_mcp,
+                model, cold_argv, base_env, allow_tools=allow_native_tools or turn.web_mcp,
                 metered_request=turn.metered_request,
             ) if use_bridge else nullcontext(base_env))
             selection = (resident_common.main_slot("codex")
@@ -763,7 +772,7 @@ class CodexAppServerAdapter:
                         yield None, rpc, experimental
                     finally:
                         if isinstance(rpc, JsonRpcChannel):
-                            await rpc.close()
+                            await bounded_cleanup(rpc.close(), .2)
 
         async with turn.timeout_context():
             for attempt in range(2 if pool else 1):
@@ -886,12 +895,12 @@ class CodexAppServerAdapter:
                     failure = _turn_failure("Codex 会话恢复失败", exc.detail)
                     if isinstance(failure, RuntimeRequestRejected) and failure.invalid_history:
                         raise failure from exc
-                if turn.require_session or turn.owner_tools:
+                if turn.require_session:
                     raise RuntimeFailure("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
                 thread_result = None
 
         if thread_result is None:
-            if turn.require_session or (turn.owner_tools and turn.session_id):
+            if turn.require_session:
                 raise RuntimeFailure("缺少已绑定的 Codex 会话，已停止执行")
             if c1:
                 thread_opts["dynamicTools"] = _list_subtasks_dynamic_tools()
@@ -1256,12 +1265,20 @@ class CodexAppServerAdapter:
                                 "first_step_cached_input_tokens": last.get("cachedInputTokens", 0),
                             }
                     elif method == "error":
-                        if params.get("willRetry"):
-                            continue
                         err = params.get("error")
                         if isinstance(err, dict):
                             err = {**params, **err}
-                        raise _turn_failure("Codex 流式错误", err or params)
+                        failure = _turn_failure("Codex 流式错误", err or params)
+                        if params.get("willRetry"):
+                            if not isinstance(failure, ModelFailure) or failure.kind not in (
+                                "quota_exhausted", "login_required", "model_unavailable",
+                            ):
+                                continue
+                            if turn_id:
+                                await bounded_cleanup(rpc.request(
+                                    "turn/interrupt", {"threadId": thread_id, "turnId": turn_id},
+                                ), .4)
+                        raise failure
                     elif method == "turn/completed":
                         turn_obj = params.get("turn") or {}
                         if conn and turn_obj.get("id") != turn_id:
@@ -1341,13 +1358,10 @@ class CodexAppServerAdapter:
                         )
                         return
             except asyncio.CancelledError:
-                with suppress(OSError, ValueError, RuntimeError, TimeoutError):
-                    async with asyncio.timeout(0.4):
-                        if turn_id:
-                            await rpc.request(
-                                "turn/interrupt",
-                                {"threadId": thread_id, "turnId": turn_id},
-                            )
+                if turn_id:
+                    await bounded_cleanup(rpc.request(
+                        "turn/interrupt", {"threadId": thread_id, "turnId": turn_id},
+                    ), .4)
                 raise
 
 

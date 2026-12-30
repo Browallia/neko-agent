@@ -20,7 +20,7 @@ from backend.plugins.secrets import redact_data
 from backend.safety.secret_detector import redact_secret_fields, redact_secrets
 
 
-async def dispatch(router, request, path, package=None):
+async def dispatch(router, request, path, package=None, interactive=False):
     scope = dict(request.scope, path=path, root_path="", path_params={})
     partial = False
     for route in router.routes:
@@ -40,8 +40,18 @@ async def dispatch(router, request, path, package=None):
                         fields = await incoming.json()
                     except (ValueError, UnicodeError):
                         fields = None
+                    if isinstance(fields, dict) and path.rstrip("/") == "/projects" and "goal" in fields:
+                        with session_input.incoming(package, fields, (), source="create"):
+                            return await handler(incoming)
                     if isinstance(fields, dict) and "request_id" in fields:
-                        with session_input.incoming(package, fields, incoming.path_params.values()):
+                        source = "user" if re.fullmatch(r"/projects/[^/]+/messages/?", path) else None
+                        target = re.fullmatch(r"/projects/([^/]+)/tasks/([0-9]+)/cancel/?", path)
+                        if target:
+                            with session_input.incoming(package, fields, [target[1]], source="cancel",
+                                                        reference=int(target[2])):
+                                return await handler(incoming)
+                        with session_input.incoming(package, fields, incoming.path_params.values(), source=source,
+                                                    user_text=fields.get("text") if interactive else None):
                             return await handler(incoming)
                 return await handler(incoming)
             except RequestValidationError:
@@ -200,7 +210,7 @@ class ManagedStream(StreamingResponse):
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
-async def invoke(service, package, request, subpath):
+async def invoke(service, package, request, subpath, *, interactive=False):
     if (
         not package
         or not package.enabled
@@ -214,10 +224,14 @@ async def invoke(service, package, request, subpath):
     def sanitize(value):
         return redact_data(redact_secret_fields(value), package.secrets.values())
 
+    runtime = getattr(getattr(instance, "ctx", None), "runtime", None)
+    control = (request.method == "POST" and getattr(runtime, "supports_live_input", False)
+               and re.fullmatch(r"projects/[^/]+/(messages|stop|pause|resume|messages/[^/]+/stop|tasks/\d+/cancel)/?", subpath))
     try:
         response = await service.perform(
-            package, instance, dispatch, package.router, request, "/" + subpath, package,
+            package, instance, dispatch, package.router, request, "/" + subpath, package, interactive,
             read_request=request.method in {"GET", "HEAD"},
+            **({"control": True} if control else {}),
         )
     except StarletteHTTPException as exc:
         raise HTTPException(exc.status_code, sanitize(exc.detail)) from None

@@ -141,6 +141,8 @@ def test_local_read_permissions_are_distinct_and_revocable(tmp_path, monkeypatch
     port = sdk.RuntimeExecutionPort(_authorized=permissions.__contains__)
     assert port.codex_history_home() == tmp_path.resolve()
     with pytest.raises(PermissionError):
+        port.require_codex_session_access("11111111-1111-4111-8111-111111111111", operation="read")
+    with pytest.raises(PermissionError):
         port.inspect_repository(tmp_path)
     permissions.clear()
     with pytest.raises(PermissionError):

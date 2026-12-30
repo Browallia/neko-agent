@@ -897,15 +897,18 @@ class LocalTools:
                 exceptions.append(f'(require-not (literal (param "{key}")))')
         profile += r'(deny file-read* (require-all (regex #"/\.env[^/]*(/|$)") ' + " ".join(exceptions) + '))\n'
         profile += r'(deny file-write* (regex #"/\.env[^/]*(/|$)"))' + '\n'
+        shared_config = self.git_dir.parent.parent / "config" if self.git_dir else None
         for n, path in enumerate(sorted(self.sensitive_paths)):
             target = path.resolve()
             if (
                 target.is_relative_to(self.base)
-                or (self.git_dir and path == self.git_dir.parent.parent / "config")
+                or path == shared_config
                 or any(target.is_relative_to(root) for root in roots)
             ):
                 argv.extend(["-D", f"PRIVATE{n}={target}"])
-                profile += f'(deny file-read* file-write* (subpath (param "PRIVATE{n}")))\n'
+                # Git tolerates an absent config, but aborts even status on EPERM.
+                error = " (with errno ENOENT)" if path == shared_config else ""
+                profile += f'(deny file-read* file-write*{error} (subpath (param "PRIVATE{n}")))\n'
         return [*argv, "-p", profile]
 
     async def _spawn(self, argv, directory, env, limit, cancel_event):

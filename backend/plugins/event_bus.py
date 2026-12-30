@@ -304,7 +304,19 @@ class EventBus:
                 try:
                     from backend.plugins.quotas import call
 
-                    outcome = await call(handler, event, dict(data))
+                    chain = _CAUSAL_CHAIN.get()
+                    if (incoming and not incoming[2] and chain and hook["event"] == event
+                            and plugin_manifest.validate_publish_pattern(chain[-1], event)
+                            and isinstance(data.get("project_id"), str) and data.get("delivery_id")
+                            and isinstance(data.get("event_keys"), list)):
+                        from backend.runtime import session_input
+
+                        # Freeze the publisher's envelope before the receiving hook can mutate it.
+                        with session_input.incoming(package, {}, [data.get("project_id")], source="forge",
+                                                    reference=json.loads(json.dumps(data))):
+                            outcome = await call(handler, event, dict(data))
+                    else:
+                        outcome = await call(handler, event, dict(data))
                 finally:
                     # Child tasks inherit the context but cannot retain host privileges.
                     context.active = False

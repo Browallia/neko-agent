@@ -198,7 +198,14 @@ def test_task_card_keeps_only_forge_workspace_coordinates(tmp_path):
     (Path(binding["path"]) / "private.txt").write_text("任务材料")
     subtasks.finish(tid, 1, "done", "完成", workspace_snapshot=subtask_workspaces.capture(binding))
     card, = owned_tasks.list_tasks(A)
-    assert card["workspace"] == {k: binding[k] for k in ("repo", "path", "branch")}
+    # The test checkout may itself live under /Users or /home.
+    from backend.runtime.step_summary import redact_sensitive
+
+    assert card["workspace"] == {
+        "repo": redact_sensitive(binding["repo"]),
+        "path": redact_sensitive(binding["path"]),
+        "branch": binding["branch"],
+    }
     assert card["owner"] == A and binding["owner"] not in json.dumps(card)
     assert "private.txt" not in json.dumps(card)
 

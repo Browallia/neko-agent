@@ -104,8 +104,8 @@ def test_port_and_worker_cannot_supply_identity(memory_trust_home):
 def test_project_resume_requires_the_original_codex_thread(memory_trust_home):
     sid = str(uuid4())
     response = {"thread": {"id": sid}}
-    assert _thread_id(response, RuntimeTurn(messages=[], owner_tools=True)) == sid
-    resumed = RuntimeTurn(messages=[], owner_tools=True, session_id=sid, require_session=True)
+    assert _thread_id(response, RuntimeTurn(messages=[])) == sid
+    resumed = RuntimeTurn(messages=[], session_id=sid, require_session=True)
     assert _thread_id(response, resumed) == sid
     for invalid in (None, {}, {"thread": {"id": "invalid"}}, {"thread": {"id": str(uuid4())}}):
         with pytest.raises(RuntimeFailure):
@@ -164,9 +164,8 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
         for prompt, preference in zip(("first-project-input", "next-project-input", "clear-project-input"), preferences, strict=True):
             monkeypatch.setattr(storage, "read_behavior", lambda value=preference: value)
             rid = str(uuid4())
-            if not sessions:
-                with session_input.incoming(port._owners.generation.package, {"request_id": rid, "text": prompt}, ["p"]):
-                    assert port.bind_session_input("p", rid, prompt)
+            with session_input.incoming(port._owners.generation.package, {"request_id": rid, "text": prompt}, ["p"]):
+                assert port.bind_session_input("p", rid, prompt)
             result = await port.run_turn(
                 dict(task, request_id=rid, prompt=prompt, input_text=prompt), [], progress, asyncio.Event(),
                 on_session=session,
@@ -174,8 +173,11 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
             assert result.error and not result.text
             assert sessions and result.meta.get("thread_id") == sessions[0], result.error
             task.update(native_session_id=sessions[0], require_session=True)
+        rid = str(uuid4())
+        with session_input.incoming(port._owners.generation.package, {"request_id": rid, "text": "do-not-send"}, ["p"]):
+            assert port.bind_session_input("p", rid, "do-not-send")
         missing = await port.run_turn(
-            dict(task, native_session_id=str(uuid4()), request_id=str(uuid4()), prompt="do-not-send"),
+            dict(task, native_session_id=str(uuid4()), request_id=rid, prompt="do-not-send", input_text="do-not-send"),
             [], progress, asyncio.Event(), on_session=session,
         )
         assert missing.error and not missing.meta.get("thread_id")
@@ -185,7 +187,7 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
         assert "first-project-input" in json.dumps(requests[1]["input"])
         assert "next-project-input" in json.dumps(requests[1]["input"])
         for i, request in enumerate(requests):
-            current = json.dumps(request["input"][-1])
+            current = json.dumps(request if i == 0 else request["input"][-1])
             assert "Shared rules (behavior.md)" in current
             if i < 2:
                 assert preferences[i] in current
@@ -194,7 +196,7 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
             tools = json.dumps(request["tools"])
             assert "neko_app" in tools
             assert {name for name in TASK_TOOLS if name in tools} == (
-                set(TASK_TOOLS) if i == 0 else {"get_subtask_result"}
+                set(TASK_TOOLS)
             )
             assert "invoke_app_tool" not in tools
 
@@ -352,7 +354,7 @@ def test_lead_task_calls_and_scoped_mcp(memory_trust_home, monkeypatch):
         turn = user_turn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
         assert set(turn.schemas) == set(TASK_TOOLS)
         descriptions = {
-            tool.name: tool.description for tool in app_mcp.list_mcp_tools({"owner_tools": turn.schemas})
+            tool.name: tool.description for tool in app_mcp.list_mcp_tools({"session_tools": turn.schemas})
         }
         assert "automatically" in descriptions["dispatch_subtask"]
         assert "this session" in descriptions["schedule_continuation"]
@@ -385,7 +387,7 @@ def test_lead_task_calls_and_scoped_mcp(memory_trust_home, monkeypatch):
         app = FastAPI()
         app.include_router(router)
         path = app_mcp.PLUGIN_BRIDGE_PATH
-        query = dict(operation="owner_tool", name="get_subtask_result",
+        query = dict(operation="session_tool", name="get_subtask_result",
                      call_id="tool-3", arguments={"subtask_id": tid})
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url="http://localhost") as client:
@@ -477,13 +479,13 @@ def test_codex_mcp_isolated_and_usable(memory_trust_home, monkeypatch):
     workspace = memory_trust_home / "workspace"
     (workspace / ".codex").mkdir(parents=True)
     (workspace / ".codex/config.toml").write_text('[mcp_servers.other]\ncommand="unused"\n')
-    assert "mcp_servers.other.enabled=false" in CodexAppServerAdapter()._project_overrides(workspace)
+    assert "mcp_servers.other.enabled=false" in CodexAppServerAdapter()._isolated_overrides(workspace)
 
     async def run():
         access = access_for(manager.PluginManager(memory_trust_home))
         lead = user_turn(access, access.owner("p"), uuid4(), asyncio.Event(), workspace)
         ctx = memory_trust_home / "context.json"
-        ctx.write_text(json.dumps({"owner_tools": lead.schemas}))
+        ctx.write_text(json.dumps({"session_tools": lead.schemas}))
         app = FastAPI()
         app.include_router(router)
         server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off", ws="none"))
@@ -554,6 +556,8 @@ def test_codex_mcp_isolated_and_usable(memory_trust_home, monkeypatch):
 @pytest.mark.skipif("NEKO_DEV_PROJECTS_SOURCE" not in os.environ, reason="需要独立项目插件源码目录")
 def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
     """Cross-repository merge gate; load the approved immutable source snapshot in place."""
+    # Exercise an SDK client using bind_session_input, alongside the live protocol tests.
+    monkeypatch.setattr(RuntimeExecutionPort, "supports_live_input", False)
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
 
     async def run():
@@ -571,26 +575,20 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
             assert pump and not pump.done()
             # No remote model calls: the host has no configured Codex executable.
             name = f"plugin__{PROJECT_PLUGIN}__create_project"
-            created = await host.invoke(name, {"goal": "核对实现"}, host.binding(name))
+            with session_input.incoming(package, {"goal": "核对实现"}, [], source="create"):
+                created = await host.invoke(name, {"goal": "核对实现"}, host.binding(name))
             assert created["ok"], created
             pid = created["id"]
             turn = user_turn(port._owners, f"{PROJECT_PLUGIN}/{pid}", uuid4(),
                             asyncio.Event(), memory_trust_home)
-            names = {t.name for t in app_mcp.list_mcp_tools({"owner_tools": turn.schemas})}
-            assert names == {*TASK_TOOLS, *PROJECT_TOOLS}
+            names = {t.name for t in app_mcp.list_mcp_tools({"session_tools": turn.schemas})}
+            history = {"read_codex_session", "link_codex_session"} if "link_codex_session" in turn.schemas else set()
+            assert names == {*TASK_TOOLS, *PROJECT_TOOLS, *history}
             assert not (await turn.invoke("inspect_project", {"project_id": "other"}, "1"))["ok"]
             assert not (await turn.invoke("create_project", {}, "2"))["ok"]
             inspected = await turn.invoke("inspect_project", {}, "3")
             change = {"expected_revision": inspected["data"]["revision"], "summary": "已检查"}
-            update = asyncio.create_task(turn.invoke("update_project", change, "4"))
-            broker = get_approval_broker()
-            async with asyncio.timeout(5):
-                while not (pending := broker.list_approvals(status="pending")):  # noqa: ASYNC110
-                    await asyncio.sleep(0.01)
-            (card,) = pending
-            assert card["tool_name"] == f"plugin__{PROJECT_PLUGIN}__update_project"
-            broker.resolve(card["id"], "once")
-            assert (await update)["ok"]
+            assert (await turn.invoke("update_project", change, "4"))["ok"]
             assert port.caller_owner() is None
             canonical = f"plugin__{PROJECT_PLUGIN}__inspect_project"
             assert turn.bindings["inspect_project"] is host.binding(canonical)
@@ -721,8 +719,8 @@ def test_owner_web_follows_settings_only_for_verified_input(memory_trust_home, m
 
         async def execute(task, messages, *args):
             lead = task["_lead"]
-            seen.append((runners._search_settings(lead).mode, "dispatch_subtask" in lead.schemas))
-            assert runners._search_settings(lead, auxiliary=True).mode == "off"
+            seen.append((storage.web_search_settings().mode if lead.instruction else "off", "dispatch_subtask" in lead.schemas))
+            assert runners._search_settings(auxiliary=True).mode == "off"
             if lead.direct_input:
                 fields = lead.schemas["dispatch_subtask"]["function"]["parameters"]["properties"]
                 dispatch = next(s["function"] for s in TOOLS if s["function"]["name"] == "dispatch_subtask")
@@ -738,7 +736,7 @@ def test_owner_web_follows_settings_only_for_verified_input(memory_trust_home, m
             await port.run_turn(task, [], None, asyncio.Event())
         assert seen == [("builtin", True), ("off", False)]
         assert json.dumps(TOOLS) == original
-        assert runners._search_settings(None) is settings
+        assert runners._search_settings() is settings
 
     asyncio.run(run())
 
@@ -774,7 +772,10 @@ def test_only_confirmed_delivery_skips_plain_receipts(memory_trust_home, monkeyp
 
         port = RuntimeExecutionPort(executor=model, _owners=access)
         task = dict(owner_id="p", target_provider="ollama", target_model="local", prompt="核对")
-        await port.run_turn(dict(task, request_id=str(uuid4())), [], None, asyncio.Event())
+        rid = str(uuid4())
+        with session_input.incoming(access.generation.package, {"request_id": rid, "text": "核对"}, ["p"]):
+            assert port.bind_session_input("p", rid, "核对")
+        await port.run_turn(dict(task, request_id=rid, input_text="核对"), [], None, asyncio.Event())
         if outcome == "delivered":
             with storage.database() as db:
                 db.execute("UPDATE owned_outbox SET next_at=0")
@@ -795,15 +796,14 @@ def test_read_only_worker_network_does_not_depend_on_chat_or_resident_flags():
     worker = RuntimeTurn(messages=[], subtask_id=42, sandbox="read-only", allow_native_tools=True)
     assert worker.shell_network_enabled
     assert not replace(worker, subtask_id=None, main_session=True).shell_network_enabled
-    assert not replace(worker, owner_tools=True).shell_network_enabled
     assert not replace(worker, auxiliary=True).shell_network_enabled
     assert not replace(worker, allow_native_tools=False).shell_network_enabled
     assert not replace(worker, sandbox="workspace-write").shell_network_enabled
 
 
-@pytest.mark.parametrize("owner,direct", [(False, True), (True, True), (True, False), (False, False)])
+@pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize("backend", ["builtin", "off"])
-def test_codex_chat_shell_policy(monkeypatch, owner, direct, backend):
+def test_codex_chat_shell_policy(monkeypatch, direct, backend):
     from contextlib import asynccontextmanager
 
     from backend.core import config
@@ -813,7 +813,7 @@ def test_codex_chat_shell_policy(monkeypatch, owner, direct, backend):
 
     @asynccontextmanager
     async def process(argv, *args, **kwargs):
-        assert ("shell_tool" not in argv) == (not owner)
+        assert "shell_tool" not in argv
         assert "multi_agent" in argv
         yield object()
 
@@ -823,7 +823,7 @@ def test_codex_chat_shell_policy(monkeypatch, owner, direct, backend):
                 assert params["sandbox"] == "read-only"
                 return {"thread": {"id": sid}}
             assert method == "turn/start"
-            if direct and not owner and backend != "off":
+            if direct and backend != "off":
                 assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": True}
             else:
                 assert "sandboxPolicy" not in params
@@ -845,14 +845,9 @@ def test_codex_chat_shell_policy(monkeypatch, owner, direct, backend):
 
     async def run():
         turn = RuntimeTurn(messages=[{"role": "user", "content": "查询"}], networked_read_only_shell=direct,
-                           owner_tools=owner, owner_web=owner and direct, app_mcp_context="ctx",
-                           session_id=sid, web_backend=backend if not owner or direct else "off", allow_native_tools=not owner)
+                           main_session=True, app_mcp_context="ctx",
+                           session_id=sid, web_backend=backend, allow_native_tools=True)
         assert "done" in [event.kind async for event in adapter.stream(turn)]
-        if owner:
-            from dataclasses import replace
-
-            with pytest.raises(RuntimeFailure):
-                await anext(adapter.stream(replace(turn, allow_native_tools=True)))
 
     asyncio.run(run())
 
@@ -885,7 +880,8 @@ def test_shared_rules_follow_current_behavior_without_personal_context(memory_tr
             assert shared in observed[-1] and "plugin-only" not in observed[-1]
             assert ("dispatch_subtask" in observed[-1]) == (index < 2)
             if index < 2:
-                assert shared in personal and observed[-1].count(value) == personal.count(value) == 1
+                assert harness.build_shared_rules(can_delegate=True) in personal
+                assert observed[-1].count(value) == personal.count(value) == 1
             for private in (harness.PERSONA_BLOCK, harness.MEMORY_RULES, "present_options", "manage_profile",
                             "cancel_subtask", harness.ROUTING_HEADING):
                 assert private not in observed[-1]
@@ -921,7 +917,7 @@ def test_native_rules_refresh_only_after_success(memory_trust_home, monkeypatch)
             await port.run_turn(task, [], None, asyncio.Event())
         assert ["behavior.md" in p for p in prompts] == [True, False, True, True, False, True, False, True]
         assert "beta" in prompts[3] and "beta" not in prompts[5]
-        assert all("check" in p and "仅查阅" in p for p in prompts)
+        assert all("check" in p and "未关联用户交办" in p for p in prompts)
 
         # The same native thread must bootstrap once for a new plugin generation.
         restarted = RuntimeExecutionPort(executor=execute, _owners=access_for(manager.PluginManager(memory_trust_home)))
@@ -950,14 +946,14 @@ def test_receipt_matching_original_text_is_not_new_user_input(memory_trust_home,
 
         async def execute(task, *args):
             lead = task["_lead"]
-            seen.append((lead.instruction, lead.direct_input, runners._search_settings(lead).mode))
+            seen.append((lead.instruction, lead.direct_input, storage.web_search_settings().mode if lead.instruction else "off"))
             return runners.RunnerResult(text="ok")
 
         port = RuntimeExecutionPort(executor=execute, _owners=access)
         task = dict(owner_id="p", request_id=body["delivery_id"], target_provider="ollama",
                     target_model="local", input_text=text, prompt=text)
         await port.run_turn(task, [], None, asyncio.Event())
-        assert seen == [(text, False, "off")]
+        assert seen == [(text, False, storage.web_search_settings().mode)]
 
     asyncio.run(run())
 
@@ -1242,5 +1238,249 @@ def test_event_cannot_register_owner_input_even_with_user_context(memory_trust_h
             assert not session_input.claim(access.owner("p"), rid, "review")
             assert execute_tool("send", args, {"id": 2})[0]
             assert session_input.claim(access.owner("p"), rid, "review").direct
+
+    asyncio.run(run())
+
+
+@pytest.mark.anyio
+async def test_codex_read_rejects_model_authority(memory_trust_home):
+    access = access_for(manager.PluginManager(memory_trust_home))
+    port = RuntimeExecutionPort(_owners=access, _authorized=lambda _: False)
+    with pytest.raises(PermissionError):
+        port.require_codex_session_access(str(uuid4()), operation="read")
+
+
+def history_host(root, monkeypatch):
+    host = manager.PluginManager(root)
+    monkeypatch.setattr(manager, "host", lambda: host)
+    access = access_for(host)
+    package = access.generation.package
+    package.manifest["permissions"].append("runtime:codex_history")
+    tools = []
+    for operation in ("read", "link"):
+        link = operation == "link"
+        props = {"session_id": {"type": "string"}, "project_id": {"type": "string"}}
+        props.update({"expected_revision": {"type": "integer"}} if link else {"before": {"type": "string"}})
+        tools.append(dict(name=f"{operation}_codex_session", risk_level="L1" if link else "L0",
+                          side_effect="write" if link else "none", description="本机历史",
+                          owner_binding={"id": "project_id"},
+                          parameters={"type": "object", "properties": props, "required": ["session_id"]}))
+    package.manifest.update(tools=tools, runtime={})
+    generation = package.generation = PluginGeneration(
+        package, deliver=host.deliver, perform=host.perform, note_result=host.note_result,
+    )
+    generation.loading = False
+    generation.instance = package.instance
+    port = RuntimeExecutionPort(_owners=OwnerAccess(host, generation), _authorized=generation.permissions.__contains__)
+    calls = []
+
+    async def invoke(name, args):
+        action = name.split("_")[0]
+        project = args.get("project_id")
+        try:
+            port.require_codex_session_access(args["session_id"], operation=action, project_id=project)
+        except PermissionError:
+            return {"ok": False, "skipped": "invalid_request"}
+        for wrong_action, wrong_project in (("unlink", project), (action, "B")):
+            with pytest.raises(PermissionError):
+                port.require_codex_session_access(args["session_id"], operation=wrong_action, project_id=wrong_project)
+        calls.append((action, project, args.get("before")))
+        return {"ok": True, "page": args.get("before") or "first"}
+
+    package.instance.invoke_tool = invoke
+    host.rebuild_tools()
+    return host, package, port, calls
+
+
+def test_main_codex_explicit_input_lifetime(memory_trust_home, monkeypatch):
+    async def run():
+        _, package, port, calls = history_host(memory_trust_home, monkeypatch)
+        sid = str(uuid4())
+        with storage.database() as db:
+            mid = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES(?,'',?,0)",
+                             (f"从这里接手 codex://threads/{sid.upper()}", subtasks.now())).lastrowid
+        ctx = SafetyContext(message_id=mid, user_message_id=mid)
+        approvals = []
+
+        async def call(action="read", *, deny=True, **args):
+            def approve(name, params, turn):
+                approvals.append((name, params))
+                return "拒绝" if deny else None
+
+            with safety_context(ctx):
+                ok, *_ = await asyncio.to_thread(
+                    execute_tool, f"plugin__{package.id}__{action}_codex_session",
+                    {"session_id": sid, **args}, {"id": mid}, request_approval=approve,
+                )
+                return ok
+
+        assert not await call(session_id=str(uuid4()))
+        assert await call()
+        assert await call(before="older")
+        assert not approvals
+        with pytest.raises(PermissionError):
+            port.require_codex_session_access(sid, operation="read")
+        assert not await call("link", project_id="A", expected_revision=2)
+        assert await call("link", project_id="A", expected_revision=2, deny=False)
+        assert len(approvals) == 2 and approvals[0][1]["project_id"] == "A"
+        ctx.user_message_id = None
+        assert not await call()
+        assert calls == [("read", None, None), ("read", None, "older"), ("link", "A", None)]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("host", [None, "", "localhost:8080"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_workbench_host(tmp_path, host, method):
+    from fastapi import Request
+
+    from backend.api.versioned_static import (
+        WORKBENCH_COOKIE,
+        VersionedStaticFiles,
+        _workbench_cookie,
+        workbench_request,
+    )
+
+    app = FastAPI()
+
+    @app.post("/api/session-input/test")
+    async def check(request: Request):
+        return workbench_request(request)
+
+    (tmp_path / "index.html").write_text("workbench")
+    app.mount("/", VersionedStaticFiles(directory=tmp_path, html=True))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8080") as client:
+            if method == "GET":
+                request = client.build_request("GET", "/", headers={"sec-fetch-dest": "document"})
+            else:
+                # Even a previously issued cookie for an empty host must fail.
+                request = client.build_request("POST", "/api/session-input/test", headers={
+                    "sec-fetch-site": "same-origin", "origin": "http://localhost:8080",
+                    "cookie": f"{WORKBENCH_COOKIE}={_workbench_cookie(host or '', 'test')}",
+                })
+            if host is None:
+                del request.headers["host"]
+            else:
+                request.headers["host"] = host
+            response = await client.send(request)
+            assert response.status_code == 200
+            if method == "GET":
+                assert (WORKBENCH_COOKIE in response.cookies) == bool(host)
+            else:
+                assert response.json() is bool(host)
+
+    asyncio.run(run())
+
+
+def test_owner_codex_only_workbench_input(memory_trust_home, monkeypatch):
+    from dataclasses import replace
+
+    from fastapi import APIRouter
+
+    from backend.api.versioned_static import VersionedStaticFiles
+
+    async def run():
+        _, package, port, calls = history_host(memory_trust_home, monkeypatch)
+        sid = str(uuid4())
+        package.router = APIRouter()
+        package.manifest["ui_slots"] = [{"slot": "workspace.nav", "isolation": "trusted_esm"}]
+
+        @package.router.post("/projects/{project}/messages")
+        async def send(project: str, body: dict):
+            assert port.bind_session_input(project, body["request_id"], body["text"])
+            return {"ok": True}
+
+        app = FastAPI()
+        app.include_router(router)
+        (memory_trust_home / "index.html").write_text("workbench")
+        app.mount("/", VersionedStaticFiles(directory=memory_trust_home, html=True))
+        headers = {"sec-fetch-site": "same-origin", "origin": "http://localhost"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            url = f"/api/session-input/{package.id}/projects/A/messages"
+            assert (await client.post(url, json={}, headers=headers)).status_code == 403
+            assert (await client.get("/", headers={"sec-fetch-dest": "document"})).status_code == 200
+            for source in ("http", "relay", "unlinked", "read", "link"):
+                rid = str(uuid4())
+                text = f"读取 {sid}" if source == "read" else f"关联 {sid} 到当前项目"
+                body = {"request_id": rid, "text": text}
+                path = f"/api/session-input/{package.id}/projects/A/messages"
+                if source == "relay":
+                    with session_input.incoming(package, body, ["A"], message_id=1):
+                        assert port.bind_session_input("A", rid, text)
+                else:
+                    if source == "http":
+                        assert (await client.post(path, json=body)).status_code == 403
+                        path = f"/api/plugins/{package.id}/api/projects/A/messages"
+                    assert (await client.post(path, json=body, headers=headers)).status_code == 200
+
+                if source == "unlinked":
+                    port.invalidate_codex_session_access(sid, project_id="A")
+
+                async def model(task, *_, origin=source):
+                    lead = task["_lead"]
+                    assert lead.direct_input
+                    read = {"session_id": sid}
+                    name = "read_codex_session"
+                    assert not (await lead.invoke(name, dict(read, project_id="B"), "spoof"))["ok"]
+                    assert not (await lead.invoke(name, dict(read, session_id=str(uuid4())), "other"))["ok"]
+                    assert (await lead.invoke(name, read, "call"))["ok"] == (origin in ("read", "link"))
+                    return RunnerResult(text="ok")
+
+                task = dict(owner_id="A", request_id=rid, target_provider="codex", input_text=text, prompt=text)
+                await replace(port, executor=model).run_turn(task, [], None, asyncio.Event())
+        assert calls == [("read", "A", None), ("read", "A", None)]
+
+    asyncio.run(run())
+
+
+def test_codex_legacy_and_main_bridge(memory_trust_home, monkeypatch):
+    from backend.api.plugins import INTERNAL_PLUGIN_PATH
+
+    async def run():
+        host, package, _, calls = history_host(memory_trust_home, monkeypatch)
+        sid = str(uuid4())
+        with storage.database() as db:
+            mid = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES(?,'',?,0)",
+                             (f"读取 {sid}", subtasks.now())).lastrowid
+        ctx = SafetyContext(message_id=mid, user_message_id=mid)
+        app = FastAPI()
+        app.include_router(router)
+        execution = ChatExecution(mid, mid, None)
+        execution.safety = ctx
+        app.state.chat_execution = execution
+        name = f"plugin__{package.id}__read_codex_session"
+        body = {"operation": "invoke", "name": name, "arguments": {"session_id": sid}, "message_id": mid}
+        headers = {"x-pa-safety-secret": get_approval_broker().hook_secret}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            async def call(payload):
+                response = await client.post(INTERNAL_PLUGIN_PATH, headers=headers, json=payload)
+                assert response.status_code == 200
+                return response.json()["ok"]
+
+            assert not await call(dict(body, message_id=mid + 1))
+            assert await call(body)
+            ctx.user_message_id = None
+            assert not await call(body)
+        assert calls == [("read", None, None)]
+
+        # The legacy combined tool still needs its normal approval.
+        ctx.user_message_id = mid
+        legacy = package.manifest["tools"][0]
+        legacy.update(side_effect="write", risk_level="L2")
+        legacy.pop("owner_binding")
+        host.rebuild_tools()
+        approvals = []
+
+        def deny(*args):
+            approvals.append(args[0])
+            return "拒绝"
+
+        with safety_context(ctx):
+            assert not execute_tool(name, body["arguments"], {"id": mid}, request_approval=deny)[0]
+        assert approvals == [name]
+        assert len(calls) == 1
 
     asyncio.run(run())

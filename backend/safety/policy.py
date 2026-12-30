@@ -893,6 +893,14 @@ class PolicyEngine:
             return str(suggested["match_key"])
         return f"fp:{tool_name}:{decision.fingerprint}"
 
+    @staticmethod
+    def _session_allow_key(session_key: str) -> str:
+        if session_key.startswith("lead:live:"):
+            parts = session_key.split(":", 3)
+            if len(parts) == 4:
+                return f"lead:{parts[2]}"
+        return session_key
+
     def allow_for_session(self, session_key: str, decision_or_key: PolicyDecision | str, tool_name: str = "") -> None:
         if isinstance(decision_or_key, PolicyDecision):
             if decision_or_key.level == "L3":
@@ -900,23 +908,26 @@ class PolicyEngine:
             key = self.session_match_key(decision_or_key, tool_name)
         else:
             key = str(decision_or_key)
+        scope = self._session_allow_key(session_key)
         with self._lock:
-            self._session_allows.add((session_key, key))
+            self._session_allows.add((scope, key))
 
     def is_session_allowed(self, session_key: str, decision: PolicyDecision, tool_name: str) -> bool:
         if decision.level == "L3":
             return False
         key = self.session_match_key(decision, tool_name)
         fp_key = f"fp:{tool_name}:{decision.fingerprint}"
+        scope = self._session_allow_key(session_key)
         with self._lock:
-            return (session_key, key) in self._session_allows or (session_key, fp_key) in self._session_allows
+            return (scope, key) in self._session_allows or (scope, fp_key) in self._session_allows
 
     def clear_session(self, session_key: str | None = None) -> None:
         with self._lock:
             if session_key is None:
                 self._session_allows.clear()
             else:
-                self._session_allows = {item for item in self._session_allows if item[0] != session_key}
+                scope = self._session_allow_key(session_key)
+                self._session_allows = {item for item in self._session_allows if item[0] != scope}
 
     # --- Narrow Persistent Rule Storage (policy.toml, 0600) ---
 
@@ -1025,7 +1036,7 @@ class PolicyEngine:
                  source="local", risk_hint=None):
         args = arguments if isinstance(arguments, dict) else {}
         ctx = bound_safety_context()
-        worker = ctx and ctx.scope_type == "subtask"
+        worker = bool(ctx and ctx.scope_type == "subtask")
         actor = ("review" if ctx.task_mode in ("research", "design", "review") else "code") if worker else "main"
         name = tool_name.strip().lower()
         shell = name in ("run_command", "bash", "shell", "exec_command", "command_execution", "terminal")
@@ -1081,10 +1092,10 @@ class PolicyEngine:
         if (not ctx and result.level != "L1") or decision.level == "L3":
             return result
         # LocalTools runs commands with a private /tmp. Do not extend this exception
-        # to file tools, project leads, plugin/MCP calls or the working directory.
+        # to file tools, plugin/MCP calls or the working directory.
         analysis_shell = False
         online = False
-        if actor == "review" and name == "run_command" and source == "local" and adapter != "project":
+        if actor == "review" and name == "run_command" and source == "local":
             from backend.core.storage import web_search_settings
 
             settings = web_search_settings()
@@ -1137,7 +1148,7 @@ class PolicyEngine:
         if analysis_shell and operation == "new_domain" and online and result.level == "L0":
             return result
         # Never relax intrinsic L3, worker containment, read-only roles or plugin grants.
-        if (ctx and actor != "review" and adapter != "project" and source != "mcp"
+        if (ctx and actor != "review" and source != "mcp"
                 and operation not in ("escape", "credential") and (operation or result.level != "L0")
                 and result.category not in ("credential", "secret_access")):
             from backend.core.storage import web_search_settings
@@ -1150,16 +1161,14 @@ class PolicyEngine:
                 result = replace(result, level=level, rule_id=f"matrix.{actor}.{operation}", suggested_rule=None,
                                  summary=f"{actor}: {operation} — {decision.preview[:160]}")
         if result.level == "L1":
+            if source == "mcp" and args.get("continue_work") is True:
+                return replace(result, suggested_rule=None)
             # Keep remembered grants exact, scoped, and below the final matrix decision.
             key = digest([actor, adapter, result.fingerprint])
             rule = {"kind": "exact_action", "pattern": key, "match_key": f"action:{key}",
                     "label": f"仅此操作及参数：{tool_name}", "category": result.category}
-            result = replace(result, suggested_rule=None if adapter == "project" else rule)
-            if adapter == "project" and args.get("continue_work") is True:
-                return result
-            if self.is_session_allowed(session_key, result, tool_name) or (
-                adapter != "project" and self._matches_persistent_rule(result, tool_name)
-            ):
+            result = replace(result, suggested_rule=rule)
+            if self.is_session_allowed(session_key, result, tool_name) or self._matches_persistent_rule(result, tool_name):
                 return replace(result, level="L0")
         return result
 

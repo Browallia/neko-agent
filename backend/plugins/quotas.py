@@ -1,6 +1,5 @@
 """Shared budgets for trusted in-process extensions. Untrusted code needs process mode."""
 
-import asyncio
 import inspect
 import json
 
@@ -11,7 +10,9 @@ MAX_HTTP = 16 * 1024 * 1024
 async def call(operation, *args):
     if inspect.iscoroutinefunction(operation):
         return await operation(*args)
-    value = await asyncio.to_thread(operation, *args)
+    from backend.runtime.live_runner import writer_thread
+
+    value = await writer_thread(operation, *args)
     return await value if inspect.isawaitable(value) else value
 
 

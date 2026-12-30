@@ -30,7 +30,7 @@ def digest(value):
 
 
 def main_turn(turn: RuntimeTurn):
-    return turn.main_session and not (turn.auxiliary or turn.owner_tools or turn.subtask_id is not None)
+    return turn.main_session and not (turn.auxiliary or turn.subtask_id is not None)
 
 
 def with_loopback_no_proxy(env):
@@ -48,7 +48,7 @@ def load_context(turn):
     try:
         ctx = json.loads(app_mcp._read_secure_file(turn.app_mcp_context))
         if (not isinstance(ctx, dict) or not isinstance(ctx.get("turn"), dict)
-                or ctx.get("plugin_only") or "owner_tools" in ctx or ctx.get("unavailable")):
+                or ctx.get("plugin_only") or ctx.get("unavailable")):
             raise ValueError
         return ctx
     except (OSError, ValueError) as exc:
@@ -163,9 +163,11 @@ class ResidentMcpHandle:
         self.context = {**ctx, "transport_token": self.transport_token, "turn": dict(ctx["turn"]), "active": True,
                         "turn_nonce": uuid.uuid4().hex, "turn_epoch": epoch, "steer_seq": 0,
                         "discovery_only": discovery_only}
+        if not turn.safety_secret_file and not app_mcp.matches_session(ctx, ""):
+            raise RuntimeFailure("会话工具授权不可用")
         if turn.safety_secret_file:
             secret = app_mcp._read_secure_file(turn.safety_secret_file)
-            if not secret.strip() or secret.strip().startswith((b"owner:", b"worker:")):
+            if not secret.strip() or not app_mcp.matches_session(ctx, secret.decode().strip()):
                 raise RuntimeFailure("主聊 MCP 授权不可用")
             app_mcp.write_private_atomic(self.secret_path, secret)
         self._publish()

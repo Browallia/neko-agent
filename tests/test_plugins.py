@@ -793,6 +793,30 @@ def test_webhook_timeout_circuit_and_recovery(
     assert INGRESS_TOKEN not in caplog.text
 
 
+def test_approved_plugin_call_consumes_token_without_codex_access(root, monkeypatch):
+    from unittest.mock import Mock
+
+    from backend.safety.broker import ApprovalGrant
+
+    name = "plugin__neko-post-reader__get_sensitive_summary"
+    package = SimpleNamespace(official=False, manifest={"permissions": []})
+    binding = (package, {"name": "get_sensitive_summary", "risk_level": "L2"}, object())
+    invoke = Mock(return_value={"ok": True})
+    host = SimpleNamespace(binding=lambda candidate: binding if candidate == name else None, invoke_sync=invoke)
+    monkeypatch.setattr(manager, "host", lambda: host)
+    broker = get_approval_broker()
+    approve = Mock(return_value=ApprovalGrant(True, "approved", token="once"))
+    consume = Mock(return_value=True)
+    monkeypatch.setattr(broker, "request_and_wait_sync", approve)
+    monkeypatch.setattr(broker, "verify_and_consume_token", consume)
+
+    assert tools.execute_tool(name, {}, {}, plugin_only=True)[0]
+    decision = approve.call_args.args[1]
+    assert decision.level == "L2"
+    consume.assert_called_once_with("once", decision.fingerprint, payload={})
+    invoke.assert_called_once_with(name, {}, binding)
+
+
 @pytest.mark.parametrize(
     ("name", "metadata", "approval_required"),
     [

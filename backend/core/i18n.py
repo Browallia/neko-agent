@@ -164,6 +164,22 @@ MESSAGES = {
         "模型调用超时，本轮已结束。可点击重试。",
         "The model request timed out. Please retry.",
     ),
+    "chat.quota_exhausted": (
+        "{provider} 当前模型的额度已用完。请切换模型，或等额度恢复后重试。",
+        "The current model on {provider} is out of quota. Switch models or retry after the quota resets.",
+    ),
+    "chat.login_required": (
+        "{provider} 登录已失效，请重新登录后重试。",
+        "Sign in to {provider} again before retrying.",
+    ),
+    "chat.model_unavailable": (
+        "{provider} 当前模型不可用，请检查模型权限或切换模型。",
+        "This model on {provider} is unavailable. Check access or switch models.",
+    ),
+    "chat.temporary": (
+        "{provider} 暂时无法连接或请求过于频繁，请稍后重试。",
+        "{provider} is temporarily unreachable or rate-limited. Please retry later.",
+    ),
     "chat.provider_error": (
         "{provider} 调用失败，请检查登录、模型权限或网络。",
         "The request to {provider} failed. Check your sign-in, model access or network connection.",
