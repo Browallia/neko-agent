@@ -44,7 +44,11 @@ class PendingMessage:
 
 @dataclass
 class TurnControl:
-    """Live multi-turn inbox and soft-interrupt controller for active subtasks."""
+    """Live inbox for active subtasks.
+
+    pop_next reserves a message. Report its final done/failed/cancelled status
+    via complete_turn, or use pending with empty text to release an unstarted claim.
+    """
 
     steer_event: asyncio.Event
     pop_next: Callable[[], Awaitable[PendingMessage | None]]
@@ -67,6 +71,7 @@ class MidLoopSteerHook:
     peek_pending: Callable[[], list[SteerMessage]]
     commit_claimed: Callable[[list[int]], None]
     reply_id: Callable[[], int]
+    mark_indeterminate: Callable[[list[int]], None] | None = None
     _wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = field(default=None, init=False)
 
     def wake_event(self):

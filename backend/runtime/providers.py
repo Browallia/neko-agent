@@ -4,8 +4,12 @@ import asyncio
 import json
 import re
 import secrets
+import shlex
 import subprocess
+import time
+from contextvars import Context
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 from typing import Literal
 
@@ -21,13 +25,19 @@ from backend.runtime.adapters import (
     dsh_acp,
     dsh_config,
 )
+from backend.runtime.adapters import copilot as copilot_adapter
 
 api = APIRouter(prefix="/api/providers")
 
-Provider = Literal["agy", "codex"]
+Provider = Literal["agy", "codex", "copilot"]
 KEY = "DEEPSEEK_API_KEY"
 _credentials = Lock()
 _LOGIN_TIMEOUT = 180
+_COPILOT_PANEL_WAIT = 1.5
+_COPILOT_PROBE_TTL = 30.0
+_copilot_probe_task: asyncio.Task[dict] | None = None
+_copilot_probe_key: tuple | None = None
+_copilot_probe_until = 0.0
 _PROBE_ERRORS = (
     OSError,
     httpx.HTTPError,
@@ -134,7 +144,11 @@ def unbind(response: Response):
 
 
 def binary(provider):
-    return config.AGY_BIN if provider == "agy" else config.CODEX_BIN
+    if provider == "agy":
+        return config.AGY_BIN
+    if provider == "copilot":
+        return copilot_adapter.copilot_binary()
+    return config.CODEX_BIN
 
 
 def cli_env():
@@ -144,11 +158,88 @@ def cli_env():
     return env
 
 
+def _copilot_login_command(exe: str, home: Path) -> str:
+    if process_control.IS_WINDOWS:
+        def quote(value: str) -> str:
+            return "'" + value.replace("'", "''") + "'"
+
+        return f"$env:COPILOT_HOME={quote(str(home))}; & {quote(exe)} login"
+    return f"COPILOT_HOME={shlex.quote(str(home))} {shlex.quote(exe)} login"
+
+
+def _copilot_account_key(exe: str, home: Path) -> tuple:
+    # Also notice a terminal login/logout without reading any credentials.
+    try:
+        modified = (home / "config.json").stat().st_mtime_ns
+    except OSError:
+        modified = None
+    return exe, home, modified
+
+
+async def _invalidate_copilot_probe() -> None:
+    global _copilot_probe_task, _copilot_probe_key
+    task, _copilot_probe_task = _copilot_probe_task, None
+    _copilot_probe_key = None
+    if task and not task.done() and task.get_loop() is asyncio.get_running_loop():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _probe_copilot(exe: str, home: Path, budget_sec: float = 25.0) -> dict:
+    global _copilot_probe_until, _copilot_probe_key
+    status = {"command": _copilot_login_command(exe, home)}
+    try:
+        health = await copilot_adapter.probe_isolated_health(timeout=budget_sec)
+        if health.available:
+            status["status"] = "ready"
+        elif health.status == "not_logged_in":
+            status.update(status="logged_out", notice=health.detail)
+        else:
+            status.update(status="unavailable", notice=health.detail)
+    except (OSError, ValueError, RuntimeError, TypeError):
+        status.update(status="unavailable", notice="未能完成检测，请稍后重试")
+    if _copilot_probe_task is asyncio.current_task():
+        _copilot_probe_key = _copilot_account_key(exe, home)
+        _copilot_probe_until = time.monotonic() + _COPILOT_PROBE_TTL
+    return status
+
+
+async def probe_copilot_async(*, budget_sec: float = 25.0) -> dict:
+    """Share one probe; a short panel wait must not cancel it for other callers."""
+    global _copilot_probe_task, _copilot_probe_key
+    exe = binary("copilot")
+    if not exe:
+        return {"status": "not_installed"}
+    home = config.resolve_copilot_home()
+    if "copilot" in _sessions:
+        return {"command": _copilot_login_command(exe, home), "status": "logged_out"}
+    key = _copilot_account_key(exe, home)
+    task = _copilot_probe_task
+    if (
+        task is None or task.cancelled() or _copilot_probe_key != key
+        or task.done() and time.monotonic() >= _copilot_probe_until
+        or not task.done() and task.get_loop() is not asyncio.get_running_loop()
+    ):
+        _copilot_probe_key = key
+        task = _copilot_probe_task = asyncio.create_task(_probe_copilot(exe, home), context=Context())
+    if not task.done():
+        await asyncio.wait((task,), timeout=budget_sec)
+    if not task.done() or task.cancelled() or task is not _copilot_probe_task:
+        return {"status": "unavailable", "probing": True}
+    return dict(task.result())
+
+
 def probe(provider, *, timeout=5, check_app_server=True):
     exe = binary(provider)
     status = {"command": f"{provider} login", "status": "not_installed"}
     if not exe:
         return status
+    if provider == "copilot":
+        try:
+            return asyncio.run(_probe_copilot(exe, config.resolve_copilot_home(), min(float(timeout), 30.0)))
+        except (OSError, ValueError, RuntimeError):
+            status.update(status="unavailable", notice="未能完成检测，请稍后重试")
+            return status
     if provider == "codex" and check_app_server:
         from backend.runtime.adapters import get_adapter
 
@@ -190,7 +281,7 @@ class Session:
 
 
 _sessions: dict[str, Session] = {}
-_locks = {name: asyncio.Lock() for name in ("agy", "codex")}
+_locks = {name: asyncio.Lock() for name in ("agy", "codex", "copilot")}
 
 
 async def stop(proc):
@@ -216,10 +307,14 @@ async def watch(provider, session):
         await stop(session.proc)
         if _sessions.get(provider) is session:
             del _sessions[provider]
+            if provider == "copilot":
+                await _invalidate_copilot_probe()
+                copilot_adapter.retire_main_session()
         await asyncio.to_thread(quotas.invalidate)
 
 
 async def shutdown():
+    await _invalidate_copilot_probe()
     sessions = list(_sessions.values())
     for session in sessions:
         await stop(session.proc)
@@ -232,9 +327,10 @@ async def shutdown():
 @api.get("/auth")
 async def auth(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    agy, codex, deepseek, dsh = await asyncio.gather(
+    agy, codex, copilot, deepseek, dsh = await asyncio.gather(
         asyncio.to_thread(probe, "agy"),
         asyncio.to_thread(probe, "codex"),
+        probe_copilot_async(budget_sec=_COPILOT_PANEL_WAIT),
         asyncio.to_thread(check_deepseek),
         dsh_config.probe_health(refresh=True),
     )
@@ -242,6 +338,7 @@ async def auth(response: Response):
     return {
         "agy": dict(agy, pending="agy" in _sessions),
         "codex": dict(codex, pending="codex" in _sessions),
+        "copilot": dict(copilot, pending="copilot" in _sessions),
         "deepseek": deepseek,
         "dsh": {
             "status": dsh.status, "notice": dsh.detail, "command": dsh_config.INSTALL,
@@ -325,6 +422,14 @@ async def login(provider: Provider, body: Login, response: Response):
         else:
             manual = body.mode == "code"
             try:
+                command = provider + " login"
+                if provider == "copilot":
+                    home = config.resolve_copilot_home()
+                    env = await asyncio.to_thread(copilot_adapter.copilot_env, home=home)
+                    command = _copilot_login_command(exe, home)
+                    await _invalidate_copilot_probe()
+                else:
+                    env = cli_env()
                 proc = await asyncio.create_subprocess_exec(
                     exe,
                     "login",
@@ -332,13 +437,18 @@ async def login(provider: Provider, body: Login, response: Response):
                     stdin=subprocess.PIPE if manual else subprocess.DEVNULL,
                     stdout=subprocess.PIPE if manual else subprocess.DEVNULL,
                     stderr=subprocess.STDOUT,
-                    env=cli_env(),
+                    env=env,
                     **process_control.subprocess_isolation_kwargs(),
                 )
-            except OSError:
-                raise HTTPException(502, "无法启动登录，请检查 CLI") from None
+            except (OSError, ValueError, copilot_adapter.RuntimeFailure) as exc:
+                detail = (
+                    exc.user_message()
+                    if isinstance(exc, copilot_adapter.CopilotFailure)
+                    else "无法启动登录，请检查 CLI"
+                )
+                raise HTTPException(502, detail) from None
             session = Session(proc, secrets.token_hex(16))
-            result = {"pending": True, "command": provider + " login"}
+            result = {"pending": True, "command": command}
             if manual:
                 try:
                     result.update(

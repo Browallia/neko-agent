@@ -23,6 +23,7 @@ RUNNER_DESCRIPTIONS = {
     "agy": "analysis/local execution",
     "codex": "code/debug/edits",
     "claude": "review/reasoning",
+    "copilot": "GitHub Copilot ACP code/chat/tools",
     "deepseek": "cloud synthesis/long-form",
     "ollama": "local/offline",
 }
@@ -102,7 +103,7 @@ def _runner_catalog_block() -> str:
         d = registry.get_descriptor(key)
         desc = d.display_name if d else RUNNER_DESCRIPTIONS.get(key, key)
         extra = f", {len(models)} models" if len(models) > 1 else ""
-        effort = ", auto effort escalation" if key in ("codex", "claude", "agy", "dsh") else ""
+        effort = ", auto effort escalation" if key in ("codex", "claude", "copilot", "agy", "dsh") else ""
         lines.append(f"- `{key}` ({desc}, default {models[0]}{extra}{effort})")
     block = "\n".join(lines) or "- No background runners available"
     return block[:340]

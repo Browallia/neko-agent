@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from backend.core import config, event_analysis, i18n, storage
+from backend.core import config, event_analysis, fs_security, i18n, storage
 from backend.core.web_search_config import WebSearchConfig
 from backend.knowledge.router import SECRET
 from backend.plugins import manager as plugins
@@ -25,6 +25,7 @@ from backend.runtime import (
     closeout,
     codex_catalog,
     codex_deepseek,
+    copilot_catalog,
     dsh_catalog,
     mcp_tools,
 )
@@ -37,6 +38,8 @@ from backend.runtime.adapters import (
 from backend.runtime.adapters.agy import agy_env as _cli_env
 from backend.runtime.adapters.base import READ_ONLY_TASK_MODES as READ_ONLY_TASK_MODES
 from backend.runtime.adapters.base import RunnerResult as RunnerResult
+from backend.runtime.adapters.base import RuntimeIndeterminateTurn
+from backend.runtime.adapters.copilot import CopilotFailure
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.adapters.process import subtask_env, wait_or_cancel
 from backend.runtime.development import effective_workdir as _safe_workdir
@@ -95,6 +98,9 @@ def _builtin_routes() -> dict[str, list[str]]:
     if claude_adapter is not None and claude_adapter.is_configured():
         claude_models = [config.CLAUDE_DEFAULT_MODEL, "claude-sonnet-4-6", "claude-opus-4-6"]
         models["claude"] = list(dict.fromkeys(filter(None, claude_models)))
+    copilot_adapter = adapters.get_adapter("copilot")
+    if copilot_adapter is not None and copilot_adapter.is_configured():
+        models["copilot"] = copilot_catalog.choices()
     if (dsh := adapters.get_adapter("dsh")) is not None and dsh.is_configured():
         models["dsh"] = dsh_catalog.choices()
     return models | http_routes()
@@ -925,13 +931,29 @@ async def run_claude(
     provider = task.get("target_provider", "claude")
     adapter = adapters.get_adapter(provider)
     is_dsh = provider == "dsh"
-    label = "DeepSeek DSH" if is_dsh else "Claude Code"
+    is_copilot = provider == "copilot"
+    language = task.get("_ui_locale", i18n.DEFAULT_LANGUAGE)
+    label = (
+        "DeepSeek DSH"
+        if is_dsh
+        else "GitHub Copilot"
+        if is_copilot
+        else "Claude Code"
+    )
     if adapter is None or (not is_dsh and not adapter.is_configured()):
-        return RunnerResult(text=None, error=f"未配置 {label}")
+        error = i18n.t("copilot.install", language) if is_copilot else f"未配置 {label}"
+        return RunnerResult(text=None, error=error)
     started = time.monotonic()
     prompt, fallback_prompt, language_rule = _native_worker_prompt(task, context_messages)
 
-    model = (task.get("target_model") or "").strip() or (dsh_catalog.choices()[0] if is_dsh else config.CLAUDE_DEFAULT_MODEL)
+    default_model = (
+        dsh_catalog.choices()[0]
+        if is_dsh
+        else copilot_catalog.choices()[0]
+        if is_copilot
+        else config.CLAUDE_DEFAULT_MODEL
+    )
+    model = (task.get("target_model") or "").strip() or default_model
     raw_effort = (task.get("target_effort") or "").strip()
     effort = ""
     if raw_effort:
@@ -976,7 +998,11 @@ async def run_claude(
             )
         ),
     )
-    meta: dict[str, Any] = {"workdir": workdir, "sandbox": sandbox, "adapter": "dsh" if is_dsh else "claude-bare"}
+    meta: dict[str, Any] = {
+        "workdir": workdir,
+        "sandbox": sandbox,
+        "adapter": "dsh" if is_dsh else "copilot-acp" if is_copilot else "claude-bare",
+    }
     completed_turns: list[str] = []
     chunks: list[str] = []
     tokens: int | None = None
@@ -1019,16 +1045,27 @@ async def run_claude(
         raise
     except TimeoutError:
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return RunnerResult(text=None, tokens=tokens, error=f"{provider} CLI 执行超时", meta=meta)
+        error = i18n.t("chat.timeout", language) if is_copilot else f"{provider} CLI 执行超时"
+        return RunnerResult(text=None, tokens=tokens, error=error, meta=meta)
     except (RuntimeFailure, OSError, ValueError) as exc:
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        if is_copilot:
+            if reason := getattr(exc, "stop_reason", None):
+                meta["finish_reason"] = reason
+            if isinstance(exc, RuntimeIndeterminateTurn):
+                meta["indeterminate_turn"] = True
+            error = (exc.user_message(language) if isinstance(exc, CopilotFailure)
+                     else i18n.t("chat.provider_error", language, provider=label))
+            partial = "".join(chunks) if reason == "max_tokens" else ""
+            return RunnerResult(text=partial or None, tokens=tokens, error=error, meta=meta)
         return RunnerResult(text=None, tokens=tokens, error=str(exc), meta=meta)
 
     meta["duration_ms"] = int((time.monotonic() - started) * 1000)
     meta["exit_code"] = 0
     final_text = _aggregate_turn_outputs([*completed_turns, "".join(chunks).strip()], workdir=workdir)
     if not final_text:
-        return RunnerResult(text=None, tokens=tokens, error=f"{provider} CLI 输出为空", meta=meta)
+        error = i18n.t("copilot.incomplete", language) if is_copilot else f"{provider} CLI 输出为空"
+        return RunnerResult(text=None, tokens=tokens, error=error, meta=meta)
     return RunnerResult(text=final_text, tokens=tokens, meta=meta)
 
 
@@ -1542,10 +1579,13 @@ async def run_subtask(
     lead: LeadTurn | None = task.get("_lead")
     if _event_task(task):
         # No plugin grants, user worktree, persistent thread or external MCP for event workers.
-        native = provider in ("agy", "codex", "claude", "dsh") or runtime_registry.is_profile(provider)
-        runner = ({"agy": run_agy, "claude": run_claude, "dsh": run_claude}.get(provider, run_codex)
-                  if native else run_api_model)
+        native = provider in ("agy", "codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)
+        runner = (
+            {"agy": run_agy, "claude": run_claude, "copilot": run_claude, "dsh": run_claude}.get(provider, run_codex)
+            if native else run_api_model
+        )
         with tempfile.TemporaryDirectory(prefix="event-worker-") as cwd:
+            await asyncio.to_thread(fs_security.protect_private_path, Path(cwd), is_dir=True)
             isolated = dict(task, workdir=cwd, native_session_id="", require_session=False)
             for key in ("_plugin_mcp", "_lead", "_isolated_checkout", "_checkout_git_dir", "_event_evidence", "_event_web"):
                 isolated.pop(key, None)
@@ -1562,7 +1602,7 @@ async def run_subtask(
                 # read-only attachment because even file-reading tools are disabled.
                 def mount():
                     path = Path(cwd) / "event-context.txt"
-                    path.write_text(evidence.text, encoding="utf-8")
+                    fs_security.atomic_write_text(path, evidence.text, private=True)
                     path.chmod(0o400)
                     return path.read_text(encoding="utf-8")
 
@@ -1583,7 +1623,7 @@ async def run_subtask(
                 )
             return await runner(isolated, context_messages, on_progress, cancel_event,
                                 on_step=on_step, on_delta=on_delta, control=control)
-    if lead and provider in ("agy", "claude", "dsh"):
+    if lead and provider in ("agy", "claude", "copilot", "dsh"):
         return RunnerResult(text=None, error="项目负责人需要支持工具的 API 模型或 Codex")
     if provider == "agy":
         return await run_agy(
@@ -1595,7 +1635,7 @@ async def run_subtask(
             on_delta=on_delta,
             control=control,
         )
-    if provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider):
+    if provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider):
         runner = run_codex if provider == "codex" or runtime_registry.is_profile(provider) else run_claude
         options = dict(on_step=on_step, on_delta=on_delta, control=control)
         dsh_readonly = provider == "dsh" and dsh_subtask_sandbox(task) == "read-only"

@@ -175,12 +175,35 @@ def custom_codex_quotas() -> dict[str, dict]:
     return cards
 
 
+def copilot():
+    from backend.runtime import copilot_catalog
+
+    stats = copilot_catalog.read_usage_stats()
+    rings = []
+    for key, unit in (("ai_credits", "AI Credits"), ("premium_requests", "Premium")):
+        amount = stats.get(key)
+        if type(amount) in (float, int) and amount > 0:
+            rings.append({"label": f"累计 {unit}", "usage_unit": unit, "amount": f"{amount:g}"})
+    return {
+        "source": "GitHub Copilot · 本地累计用量",
+        "cumulative": True,
+        "quota_exhaustion_supported": False,
+        "rings": rings,
+        "usage": stats,
+    }
+
+
 def fetch(key):
-    fn, configured = {
-        "agy": (agy, config.AGY_BIN),
-        "codex": (codex, config.CODEX_BIN),
-        "deepseek": (deepseek, config.DEEPSEEK_API_KEY),
-    }[key]
+    if key == "copilot":
+        from backend.runtime.adapters import copilot as copilot_adapter
+
+        fn, configured = copilot, copilot_adapter.copilot_binary()
+    else:
+        fn, configured = {
+            "agy": (agy, config.AGY_BIN),
+            "codex": (codex, config.CODEX_BIN),
+            "deepseek": (deepseek, config.DEEPSEEK_API_KEY),
+        }[key]
     if not configured:
         return {"source": "未配置"}
     try:
@@ -204,6 +227,7 @@ def fetch(key):
 _lock = Lock()
 _refreshing = False
 _QUOTA_SOURCES = ("agy", "codex", "deepseek")
+_SNAPSHOT_SOURCES = ("agy", "codex", "copilot", "deepseek")
 _cache = {}
 _generation = 0
 
@@ -218,7 +242,7 @@ def invalidate():
 
 def _probe_quotas():
     # ThreadPoolExecutor joins its workers at interpreter exit, even from a daemon.
-    probes = [(fetch, (key,)) for key in _QUOTA_SOURCES] + [(custom_codex_quotas, ())]
+    probes = [(fetch, (key,)) for key in _SNAPSHOT_SOURCES] + [(custom_codex_quotas, ())]
     results = []
     workers = []
 
@@ -239,7 +263,7 @@ def _probe_quotas():
         for worker in workers:
             worker.join()
     *sources, extras = results
-    data = dict(zip(_QUOTA_SOURCES, (result.result() for result in sources), strict=True))
+    data = dict(zip(_SNAPSHOT_SOURCES, (result.result() for result in sources), strict=True))
     data.update(extras.result())
     return data
 
@@ -286,6 +310,9 @@ def snapshots():
 
 def is_runner_quota_exhausted(provider):
     """Only runners with a quota source can be exhausted. Unknown is not exhausted."""
+    if provider == "copilot":
+        # ACP reports cumulative usage, not remaining quota or a verified limit signal.
+        return False
     if provider == "dsh":
         from backend.runtime.adapters import dsh_config
 

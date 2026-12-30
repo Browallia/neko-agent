@@ -11,7 +11,7 @@ import pytest
 from backend import app as web
 from backend.agent import decisions
 from backend.api.chat import ChatProgress, chat_lock, recover_chat_state
-from backend.core import config, events, storage
+from backend.core import config, events, i18n, storage
 from backend.knowledge import organizer
 from backend.plugins.sdk import (
     CodexProfileSpec,
@@ -20,7 +20,8 @@ from backend.plugins.sdk import (
     ProviderDescriptor,
     ProviderHealth,
 )
-from backend.runtime.adapters import RuntimeFailure, RuntimeHealth, codex
+from backend.runtime import copilot_catalog
+from backend.runtime.adapters import RuntimeFailure, RuntimeHealth, codex, copilot
 from backend.runtime.codex_profiles import HostCodexProfileFactory
 from backend.runtime.provider_registry import RegisteredProvider, registry
 from backend.safety.broker import get_approval_broker
@@ -141,6 +142,9 @@ def profile_runner(tmp_path, modalities):
     ("profile", True, False),
     ("profile", False, True),
     ("profile", False, False),
+    ("copilot", True, False),
+    ("copilot", False, True),
+    ("copilot", False, False),
     ("api-model", True, True),
     ("api-provider", True, True),
     ("api-none", False, True),
@@ -148,7 +152,11 @@ def profile_runner(tmp_path, modalities):
 def test_idle_upload_uses_model_vision_and_only_adds_hints_on_downgrade(
     home, monkeypatch, tmp_path, route, vision, with_text,
 ):
-    if route == "profile":
+    if route == "copilot":
+        provider = route
+        monkeypatch.setattr(web.subtasks, "routes", lambda: {"copilot": ["sample"]})
+        monkeypatch.setattr(copilot_catalog, "_CACHED_META", {"sample": {"supports_vision": vision}})
+    elif route == "profile":
         runner = profile_runner(tmp_path, ["text", "image"] if vision else ["text"])
         provider = register_route(monkeypatch, "codex_profile", runner=runner, provider_vision=not vision)
     else:
@@ -189,6 +197,51 @@ def test_idle_upload_uses_model_vision_and_only_adds_hints_on_downgrade(
         assert "获准的本机图片读取工具" in prompt
     else:
         assert calls == []
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_copilot_main_chat_steered_image_is_not_replayed_after_disconnect(home, monkeypatch, accepted):
+    enable_coalescing()
+    storage.set_settings({"ui_locale": "en", "reply_language": "en"})
+    monkeypatch.setattr(web.subtasks, "routes", lambda: {"copilot": ["auto"]})
+    active, release = threading.Event(), threading.Event()
+    calls = []
+
+    def run(turn, prompt, provider, model, **kwargs):
+        calls.append(prompt)
+        hook = turn["_execution"].steer_hook
+        active.set()
+        assert release.wait(4)
+        pending, = hook.peek_pending()
+        assert pending.images == [("image/png", PNG)] and pending.image_hints
+        if accepted:
+            hook.commit_claimed([pending.id])
+            yield final("Image received.")
+        else:
+            hook.mark_indeterminate([pending.id])
+            raise copilot.CopilotIndeterminateTurn("chat.unconfirmed_turn")
+
+    monkeypatch.setattr(web.agent, "run_turn", run)
+
+    async def verify():
+        async with client() as http:
+            await send(http, "Look at the next attachment.", "copilot")
+            try:
+                await until(active.is_set)
+                assert (await image(http, "copilot"))["status"] == "queued"
+            finally:
+                release.set()
+            await finished()
+
+    asyncio.run(verify())
+    first, second = turns()
+    assert calls == ["Look at the next attachment."]
+    if accepted:
+        assert first["merged_into_id"] == second["id"] and second["reply"] == "Image received."
+    else:
+        assert not first["merged_into_id"] and second["context_kind"] == "interrupted"
+        assert second["turn_outcome"] == "blocked"
+        assert first["reply"] == second["reply"] == i18n.t("chat.unconfirmed_turn", "en")
 
 
 @pytest.mark.parametrize("provider", ["deepseek", "ollama", "gateway"])
@@ -374,6 +427,9 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, tmp_path, mode):
                     assert pending["turn"]["attachments"][0]["name"] == "image.png"
                 else:
                     assert any("追加要求" in item.get("text", "") for item in starts[1]["input"])
+                # chat_execution is cleared before publish schedules the final
+                # chat_done delivery with call_soon_threadsafe on this same loop.
+                await asyncio.sleep(0)
                 frames = [subscriber[1].get_nowait() for _ in range(subscriber[1].qsize())]
                 assert not any(frame["type"] == "chat_steered" for frame in frames)
                 assert [(frame["type"], frame["id"]) for frame in frames

@@ -3648,11 +3648,13 @@ def task_messages(db, task):
             else:
                 base.insert(0, {"role": "system", "content": dep_digest})
     # Snapshots predate language preferences. Resolve at run time, also on retry.
-    language_rule = i18n.reply_instruction(get_settings(db))
+    settings = get_settings(db)
+    language_rule = i18n.reply_instruction(settings)
     if base and base[0].get("role") == "system":
         base[0] = {**base[0], "content": base[0]["content"] + "\n" + language_rule}
     if isinstance(task, dict):
         task["_language_rule"] = language_rule
+        task["_ui_locale"] = i18n.resolve_ui_locale(settings.get("ui_locale", ""))
         task["_dependency_digest"] = dep_digest
     return base
 
@@ -3780,13 +3782,28 @@ def _complete_subtask_turn(
     stamp = now()
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        if status == "pending":
+            # The adapter reserved a steer but never delivered it. Do not let
+            # finish() sweep it into a later result, or undo a newer attempt.
+            db.execute(
+                """UPDATE subtask_messages SET status='pending', attempt=NULL, completed_at=NULL
+                   WHERE subtask_id=? AND id=? AND role='user' AND status='processing'
+                     AND attempt IS ?""",
+                (tid, user_msg_id, attempt),
+            )
+            db.notify("subtask_progress", tid)
+            return
+        # Only the task has a cancelled state; its interrupted message is not done.
+        if status == "cancelled":
+            status = "failed"
         source = "main_chat"
         if user_msg_id is not None:
             row = db.execute(
-                "SELECT source FROM subtask_messages WHERE id=?", (user_msg_id,)
+                "SELECT source,attempt FROM subtask_messages WHERE subtask_id=? AND id=?", (tid, user_msg_id)
             ).fetchone()
-            if row:
-                source = row["source"]
+            if not row or (attempt is not None and row["attempt"] not in (None, attempt)):
+                return
+            source = row["source"]
             db.execute(
                 "UPDATE subtask_messages SET status=?, completed_at=?, attempt=coalesce(?, attempt) WHERE id=?",
                 (status, stamp, attempt, user_msg_id),
@@ -3966,7 +3983,11 @@ async def execute(task: dict):
             steer_event.clear()
         return msg
 
+    runtime_cancelled = False
+
     async def complete_turn(user_msg_id: int | None, assistant_text: str, status: str = "done") -> None:
+        nonlocal runtime_cancelled
+        runtime_cancelled |= status == "cancelled"
         await asyncio.to_thread(_complete_subtask_turn, tid, user_msg_id, assistant_text, status, attempt)
         live_buffer.reset()
 
@@ -4173,6 +4194,8 @@ async def execute(task: dict):
         reported = res.tokens
         error = res.error
         meta = res.meta
+        if meta and meta.get("indeterminate_turn"):
+            auto_fallback = False
         if session_seen and resolved_model:
             meta = {**(meta or {}), "resolved_model": resolved_model}
         if task.get("resume_from_subtask_id") and not session_seen and not error:
@@ -4189,7 +4212,20 @@ async def execute(task: dict):
         pause_hit, checkpoint = exc.hit, exc.checkpoint
     except asyncio.CancelledError:
         if not cancel_event.is_set():
-            raise
+            if not runtime_cancelled or asyncio.current_task().cancelling():
+                raise
+            # A peer can return a cancelled stop reason without a local stop request.
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute(
+                    """SELECT 1 FROM subtasks WHERE id=? AND attempt=?
+                       AND status IN ('running','waiting_approval')""", (tid, attempt)
+                ).fetchone():
+                    return
+                row = _cancel(db, tid)
+            _signal_cancel(tid, row)
+            _classify_terminal(tid)
+            return
         if pause_hit is None:
             return
     except (TimeoutError, httpx.TimeoutException):
@@ -4199,6 +4235,9 @@ async def execute(task: dict):
         auto_fallback = False
     except runners.RuntimeFailure as exc:
         error = str(exc) or "模型服务执行失败"
+        if isinstance(exc, runners.RuntimeIndeterminateTurn):
+            auto_fallback = False
+            meta = {**(meta or {}), "indeterminate_turn": True}
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
         error = f"模型服务返回 HTTP {code}"

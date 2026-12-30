@@ -5,6 +5,7 @@ import type { ProviderKey } from "../lib/model-meta";
 // Local SVGs from @lobehub/icons-static-svg 1.107.0 (see assets/brands/LICENSE).
 import antigravity from "../assets/brands/antigravity-color.svg";
 import claude from "../assets/brands/claude-color.svg";
+import copilot from "../assets/brands/copilot.svg";
 import deepseek from "../assets/brands/deepseek-color.svg";
 import gemini from "../assets/brands/gemini-color.svg";
 import ollama from "../assets/brands/ollama.svg";
@@ -12,7 +13,7 @@ import openai from "../assets/brands/openai.svg";
 import qwen from "../assets/brands/qwen-color.svg";
 
 const providerLogos = new Map(Object.entries({
-  agy: antigravity, gemini, qwen, openai, codex: openai, claude, anthropic: claude, deepseek, dsh: deepseek, ollama,
+  agy: antigravity, gemini, qwen, openai, codex: openai, claude, anthropic: claude, copilot, deepseek, dsh: deepseek, ollama,
 }));
 
 function familyLogo(name: string) {
@@ -42,7 +43,7 @@ export function BrandImage({ provider, model, className, fallback = null }:
   const logo = modelLogo(provider, model);
   if (!logo) return fallback;
   return <img src={logo} alt="" className={className} data-provider={provider}
-    data-mono-brand={logo === openai || logo === ollama ? "" : undefined} />;
+    data-mono-brand={logo === openai || logo === ollama || logo === copilot ? "" : undefined} />;
 }
 
 export function ModelBrand({ provider, model }: BrandProps) {

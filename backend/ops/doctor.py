@@ -214,6 +214,12 @@ async def _claude():
     return (await adapters.get_adapter("claude").probe_health()).status
 
 
+async def _copilot():
+    if not adapters.get_adapter("copilot").is_configured():
+        return "not_installed"
+    return (await adapters.get_adapter("copilot").probe_health()).status
+
+
 def _deepseek(offline):
     if not config.DEEPSEEK_API_KEY:
         return "unconfigured"
@@ -429,7 +435,7 @@ def _report(root, view, data, *, mode, duration):
     provider_status = data.get("plugins_providers") or {}
     builtin = {
         key: data.get(key) or "unknown"
-        for key in ("agy", "codex", "claude", "dsh", "deepseek", "ollama")
+        for key in ("agy", "codex", "claude", "copilot", "dsh", "deepseek", "ollama")
     }
     provider, override = selected or ("unknown", "")
     if provider == "auto":
@@ -584,6 +590,8 @@ def _auto_provider(statuses, preferred):
     if (
         preferred == "codex"
         and config.CODEX_BIN
+        or preferred == "copilot"
+        and statuses.get("copilot") == "ready"
         or preferred == "claude"
         and statuses["claude"] == "ready"
         or preferred == "dsh"
@@ -593,6 +601,8 @@ def _auto_provider(statuses, preferred):
     return (
         "codex"
         if config.CODEX_BIN
+        else "copilot"
+        if statuses.get("copilot") == "ready"
         else "claude"
         if statuses["claude"] == "ready"
         else "agy"
@@ -702,6 +712,7 @@ class Doctor:
                     runtime_checks(),
                     *(probe(key, fn) for key, fn in jobs.items()),
                     probe("claude", _claude, async_fn=True),
+                    probe("copilot", _copilot, async_fn=True),
                     probe("ollama", partial(_ollama, wanted), async_fn=True),
                 )
         except TimeoutError:

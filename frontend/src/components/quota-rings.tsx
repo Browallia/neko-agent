@@ -10,6 +10,7 @@ import { PROVIDER_META, formatBucketLabel, quotaTone, quotaOrbit, quotaProviders
 type QuotaBucket = {
   label: string;
   amount?: string;
+  usage_unit?: string;
   percent?: number;
   reset?: string;
 };
@@ -134,7 +135,9 @@ export function QuotaRingsWidget({
 
       const bal = buckets.find(bucket => bucket.amount != null);
       if (bal?.amount != null) {
-        headline = formatCompactCurrency(bal.label, bal.amount);
+        headline = bal.usage_unit
+          ? tr("累计 {0}", `${bal.amount} ${bal.usage_unit}`)
+          : formatCompactCurrency(bal.label, bal.amount);
       } else {
         const numeric = buckets.filter(
           (b): b is QuotaBucket & { percent: number } =>
@@ -156,7 +159,8 @@ export function QuotaRingsWidget({
         fillPercent,
         headline,
         isLoading,
-        sourceLabel: info?.source || (isLoading ? tr("正在获取额度…") : tr("暂未取得额度")),
+        sourceLabel: info?.cumulative ? tr("{0} · 本地累计用量", meta.name)
+          : info?.source || (isLoading ? tr("正在获取额度…") : tr("暂未取得额度")),
         buckets,
         at: info?.at,
       };
@@ -278,10 +282,10 @@ export function QuotaRingsWidget({
                     <div className="qr-balance-row">
                       {src.buckets.map((b) => (
                         <div className="qr-balance-pill" key={b.label}>
-                          <span>{b.label} {tr("余额")}</span>
+                          <span>{b.usage_unit ? tr("累计 {0}", b.usage_unit) : `${b.label} ${tr("余额")}`}</span>
                           <b>
                             {b.amount != null
-                              ? formatCurrency(b.label, b.amount)
+                              ? b.usage_unit ? b.amount : formatCurrency(b.label, b.amount)
                               : "—"}
                           </b>
                         </div>

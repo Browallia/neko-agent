@@ -121,7 +121,7 @@ def classify_billing_tier(provider, model, *, adapter=None):
         return "local_free"
     if provider == "codex" and model in codex_deepseek.MODELS:
         return "metered_api"
-    if provider in ("codex", "claude", "agy", "dsh") or provider_registry.registry.is_profile(provider):
+    if provider in ("codex", "claude", "copilot", "agy", "dsh") or provider_registry.registry.is_profile(provider):
         return "cli_subscription"
     if isinstance(adapter, provider_registry.ManagedAdapter):
         adapter = adapter.inner

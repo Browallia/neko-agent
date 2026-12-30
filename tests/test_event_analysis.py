@@ -573,10 +573,11 @@ def test_triage_schema_rejects_untrusted_commands(fields):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("provider", ["codex", "ollama"])
+@pytest.mark.parametrize("provider", ["codex", "copilot", "ollama"])
 async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, monkeypatch, provider):
     from pathlib import Path
 
+    from backend.core import fs_security
     from backend.runtime import runners, subtasks
     from backend.runtime.adapters.base import RuntimeEvent
 
@@ -620,7 +621,10 @@ async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, mo
             else None
         )
         if raw:
-            expected_mode = 0o444 if sys.platform == "win32" else 0o400
+            await asyncio.to_thread(fs_security.verify_private_path, cwd, is_dir=True)
+            await asyncio.to_thread(fs_security.verify_private_path, evidence)
+            # NTFS uses the private DACL for visibility and the read-only attribute for writes.
+            expected_mode = 0o444 if fs_security.IS_WINDOWS else 0o400
             assert (await asyncio.to_thread(evidence.stat)).st_mode & 0o777 == expected_mode
             assert raw.count("</event_context>") == 1 and secret not in raw
             assert raw in turn.user_text or raw in str([m["content"] for m in turn.messages if m["role"] == "user"][-1])
@@ -628,7 +632,7 @@ async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, mo
         captured.append((cwd, raw))
         assert turn.sandbox == "read-only" and not turn.tools and settings.mode == "off"
         assert not turn.session_id and not turn.app_mcp_context and not turn.safety_secret_file
-        if provider == "codex":
+        if provider in ("codex", "copilot"):
             assert turn.isolated_auxiliary and not turn.allow_native_tools
         yield RuntimeEvent("delta", "reviewed")
         yield RuntimeEvent("done", None, {"finish_reason": "stop"})
@@ -637,7 +641,7 @@ async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, mo
         pass
 
     monkeypatch.setattr(config, "CODEX_BIN", "fake")
-    monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: object())
+    monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: SimpleNamespace(is_configured=lambda: True))
     monkeypatch.setattr(runners, "stream_with_web", model)
     messages = [{"role": "user", "content": "Review changes"}]
     # Keep the fixture focused on adapter input rather than live budget accounting.
@@ -651,7 +655,7 @@ async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, mo
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("provider", ["codex", "claude", "agy", "dsh", "openai-compatible"])
+@pytest.mark.parametrize("provider", ["codex", "claude", "copilot", "agy", "dsh", "openai-compatible"])
 async def test_forge_pr_batch_dispatches_one_read_only_review(source, monkeypatch, provider):
     from backend.agent import runtime_chat
     from backend.runtime import runners, subtasks

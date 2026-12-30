@@ -21,3 +21,19 @@ NEKO_TEST_CODEX_BIN="$(command -v codex)" python -m pytest -q tests/test_codex_p
 ```
 
 The tests inspect the request received by the local server. A read-only task sees the source checkout's current instructions. An isolated write task sees the committed version. Both discover the repository skill and selected profile context without importing the separate personal `AGENTS.md`. See [configuration and scope](deployment-and-ops.md#codex-子任务的项目约定与技能).
+
+## Native GitHub Copilot CLI (ACP v1)
+
+Install `@github/copilot` on the host, or set `bin` in `[runtimes.copilot]` to the executable. Neko runs `copilot --acp` over stdio. Login, health checks, and execution use the same private `COPILOT_HOME`: `$AGENT_HOME/native/copilot` by default, overridable via `PERSONAL_AGENT_COPILOT_HOME` or `[runtimes.copilot].copilot_home`. Neko does not import accounts or tokens from `~/.copilot/config.json` or share your personal CLI sessions. Signing in with a plain `copilot login` in an unrelated shell is not sufficient.
+
+- **Local browser**: If Neko’s host can open a browser, start sign-in from **Models & limits** on that host. Complete the GitHub prompt, then check the account status.
+- **Remote host / device code**: Copy the command shown in **Models & limits**, including its `COPILOT_HOME` assignment. Run it in a terminal as the Neko service user on that host (PowerShell on Windows). Follow the CLI’s instructions and enter its device code on GitHub in a browser on a trusted device. Use the same home when signing out.
+- **Unattended service**: Supply `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` through the service environment and restart Neko. Use a token authorized for Copilot. Do not put it in the displayed command, this repository, or the web UI.
+
+Neko reports ready only after ACP v1 initialization and a valid `session/new`, then closes the probe session. Usage totals (AI Credits and Premium requests) are local cumulative counters, not remaining subscription quota. They cannot trigger automatic quota fallback.
+
+Keep this home dedicated to Neko. Neko removes saved workspace trust and inline MCP server declarations from its isolated configuration. It refuses to start with a separate `mcp-config.json`, external plugins, hooks, or permission overrides in that home. Move these out of the isolated home rather than enabling workspace trust. Built-in MCP servers are disabled; only the scoped `neko_app` server can be attached.
+
+Tool-disabled turns expose no native tools, including file reads. Read-only turns restrict native tools to reading and searching, deny sensitive file patterns, and apply Neko’s safety policy to permission requests. `ApprovalBroker` grants single-use approvals for L1 and L2. Image input follows the selected model’s catalog capabilities and the live ACP handshake.
+
+Queued messages and live steers are delivered in order, with `session/cancel` and a new prompt for older CLIs. A rejected follow-up stays pending. If the connection drops before confirmation, check the result before retrying: Neko won’t automatically replay a possibly executed request. A reply that reaches the output limit is saved as incomplete. Resume uses `session/load` only; if ACP is unavailable, Neko fails rather than switching to an unconstrained CLI mode.

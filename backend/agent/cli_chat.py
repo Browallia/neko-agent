@@ -48,6 +48,7 @@ from backend.runtime.adapters import (
     dsh_acp,
     get_adapter,
 )
+from backend.runtime.adapters import copilot as copilot_acp
 from backend.runtime.adapters.base import RuntimeEvent
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -130,6 +131,8 @@ def clear_native_session(provider: str = "codex") -> None:
         agy_resident.retire_main_session()
     elif provider == "dsh":
         dsh_acp.retire_main_session()
+    elif provider == "copilot":
+        copilot_acp.retire_main_session()
     elif provider == "claude":
         claude_resident.retire_main_session()
     elif provider == "codex" or runtime_registry.is_profile(provider):
@@ -931,7 +934,7 @@ def stream(
         base_session_key += "|access=full"
     session_key = base_session_key
     allow_native_tools = allow_tools and not memory_retry and (
-        agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)
+        agy_acp or provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)
     )
 
     active_tools = tools
@@ -958,7 +961,7 @@ def stream(
     direct_input = (mcp_turn_ctx or {}).get("turn", {}).get("_non_user_turn") is False
     cold_header = (
         _cold_stats_header(provider, model, turn_mid, paths=allow_native_tools and direct_input)
-        if (use_app_mcp and (is_codex or provider == "claude" or native_prompt is not None) and turn_mid is not None)
+        if (use_app_mcp and (is_codex or provider in ("claude", "copilot") or native_prompt is not None) and turn_mid is not None)
         else ""
     )
     is_idle_paused = None
@@ -998,7 +1001,7 @@ def stream(
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
         if fresh:
             is_followup_round = False
-        elif prefix_hash and (agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
+        elif prefix_hash and (agy_acp or provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)):
             loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
                 provider, session_key, settings=settings
             )
@@ -1123,7 +1126,7 @@ def stream(
                 ref_payloads=ref_payloads if ref_context else None,
             )
             context_snapshots = (incremental_snapshot, full_snapshot)
-        if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and sys_dynamic:
+        if (provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)) and sys_dynamic:
             payload = _wrap_turn_context(payload, sys_dynamic)
             fallback = _wrap_turn_context(fallback, sys_dynamic)
             turn = replace(turn, system_static=sys_static, system_dynamic="")
@@ -1257,14 +1260,14 @@ def stream(
                 web_backend="" if allow_tools else "off",
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
-                idle_timeout=180.0 if (agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
+                idle_timeout=180.0 if (agy_acp or provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
-                main_session=allow_tools and (provider == "dsh" or is_codex or (provider in ("agy", "claude") and not memory_retry)),
+                main_session=allow_tools and (provider in ("dsh", "copilot") or is_codex or (provider in ("agy", "claude") and not memory_retry)),
                 networked_read_only_shell=bool(
                     allow_native_tools and is_codex and not memory_retry and direct_input
                 ),
                 trust_turn_id=trust_turn_id,
-                midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
+                midloop_steer=steer_hook if provider in ("dsh", "copilot") or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
             stream_it = (
                 stream_with_web(
@@ -1357,6 +1360,8 @@ def stream(
             loop = agy_resident.main_loop()
         elif provider == "dsh":
             loop = dsh_acp.main_loop()
+        elif provider == "copilot":
+            loop = copilot_acp.main_loop()
         elif is_codex and allow_tools and (codex_resident.enabled() or codex_resident.has_slot()):
             loop = codex_resident.main_loop()
         elif provider == "claude" and allow_tools and (claude_resident.enabled() or claude_resident.has_slot()):
@@ -1518,7 +1523,7 @@ def stream(
                         last_status = _ACTIVE_STATUS
                         yield {"status": last_status}
                 elif use_app_mcp and not explicit_reply_body and (
-                    phase == "final_answer" or (phase is None and (is_codex or provider in ("agy", "claude", "dsh")))
+                    phase == "final_answer" or (phase is None and (is_codex or provider in ("agy", "claude", "copilot", "dsh")))
                 ):
                     # True streaming: in MCP mode text is never JSON tool calls, so forward live.
                     streamed_live = True

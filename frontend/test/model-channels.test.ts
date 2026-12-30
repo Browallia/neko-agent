@@ -93,3 +93,24 @@ test("dynamic quotas render in order with safe management links and distinct min
   assert.match(document.querySelector(".qr-hover-list").textContent, /Bridge.*19%.*Test API.*\$12\.50/);
   act(() => root.unmount());
 });
+
+test("Copilot background checks and usage totals never look like a login prompt or a balance", () => {
+  const root = createRoot(document.body);
+  const data = {
+    copilot: {
+      source: "GitHub Copilot", cumulative: true,
+      rings: [{ label: "累计 AI Credits", usage_unit: "AI Credits", amount: "12.5" }],
+    },
+  };
+  const accounts = { auth: { copilot: { status: "unavailable", probing: true } } };
+  act(() => root.render(createElement(Gauges, { data, usage: {}, accounts })));
+  const card = [...document.querySelectorAll(".gauges")].find(node => node.textContent.includes("GitHub Copilot"));
+  assert.match(card.textContent, /检测中.*本地累计用量.*累计 AI Credits12\.5/);
+  assert.doesNotMatch(card.textContent, /余额|登录|环境不满足/);
+  act(() => root.render(createElement(QuotaRingsWidget, { quotas: data })));
+  act(() => document.querySelector(".qr-trigger").focus());
+  const hover = document.querySelector(".qr-hover-list").textContent;
+  assert.match(hover, /本地累计用量.*累计 AI Credits12\.5/);
+  assert.doesNotMatch(hover, /余额/);
+  act(() => root.unmount());
+});

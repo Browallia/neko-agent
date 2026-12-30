@@ -153,6 +153,7 @@ from backend.runtime.adapters import (
     dsh_acp,
     dsh_config,
 )
+from backend.runtime.adapters import copilot as copilot_acp
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.request_errors import request_error_key
 from backend.safety.broker import get_approval_broker
@@ -287,7 +288,7 @@ async def lifespan(app):
     try:
         async with (
             codex_resident.resident_scope(), claude_resident.resident_scope(),
-            dsh_acp.resident_scope(), agy_resident.resident_scope(),
+            copilot_acp.resident_scope(), dsh_acp.resident_scope(), agy_resident.resident_scope(),
         ):
             workers = []
             try:
@@ -847,7 +848,7 @@ def chat_stats():
                     )
                     if k in routes
                     else None
-                    for k in ("agy", "codex", "claude", "dsh")
+                    for k in ("agy", "codex", "claude", "copilot", "dsh")
                 },
                 "deepseek": current_ds_model if config.DEEPSEEK_API_KEY else None,
                 "ollama": FAST or STRONG,
@@ -1397,7 +1398,7 @@ def generate_events(turn, cloud, provider, *, images=()):
     local_model = bool(
         (text or images) and not offline(provider) and effective_provider == "ollama"
     )
-    if cloud or custom or effective_provider in ("agy", "codex", "claude", "dsh") or local_model:
+    if cloud or custom or effective_provider in ("agy", "codex", "claude", "copilot", "dsh") or local_model:
         answer = ""
         tool_calls_trace: list[dict] = []
         pending_tools = {}
@@ -1527,9 +1528,10 @@ def generate_events(turn, cloud, provider, *, images=()):
         except MODEL_ERRORS as exc:
             outcome = type(exc).__name__
             error_key = request_error_key(exc)
+            copilot_error = exc.user_message(language) if isinstance(exc, copilot_acp.CopilotFailure) else ""
             logger.warning("%s Agent 回复失败 (%s, %s)", provider, outcome, error_key)
             if "_continuation_context" in turn:
-                turn["_continuation_error"] = i18n.t("chat.call_failed", language, outcome=outcome)
+                turn["_continuation_error"] = copilot_error or i18n.t("chat.call_failed", language, outcome=outcome)
             if not answer and not decision_card:
                 with database() as db:
                     approval = db.execute(
@@ -1545,11 +1547,11 @@ def generate_events(turn, cloud, provider, *, images=()):
                         get_approval_broker().cancel_for_message(reply_id(), i18n.t("chat.approval_cancelled", language))
                         answer = i18n.t("chat.approval_timeout", language)
                     elif isinstance(exc, adapters.RuntimeIdleTimeout):
-                        answer = i18n.t("chat.idle", language)
+                        answer = copilot_error or i18n.t("chat.idle", language)
                     else:
                         answer = i18n.t("chat.timeout", language)
                 else:
-                    answer = i18n.t(error_key, language, provider=provider)
+                    answer = copilot_error or i18n.t(error_key, language, provider=provider)
             outcomes = preference_outcomes([c for c in tool_calls_trace if is_write(c)])
             if outcomes:
                 suffix = "\n" + ("; " if language == "en" else "；").join(c["summary"] for c in outcomes)
@@ -2054,10 +2056,10 @@ def respond(
         raise HTTPException(400, '未知或不可用的主聊执行器')
     if provider == "dsh" and not (health := dsh_config.health()).available:
         raise HTTPException(400, health.detail)
-    if provider in ("agy", "codex", "claude", "dsh") and provider == selection()[0]:
+    if provider in ("agy", "codex", "claude", "copilot", "dsh") and provider == selection()[0]:
         validate_rules({"main": selection()})
     if (
-        provider in ("agy", "codex", "claude", "dsh")
+        provider in ("agy", "codex", "claude", "copilot", "dsh")
         and provider not in subtasks.routes()
         or provider == "deepseek"
         and not config.DEEPSEEK_API_KEY

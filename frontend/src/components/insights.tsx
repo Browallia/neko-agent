@@ -9,6 +9,7 @@ import { runnerLabels } from "./subtasks";
 type Bucket = {
   label: string;
   amount?: string;
+  usage_unit?: string;
   percent?: number;
   reset?: string;
 };
@@ -16,6 +17,7 @@ export type Quotas = Record<
   string,
   {
     source: string;
+    cumulative?: boolean;
     at?: string;
     rings?: Bucket[];
     kind?: "extra";
@@ -42,7 +44,8 @@ function QuotaLine({ bucket, now, color, track }: {
   const currency = label === "CNY" ? "¥" : label === "USD" ? "$" : "";
   const hasMeter = percent != null && Number.isFinite(percent);
   return <div className="bucket" data-tone={quotaTone(percent)}>
-    <span>{formatBucketLabel(label)}{amount != null && tr(" 余额")}</span>
+    <span>{bucket.usage_unit ? tr("累计 {0}", bucket.usage_unit)
+      : formatBucketLabel(label) + (amount != null ? tr(" 余额") : "")}</span>
     {countdown && <time dateTime={reset} title={countdown.exact}>
       {countdown.remaining}<span>{countdown.exact}</span>
     </time>}
@@ -76,13 +79,13 @@ export function Gauges({
   }, [data]);
   const sources = quotaProviders(models, routes, data, providers);
   const extras = Object.keys(data ?? {}).filter(key => data?.[key].kind === "extra");
-  const keys = new Set(["agy", "codex", ...sources, ...extras, "dsh", "deepseek", "ollama"]);
+  const keys = new Set(["agy", "codex", ...sources, ...extras, "dsh", "copilot", "deepseek", "ollama"]);
   return (
     <>
       {[...keys].map((key) => {
         const info = data?.[key];
         const meta = resolveProviderMeta(key, providers);
-        const service = key === "agy" || key === "codex" || key === "deepseek" ? key : undefined;
+        const service = key === "agy" || key === "codex" || key === "copilot" || key === "deepseek" ? key : undefined;
         const status = info?.badge_status ?? "error";
         const link = info?.kind === "extra" && localLink(info.manage_url);
         const local = key === "ollama";
@@ -119,6 +122,7 @@ export function Gauges({
                   : tr("未配置")
                 : key === "dsh"
                   ? `${meta.tagline}${accounts.auth?.dsh?.shares_key_with === "deepseek" ? tr(" · 余额与 DeepSeek 共享") : ""}`
+                  : info?.cumulative ? tr("{0} · 本地累计用量", meta.name)
                   : info?.source || (data ? tr("无法读取额度") : tr("正在读取…"))}
             </div>
             <div className="buckets">

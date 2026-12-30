@@ -276,7 +276,7 @@ class ChatScheduler:
                 or ((selected or (execution is not None and not self.coalesce)) and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
                 or (count and execution is not None and (
-                    not (meta.provider in ("codex", "dsh") or runtime_registry.is_profile(meta.provider))
+                    not (meta.provider in ("codex", "copilot", "dsh") or runtime_registry.is_profile(meta.provider))
                     or not runtime_registry.supports_vision(meta.provider, meta.model)
                 ))
             ):
@@ -385,18 +385,39 @@ class ChatScheduler:
                 **({"reply_media_omitted": omitted_media} if omitted_media else {}),
             })
 
+    def _mark_indeterminate(self, execution, ids):
+        # The peer might have acted. Don't merge the request or let kick() replay it.
+        interrupted = []
+        with self.admission, execution.association_lock:
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                notice = i18n.ui_text(db, "chat.unconfirmed_turn")
+                for mid in ids:
+                    if db.execute(
+                        """UPDATE messages SET steer_status='done', turn_outcome='blocked',
+                           context_kind='interrupted', reply=? WHERE id=? AND steer_status='queued'""",
+                        (notice, mid),
+                    ).rowcount:
+                        storage.sync_message_fts(db, mid)
+                        interrupted.append(fetch_turn(db, mid))
+            execution.pending_steer = None
+            for turn in interrupted:
+                self.queued_meta.pop(turn["id"], None)
+                events.publish("chat_done", turn["id"], {"turn": turn})
+
     def execution(self, root, target, meta, *, allow_steer=None):
         execution = ChatExecution(root, target, meta)
         if allow_steer is None:
             allow_steer = self.coalesce
         if allow_steer and not meta.decision and (
-            runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
+            runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "copilot", "dsh")
             or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
         ):
             execution.steer_hook = MidLoopSteerHook(
                 lambda: self._peek(execution),
                 lambda claimed: self._commit(execution, claimed),
                 lambda: execution.reply_message_id,
+                mark_indeterminate=lambda ids: self._mark_indeterminate(execution, ids),
             )
         return execution
 

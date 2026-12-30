@@ -11,10 +11,11 @@ import {
 } from "lucide-react";
 import "../styles/connections.css";
 
-export type Service = "agy" | "codex" | "deepseek";
+export type Service = "agy" | "codex" | "copilot" | "deepseek";
 type State = {
   status: "not_installed" | "ready" | "logged_out" | "unconfigured" | "unavailable";
   pending?: boolean;
+  probing?: boolean;
   masked_key?: string;
   saved?: boolean;
   command?: string;
@@ -52,7 +53,7 @@ export function useConnections(
       const state = await (await api("providers/auth")).json();
       if (n !== sequence.current) return;
       setAuth(state);
-      if (!state.agy.pending && !state.codex.pending) await refresh();
+      if (!state.agy.pending && !state.codex.pending && !state.copilot?.pending) await refresh();
     } catch {
       if (n === sequence.current) setError(true);
     } finally {
@@ -98,7 +99,7 @@ export function useConnections(
       !enabled ||
       checking ||
       error ||
-      !(auth?.agy.pending || auth?.codex.pending)
+      !(auth?.agy.pending || auth?.codex.pending || auth?.copilot?.pending || auth?.copilot?.probing)
     )
       return;
     const timer = setTimeout(() => void latest.current(), 4000);
@@ -110,21 +111,21 @@ export function useConnections(
 export function Badge({ state }: { state?: State }) {
   const label = state?.pending
     ? tr("等待授权")
-    : state?.status === "ready"
-      ? tr("已就绪")
-      : state?.status === "logged_out"
-        ? tr("待登录")
-        : state?.status === "unconfigured"
-          ? tr("待绑定密钥")
-          : state?.status === "unavailable"
-            ? tr("环境不满足")
-            : state
-            ? tr("未安装应用")
-            : tr("检测中");
+    : !state || state.probing
+      ? tr("检测中")
+      : state.status === "ready"
+        ? tr("已就绪")
+        : state.status === "logged_out"
+          ? tr("待登录")
+          : state.status === "unconfigured"
+            ? tr("待绑定密钥")
+            : state.status === "unavailable"
+              ? tr("环境不满足")
+              : tr("未安装应用");
   return (
     <span
       className={
-        "auth-badge " + (state?.pending ? "pending" : state?.status || "")
+        "auth-badge " + (state?.pending ? "pending" : state?.probing ? "" : state?.status || "")
       }
     >
       <i />
@@ -191,12 +192,13 @@ export function Connection({
   const [confirm, setConfirm] = useState(false);
   const ds = service === "deepseek";
   const agy = service === "agy";
+  const copilot = service === "copilot";
   const ready = state?.status === "ready";
   const visible = !ready || expanded || state?.pending;
   useEffect(() => {
     if (state && !state.pending && !accounts.checking) setManual(undefined);
   }, [state, accounts.checking]);
-  if (!state) return null;
+  if (!state || state.probing) return null;
   async function submit(
     mode: "browser" | "api_key" | "code" | "remove",
     secret?: string,
@@ -267,7 +269,10 @@ export function Connection({
           <ChevronDown />
         </button>
       )}
-      {state.notice && <p>{state.notice}</p>}
+      {state.notice && !copilot && <p>{state.notice}</p>}
+      {copilot && state.status === "unavailable" && (
+        <p>{tr("暂时无法检测 Copilot，请检查安装和登录状态。")}</p>
+      )}
       {visible &&
         (state.status === "not_installed" ? (
           <p>
@@ -316,6 +321,9 @@ export function Connection({
           </>
         ) : (
           <>
+            {copilot && (
+              <p>{tr("Neko 使用独立的 Copilot 账号目录，不会导入个人登录信息。本机有浏览器时可直接登录。")}</p>
+            )}
             {manual ? (
               <>
                 <p>
@@ -341,7 +349,7 @@ export function Connection({
                   onClick={() => submit("browser")}
                 >
                   {busy ? <Loader2 className="spin" /> : <ArrowUpRight />}
-                  {agy ? tr("本机打开浏览器登录") : tr("本机拉起账号登录")}
+                  {agy || copilot ? tr("本机打开浏览器登录") : tr("本机拉起账号登录")}
                 </button>
                 {agy ? (
                   <button
@@ -351,7 +359,7 @@ export function Connection({
                   >
                     {tr("免浏览器授权")}
                   </button>
-                ) : (
+                ) : service === "codex" ? (
                   <details>
                     <summary>{tr("使用 OpenAI 密钥绑定")}</summary>
                     <p>{tr("密钥将由本机的 Codex 安全保存。")}</p>
@@ -362,7 +370,13 @@ export function Connection({
                       submit={(value) => submit("api_key", value)}
                     />
                   </details>
-                )}
+                ) : null}
+              </>
+            )}
+            {copilot && (
+              <>
+                <p>{tr("远程使用时，在 Neko 所在设备的终端运行下方命令，再在浏览器中输入设备码。")}</p>
+                <p>{tr("无人值守时，为 Neko 服务设置 COPILOT_GITHUB_TOKEN、GH_TOKEN 或 GITHUB_TOKEN，然后重启服务。")}</p>
               </>
             )}
             <div className="row">

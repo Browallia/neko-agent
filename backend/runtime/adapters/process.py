@@ -10,7 +10,7 @@ import signal
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import aclosing, asynccontextmanager, suppress
-from contextvars import Context
+from contextvars import Context, copy_context
 from inspect import isawaitable
 from pathlib import Path
 from typing import Any, TypeVar
@@ -268,10 +268,18 @@ def _stderr_suffix(proc: asyncio.subprocess.Process, workdir: str | None = None)
     return "；错误输出：" + " | ".join(lines)[-500:]
 
 
-async def send_jsonl(proc: asyncio.subprocess.Process, payload: dict[str, Any]) -> None:
+async def send_jsonl(
+    proc: asyncio.subprocess.Process,
+    payload: dict[str, Any],
+    *,
+    on_written: Callable[[], None] | None = None,
+) -> None:
     if proc.stdin is None:
         raise RuntimeFailure("Subprocess stdin is unavailable")
     proc.stdin.write(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+    # The peer can start acting on a request even if drain subsequently fails.
+    if on_written:
+        on_written()
     await proc.stdin.drain()
 
 
@@ -703,7 +711,10 @@ def run_async_stream(
         finally:
             loop_ready.set()
 
-    thread = threading.Thread(target=runner, name="runtime-stream-bridge", daemon=True)
+    # Preserve the caller's turn identity when crossing into either runtime loop.
+    thread = threading.Thread(
+        target=copy_context().run, args=(runner,), name="runtime-stream-bridge", daemon=True
+    )
     thread.start()
     try:
         while True:
