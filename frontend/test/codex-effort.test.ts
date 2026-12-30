@@ -306,7 +306,7 @@ test("subtask drawer posts the chosen effort for Claude and AGY and omits it for
 
 test("model branding follows the model before its namespace and executor", () => {
   for (const [model, asset] of Object.entries({
-    "route/prefix-GeMiNi-4": "gemini-color", "prefix-ANTHROPIC": "claude-color", "r/claude-opus": "claude-color",
+    "route/prefix-GeMiNi-2.5": "gemini-color", "prefix-ANTHROPIC": "claude-color", "r/claude-opus": "claude-color",
     "ollama/DeepSeek-r1": "deepseek-color", "OpenAI/Qwen3": "qwen-color", "group-ollama": "ollama",
     "route-gpt5": "openai", "prefix-o1": "openai", "r/o3-mini": "openai", "route_o4": "openai",
     "codex-mini": "openai", "default": "openai", "unknown": "openai",

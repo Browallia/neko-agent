@@ -53,6 +53,7 @@ if IS_WINDOWS:
         | 0x10000000  # GENERIC_ALL
         | 0x40000000  # GENERIC_WRITE
     )
+    _CREATOR_OWNER_SID = "S-1-3-0"
     _SYSTEM_SID = "S-1-5-18"
     _ADMINS_SID = "S-1-5-32-544"
     _TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
@@ -714,11 +715,15 @@ def verify_trusted_executable_path(path: Path, *, fd: int, root: Path | None = N
     _, user_sid, token_owner_sid = _current_token_sids()
     trusted = {user_sid, token_owner_sid, _SYSTEM_SID, _ADMINS_SID, _TRUSTED_INSTALLER_SID}
 
-    def check(owner, allow_aces):
-        if owner not in trusted or allow_aces is None or any(
-            sid not in trusted and mask & _WRITE_ACCESS_MASK for sid, mask, _ in allow_aces
-        ):
+    def check(owner, allow_aces, *, is_dir=False):
+        if owner not in trusted or allow_aces is None:
             raise ValueError("Untrusted executable owner or permissions")
+        for sid, mask, flags in allow_aces:
+            # Program Files uses this template for new children, not the directory itself.
+            if is_dir and sid == _CREATOR_OWNER_SID and flags & _INHERIT_ONLY_ACE:
+                continue
+            if sid == _CREATOR_OWNER_SID or (sid not in trusted and mask & _WRITE_ACCESS_MASK):
+                raise ValueError("Untrusted executable owner or permissions")
 
     # Strict ACE decoding rejects object and conditional grants rather than ignoring them.
     check(*_inspect_windows_acl(path, fd, data=True))
@@ -735,7 +740,7 @@ def verify_trusted_executable_path(path: Path, *, fd: int, root: Path | None = N
             raise ctypes.WinError(ctypes.get_last_error())
         try:
             _check_handle(handle, parent, directory=True)
-            check(*_inspect_windows_acl(parent, None, data=True, handle=handle))
+            check(*_inspect_windows_acl(parent, None, data=True, handle=handle), is_dir=True)
         finally:
             _kernel32.CloseHandle(handle)
 
@@ -779,6 +784,8 @@ def verify_private_path(
     except FileNotFoundError:
         raise
     except OSError as exc:
+        if data and isinstance(exc, PermissionError):
+            raise  # Allow the data-path verifier to retry a Windows sharing conflict.
         raise ValueError(f"{path} NTFS ACL could not be verified") from exc
     _, user_sid, token_owner_sid = _current_token_sids()
     allowed_owners = {user_sid, token_owner_sid}

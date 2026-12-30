@@ -17,7 +17,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import shutil
 import tempfile
 import threading
@@ -58,15 +57,11 @@ from backend.runtime.adapters.process import (
 )
 from backend.runtime.step_summary import (
     is_decision_card_tool,
-    redact_sensitive,
     summarize_step,
 )
+from backend.runtime.step_summary import sanitize_peer_field as _form_text
 from backend.safety import policy
-from backend.safety.secret_detector import (
-    redact_peer_text,
-    redact_secret_fields,
-    safe_identifier,
-)
+from backend.safety.secret_detector import redact_secret_fields, safe_identifier
 from backend.version import VERSION
 
 logger = logging.getLogger(__name__)
@@ -78,7 +73,6 @@ _BINARY_TTL = 10.0
 _BINARY_LOCK = threading.Lock()
 _BINARY_CACHE: tuple[tuple, str, float] | None = None
 _STARTUP_BIN = config.COPILOT_BIN
-_ANSI_CSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 _SETUP_METHODS = {"session/new", "session/load", "session/close", "session/set_model", "session/set_config_option"}
 _PRE_EXECUTION_REJECTIONS = frozenset({-32600, -32601, -32602})
 _AUTH_ENV_KEYS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
@@ -293,13 +287,6 @@ def parse_usage(raw: Any) -> dict[str, Any]:
                 out[target] = float(val)
                 break
     return out
-
-
-def _form_text(text: str, workdir: str | None = None) -> str:
-    cleaned = redact_sensitive(redact_peer_text(_ANSI_CSI.sub("", text)), workdir)
-    if cleaned.isprintable():
-        return cleaned
-    return "".join(ch if ch.isprintable() else " " for ch in cleaned)
 
 
 def _safe_agent_id(value: object) -> str:
@@ -746,7 +733,7 @@ class _Projection:
             "title": resolved_title,
         }
         if isinstance(detail, (dict, list, str)) and detail:
-            payload["input"] = redact_secret_fields(
+            payload["input"] = detail if kind == "mcp" else redact_secret_fields(
                 detail, redact_text=lambda text: _form_text(text, self.workdir)
             )
         if safe_agent_id:

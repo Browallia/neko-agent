@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from backend.core import config, fs_security
-from backend.safety.secret_detector import redact_peer_text, safe_identifier
+from backend.runtime.step_summary import sanitize_peer_field
+from backend.safety.secret_detector import safe_identifier
 
 DEFAULT_MODELS = ("auto",)
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -127,15 +128,15 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
             models_out.append(mid)
             entry_meta: dict[str, Any] = {}
             if isinstance(item.get("name"), str):
-                entry_meta["name"] = redact_peer_text(item["name"])
+                entry_meta["name"] = sanitize_peer_field(item["name"])
             if isinstance(item.get("description"), str):
-                entry_meta["description"] = redact_peer_text(item["description"])
+                entry_meta["description"] = sanitize_peer_field(item["description"])
             raw_meta = item.get("_meta")
             if isinstance(raw_meta, dict):
                 if isinstance(raw_meta.get("copilotUsage"), str):
-                    entry_meta["usage"] = redact_peer_text(raw_meta["copilotUsage"])
+                    entry_meta["usage"] = sanitize_peer_field(raw_meta["copilotUsage"])
                 if isinstance(raw_meta.get("copilotPriceCategory"), str):
-                    entry_meta["price_category"] = redact_peer_text(raw_meta["copilotPriceCategory"])
+                    entry_meta["price_category"] = sanitize_peer_field(raw_meta["copilotPriceCategory"])
             if (vision := _vision_flag(item)) is not None:
                 entry_meta["supports_vision"] = vision
             meta_out[mid] = entry_meta

@@ -22,8 +22,8 @@ _PREFIX_BODY = (
     r"|xox[baprs]-(?P<slack>[A-Za-z0-9-]{16,}))"
 )
 _PREFIX = re.compile(r"(?<![A-Za-z0-9_])" + _PREFIX_BODY + r"(?![A-Za-z0-9_-])")
-_EMBEDDED_PREFIX = re.compile(_PREFIX_BODY + r"[A-Za-z0-9_-]*")
-_JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])")
+_JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}")
+_EMBEDDED_PREFIX = re.compile(_PREFIX_BODY + r"[A-Za-z0-9_-]*|" + _JWT.pattern)
 _URL = re.compile(
     r"\b(?:https?|ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ssh)://"
     r"(?P<value>[^/?#\s:@`'\"><]*:[^/?#\s@`'\"><]+)(?=@[A-Za-z0-9\[])",
@@ -215,14 +215,18 @@ def safe_identifier(value: object) -> str:
     return value
 
 
-def redact_secret_fields(value, *, redact_text=redact_secrets):
-    """Redact text fields before serialization and apply labels from mapping keys."""
+def redact_secret_fields(value, *, redact_text=redact_secrets, mask_labeled=False):
+    """Redact text before serialization, optionally hiding even short values of credential fields."""
     if isinstance(value, str):
         return redact_text(value)
     if isinstance(value, dict):
         cleaned = {}
         for key, item in value.items():
+            safe_key = redact_text(key) if isinstance(key, str) else key
             label = _FIELD_LABEL.fullmatch(key.strip()) if isinstance(key, str) else None
+            if mask_labeled and isinstance(safe_key, str) and (label or _FIELD_LABEL.fullmatch(safe_key.strip())):
+                cleaned[safe_key] = "[已隐藏]"
+                continue
             candidate = item.strip() if label and isinstance(item, str) else ""
             if candidate and (
                 looks_like_secret_value(candidate)
@@ -231,11 +235,11 @@ def redact_secret_fields(value, *, redact_text=redact_secrets):
             ):
                 safe_item = "[已脱敏]"
             else:
-                safe_item = redact_secret_fields(item, redact_text=redact_text)
-            cleaned[redact_text(key) if isinstance(key, str) else key] = safe_item
+                safe_item = redact_secret_fields(item, redact_text=redact_text, mask_labeled=mask_labeled)
+            cleaned[safe_key] = safe_item
         return cleaned
     if isinstance(value, list):
-        return [redact_secret_fields(item, redact_text=redact_text) for item in value]
+        return [redact_secret_fields(item, redact_text=redact_text, mask_labeled=mask_labeled) for item in value]
     return value
 
 

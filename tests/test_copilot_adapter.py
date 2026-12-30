@@ -735,7 +735,14 @@ def test_failed_fresh_session_fallback_retires_the_resident_connection(tmp_path,
     assert [p["method"] for p in _wire(record)] == ["initialize", "session/load", "session/new"]
 
 
-def test_windows_npm_loader_passes_literal_arguments_without_a_shell(tmp_path, monkeypatch):
+def _set_launcher_fixture_modes(*paths: Path) -> None:
+    if os.name == "posix":
+        for path in paths:
+            os.chmod(path, 0o755 if path.suffix.lower() in {".exe", ".cmd", ".bat"} else 0o644)
+
+
+@pytest.fixture
+def windows_npm_install(tmp_path, monkeypatch):
     monkeypatch.setattr(copilot_mod.process_control, "IS_WINDOWS", True)
     npm_dir = tmp_path / "A&B" / "npm"
     loader = npm_dir / "node_modules" / "@github" / "copilot" / "npm-loader.js"
@@ -744,15 +751,33 @@ def test_windows_npm_loader_passes_literal_arguments_without_a_shell(tmp_path, m
     node_exe = npm_dir / "node.exe"
     node_exe.write_bytes(b"")
     official_cmd = npm_dir / "copilot.cmd"
-    monkeypatch.setenv("COPILOT_BIN", str(official_cmd))
-    assert not copilot_mod.copilot_binary()  # Login must recheck a cached miss after installation.
     official_cmd.write_text("@echo off\n", encoding="utf-8")
-    official_cmd.chmod(0o755)
+    _set_launcher_fixture_modes(official_cmd, node_exe, loader)
+    return official_cmd, node_exe, loader
 
-    # Official npm shim unwraps directly to [node.exe, npm-loader.js]
+
+def test_windows_npm_loader_unwraps_official_shim_only(windows_npm_install):
+    official_cmd, node_exe, loader = windows_npm_install
+    assert copilot_mod._copilot_launch_prefix(str(official_cmd)) == [str(node_exe), str(loader)]
+    # A custom wrapper must not borrow even a trusted sibling's loader or run as a batch file.
+    custom = official_cmd.with_name("fake_copilot.cmd")
+    custom.write_text("@echo off\npython fake.py %*\n", encoding="utf-8")
+    _set_launcher_fixture_modes(custom)
+    with pytest.raises(copilot_mod.CopilotAcpUnavailable):
+        copilot_mod._copilot_launch_prefix(str(custom))
+    (loader.parent / "loader-link.js").hardlink_to(loader)
+    with pytest.raises(copilot_mod.CopilotAcpUnavailable):
+        copilot_mod._copilot_launch_prefix(str(official_cmd))
+
+
+def test_windows_npm_loader_passes_literal_arguments_without_a_shell(tmp_path, monkeypatch, windows_npm_install):
+    official_cmd, node_exe, loader = windows_npm_install
+    monkeypatch.setenv("COPILOT_BIN", str(official_cmd))
+    staged = official_cmd.rename(official_cmd.with_suffix(".staged"))
+    assert not copilot_mod.copilot_binary()  # Login must recheck a cached miss after installation.
+    staged.rename(official_cmd)
     prefix = [str(node_exe), str(loader)]
-    assert copilot_mod._copilot_launch_prefix(str(official_cmd)) == prefix
-    config_path = npm_dir / "A&B ^100%!.json"
+    config_path = official_cmd.parent / "A&B ^100%!.json"
     argv = copilot_mod._build_acp_argv(str(official_cmd), _turn(tmp_path), mcp_config_path=config_path)
     assert argv[:2] == prefix and argv[argv.index("--additional-mcp-config") + 1] == f"@{config_path}"
     launches = []
@@ -775,9 +800,6 @@ def test_windows_npm_loader_passes_literal_arguments_without_a_shell(tmp_path, m
     asyncio.run(login())
     assert launches == [[*prefix, "login"]]
     assert quotas.fetch("copilot")["cumulative"]
-    (npm_dir / "loader-link.js").hardlink_to(loader)
-    with pytest.raises(copilot_mod.CopilotAcpUnavailable):
-        copilot_mod._copilot_launch_prefix(str(official_cmd))
 
 
 def test_local_npm_bin_is_confined_to_a_verified_package(tmp_path, monkeypatch):
@@ -794,6 +816,7 @@ def test_local_npm_bin_is_confined_to_a_verified_package(tmp_path, monkeypatch):
     entry.touch()
     manifest = package / "package.json"
     manifest.write_text('{"name":"@github/copilot","bin":{"copilot":"./bin/cli.mjs"}}', encoding="utf-8")
+    _set_launcher_fixture_modes(shim, node, manifest, entry)
     assert copilot_mod._copilot_launch_prefix(str(shim)) == [str(node), str(entry)]
     other = tmp_path / "other"
     entry.parent.rename(other)
@@ -820,8 +843,11 @@ def test_windows_static_shim_accepts_only_confined_targets(tmp_path, monkeypatch
     entry.touch()
     command = "node " if target != "copilot.exe" else ""
     shim.write_text(f'@echo off\n{command}"%~dp0app\\{target}" %*\n', encoding="utf-8")
+    _set_launcher_fixture_modes(shim, node, entry)
     assert copilot_mod._copilot_launch_prefix(str(shim)) == ([str(node)] if command else []) + [str(entry)]
-    (tmp_path / target).touch()
+    outside = tmp_path / target
+    outside.touch()
+    _set_launcher_fixture_modes(outside)
     shim.write_text(f'{command}"%~dp0..\\{target}" %*', encoding="utf-8")
     with pytest.raises(copilot_mod.CopilotAcpUnavailable):
         copilot_mod._copilot_launch_prefix(str(shim))
@@ -832,6 +858,7 @@ def test_windows_unknown_wrapper_is_never_executed(tmp_path, monkeypatch, suffix
     monkeypatch.setattr(process_control, "IS_WINDOWS", True)
     wrapper = tmp_path / ("copilot" + suffix)
     wrapper.write_text("@echo off\npython fake.py %*\n", encoding="utf-8")
+    _set_launcher_fixture_modes(wrapper)
     monkeypatch.setattr(config, "COPILOT_BIN", str(wrapper))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *a, **kw: pytest.fail("spawned batch file"))
     with pytest.raises(copilot_mod.CopilotAcpUnavailable) as failure:
@@ -2105,11 +2132,13 @@ def test_check_again_discovers_an_install_and_retries_a_repaired_shim(tmp_path, 
         try:
             assert (await providers.auth(Response()))["copilot"]["status"] == "not_installed"
             shim.write_text("unsupported wrapper", encoding="utf-8")
-            shim.chmod(0o755)
+            _set_launcher_fixture_modes(shim)
             assert (await providers.probe_copilot_async())["status"] == "not_installed"
             blocked = (await providers.auth(Response()))["copilot"]
             assert blocked["status"] == "unavailable" and blocked["requires_native_cli"]
-            (tmp_path / "copilot.exe").touch()
+            binary = tmp_path / "copilot.exe"
+            binary.touch()
+            _set_launcher_fixture_modes(binary)
             shim.write_text(r'@"%~dp0copilot.exe" %*', encoding="utf-8")
             assert (await providers.probe_copilot_async())["requires_native_cli"]
             repaired = (await providers.auth(Response()))["copilot"]
@@ -2430,6 +2459,54 @@ def test_tool_argument_keys_are_redacted_before_the_title_is_truncated(tmp_path)
         for field in ("title", "detail"):
             assert "ghp_" not in step[field] and "A1b2" not in step[field]
             assert "=x" in step[field]
+
+
+@pytest.mark.parametrize("source", ["arguments", "args", "input"])
+def test_mcp_summary_masks_embedded_tokens_and_short_labeled_values(source):
+    github = "ghp_" + "A1b2C3d4E5f6" * 3
+    key = "k_idsk-" + "A1b2C3d4E5f6G7h8"
+    step = copilot_mod.summarize_step("mcp", {
+        "name": f"tool_{github}",
+        source: {"API_KEY": "mySuperSecret99", "access_token": "tok123", key: "val"},
+    })
+    for field in ("title", "detail"):
+        text = step[field]
+        assert "tool_[已隐藏]" in text and "k_id[已隐藏]=val" in text
+        assert "API_KEY=" in text and "access_token=" in text
+        assert not any(part in text for part in ("ghp_", "sk-", "A1b2", "mySuperSecret99", "tok123"))
+
+
+def test_mcp_summary_redacts_server_and_tool_before_joining():
+    step = copilot_mod.summarize_step("mcp", {"server": "service", "name": "Q3w5E7r9" * 5})
+    assert "service.[已隐藏]" in step["title"]
+    assert "Q3w5" not in step["detail"]
+
+
+@pytest.mark.parametrize("label", ["SeCrEt", "Pass\u202eWord", "AUTHORIZATION"])
+def test_mcp_summary_cleans_controls_and_nested_arguments(label):
+    token = "ghp_" + "A1b2C3d4E5f6" * 3
+    step = copilot_mod.summarize_step("mcp", {
+        "server": f"server\x1b[31m_{token}", "tool": "look\u202eup",
+        "arguments": {"options": [{label: "tiny"}], "q\x1b[0m": f"a\x00b_id{token}"},
+    })
+    for field in ("title", "detail"):
+        text = step[field]
+        assert text.isprintable() and "server_[已隐藏].lookup" in text and "q=ab_id[已隐藏]" in text
+        assert "tiny" not in text and "ghp_" not in text
+
+
+def test_catalog_cleans_peer_metadata_before_caching():
+    token = "ghp_" + "A1b2C3d4E5f6" * 3
+    text = f"\x1b]0;Spoof\x07\x1b[31mModel\x1b[0m\x00\r\u202e id{token}"
+    copilot_catalog.update_from_session({"models": {"availableModels": [{
+        "modelId": "sample-model", "name": text, "description": text,
+        "_meta": {"copilotUsage": text, "copilotPriceCategory": text},
+    }]}})
+    cache = config.resolve_copilot_home() / "catalog_cache.json"
+    meta = json.loads(cache.read_bytes())["meta"]["sample-model"]
+    assert set(meta) == {"name", "description", "usage", "price_category"}
+    for value in meta.values():
+        assert value.isprintable() and value.split() == ["Model", "id[已隐藏]"]
 
 
 @pytest.mark.parametrize("token", [

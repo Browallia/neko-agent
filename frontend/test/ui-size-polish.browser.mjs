@@ -10,7 +10,7 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const host = "127.0.0.1";
 const shots = process.env.NEKO_UI_SHOTS;
 const day = new Date().toISOString().slice(0, 10);
-const model = "route/Gemini-4";
+const model = "route/Gemini-2.5";
 const task = {
   id: 373, message_id: 3, status: "running", title: "核查主题归类覆盖情况", progress: "整理本地审计结果",
   target_provider: "codex", target_model: model, step_count: 2, attempt: 1, tokens: 0,

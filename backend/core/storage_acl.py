@@ -12,7 +12,8 @@ _DATA_TREES = ("memory", "uploads", "media", "reports", "audit", "plugin_secrets
 
 def _verify(path: Path, *, directory=False) -> None:
     try:
-        fs_security.verify_private_path(path, secret=False, data=True, is_dir=directory)
+        # A closing SQLite connection may have marked a sidecar for deletion.
+        fs_security._retry_sharing(fs_security.verify_private_path, path, secret=False, data=True, is_dir=directory)
     except FileNotFoundError:
         return
     except (OSError, ValueError) as exc:

@@ -12,6 +12,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -235,19 +236,14 @@ def test_confined_junction_swap_never_creates_outside(tmp_path):
     assert not list(outside.iterdir())
 
 
-@windows
-def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
+def _set_test_dacl(path, extra_ace):
     import ctypes
     from ctypes import wintypes
 
-    path = fs_security.ensure_private_dir(tmp_path / "private") / "grant"
-    path.write_bytes(b"private")
-    with pytest.raises(ValueError, match="unprotected DACL"):
-        fs_security.verify_private_path(path, secret=True)
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     advapi.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
     _, user, _ = fs_security._current_token_sids()
-    sddl = f"D:P(A;;FA;;;{user})(XA;;FW;;;WD;(Member_of {{SID(WD)}}))"
+    sddl = f"D:P(A;;FA;;;{user}){extra_ace}"
     descriptor = ctypes.c_void_p()
     if not fs_security._advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, 1, ctypes.byref(descriptor), None,
@@ -258,6 +254,17 @@ def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         fs_security._kernel32.LocalFree(descriptor)
+
+
+@windows
+def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
+    import ctypes
+
+    path = fs_security.ensure_private_dir(tmp_path / "private") / "grant"
+    path.write_bytes(b"private")
+    with pytest.raises(ValueError, match="unprotected DACL"):
+        fs_security.verify_private_path(path, secret=True)
+    _set_test_dacl(path, "(XA;;FW;;;WD;(Member_of {SID(WD)}))")
     with pytest.raises(ValueError, match="ACE type 9"):
         fs_security.verify_private_path(path, secret=True)
     with os.fdopen(fs_security.open_regular_nofollow(path), "rb") as stream, pytest.raises(ValueError, match="ACE type 9"):
@@ -272,6 +279,32 @@ def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
             fs_security.verify_trusted_executable_path(path, fd=stream.fileno())
     finally:
         fs_security.protect_private_path(path)
+
+
+@windows
+@pytest.mark.parametrize(("target", "grant", "allowed"), [
+    ("directory", "(A;OICIIO;GA;;;CO)", True),
+    ("directory", "(A;OICI;GA;;;CO)", False),
+    ("directory", "(A;;FR;;;CO)", False),
+    ("file", "(A;OICIIO;GA;;;CO)", False),
+    ("file", "(A;;FR;;;CO)", False),
+    ("directory", "(A;OICIIO;FW;;;BU)", False),
+    ("directory", "(A;;FW;;;BU)", False),
+])
+def test_trusted_executable_allows_only_inherit_only_creator_owner_on_directories(
+    tmp_path, target, grant, allowed,
+):
+    folder = fs_security.ensure_private_dir(tmp_path / "bin")
+    path = folder / "launcher.exe"
+    fs_security.atomic_write_text(path, "stub", private=True)
+    subject = folder if target == "directory" else path
+    _set_test_dacl(subject, grant)
+    expected = nullcontext() if allowed else pytest.raises(ValueError, match="Untrusted executable")
+    try:
+        with path.open("rb") as stream, expected:
+            fs_security.verify_trusted_executable_path(path, fd=stream.fileno())
+    finally:
+        fs_security.protect_private_path(subject, is_dir=subject == folder)
 
 
 def _npm_launcher(root):
@@ -2054,6 +2087,33 @@ def test_windows_data_paths_fail_closed_before_startup(tmp_path, monkeypatch, un
     with pytest.raises(ValueError, match="not private"):
         storage.init()
     assert not storage.MEM.exists()
+
+
+@windows
+@pytest.mark.parametrize("disappears", [True, False])
+def test_database_rechecks_busy_sidecar_and_still_rejects_unreadable_acl(tmp_path, monkeypatch, disappears):
+    import ctypes
+
+    from backend.core.storage_acl import verify_database
+
+    path = tmp_path / "agent.sqlite3"
+    sidecar = tmp_path / "agent.sqlite3-shm"
+    sidecar.touch()
+    inspect = fs_security._inspect_windows_acl
+
+    def inspect_acl(entry, fd, **kwargs):
+        if entry == sidecar:
+            if disappears:
+                sidecar.unlink()
+            raise ctypes.WinError(5)
+        return inspect(entry, fd, **kwargs)
+
+    monkeypatch.setattr(fs_security, "_inspect_windows_acl", inspect_acl)
+    if disappears:
+        verify_database(path)
+    else:
+        with pytest.raises(ValueError, match="not private"):
+            verify_database(path)
 
 
 @windows
