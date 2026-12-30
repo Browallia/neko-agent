@@ -66,12 +66,29 @@ function pluginRequest(path: string, pluginId: string, init: PluginRequest = {})
 }
 
 export function createScopedPluginApi(pluginId: string, fetchHost: Api, options: {
-  signal?: AbortSignal; allowed?: boolean; onUnauthorized?: () => void;
+  signal?: AbortSignal; trustedInput?: boolean; allowed?: boolean; onUnauthorized?: () => void;
 } = {}): HostBridge["api"]["fetch"] {
   let active = 0;
+  const sent = new WeakSet<Event>();
   return async (path, init) => {
     if (options.allowed === false) throw Error(tr("插件未声明 API 能力"));
     const [url, sanitized] = pluginRequest(path, pluginId, init);
+    let target = url;
+    if (options.trustedInput && init?.userInput) {
+      const { event, editor } = init.userInput;
+      if (!(event instanceof Event && event.isTrusted && event.eventPhase !== Event.NONE && !sent.has(event)
+        && navigator.userActivation?.isActive === true
+        && (event.type === "submit" || event.type === "click"
+          || (event instanceof KeyboardEvent && event.key === "Enter" && event.target === editor && !event.isComposing))
+        && (editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement) && editor.isConnected
+        && sanitized.method === "POST" && typeof sanitized.body === "string"
+        && editor.value.trim() && JSON.parse(sanitized.body)?.text === editor.value.trim())) {
+        throw Error(tr("不支持的插件请求方法或请求体"));
+      }
+      sent.add(event);
+      target = "session-input/" + pluginId + "/" + url.slice(("plugins/" + pluginId + "/api/").length);
+      sanitized.credentials = "same-origin";
+    }
     const signal = options.signal && init?.signal ? AbortSignal.any([options.signal, init.signal]) : options.signal ?? init?.signal;
     signal?.throwIfAborted();
     if (active >= MAX_REQUESTS) throw Error(tr("插件 API 在途请求过多"));
@@ -85,7 +102,7 @@ export function createScopedPluginApi(pluginId: string, fetchHost: Api, options:
     }
     signal?.addEventListener("abort", release, { once: true });
     try {
-      const response = await fetchHost(url, { ...sanitized, signal });
+      const response = await fetchHost(target, { ...sanitized, signal });
       if (response.status === 401) {
         options.onUnauthorized?.();
         throw Error(tr("工作台的访问令牌已失效"));
