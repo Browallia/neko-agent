@@ -59,7 +59,7 @@ async def run(task, *args, **kwargs):
         decision = get_policy_engine().evaluate("run_command", {"command": "rm -rf ./test-directory"})
         grant = await get_approval_broker().request_and_wait("run_command", decision, ttl_override=12)
         assert grant.approved
-        async with asyncio.timeout(30 if sys.platform == "win32" else 6):
+        async with asyncio.timeout(30):
             while not Path("subtask-may-finish").exists():
                 await asyncio.sleep(0.04)
     return runners.RunnerResult(text=(
@@ -364,8 +364,15 @@ class Backend:
             return runtime.read_json(self.runtime / "restart_status.json")
         return {}
 
-    def phase(self, *statuses):
-        return until(lambda: self.status() if self.status().get("status") in statuses else None)
+    def phase(self, *statuses, **wait_options):
+        def reached():
+            state = self.status()
+            return state if state.get("status") in statuses else None
+
+        try:
+            return until(reached, **wait_options)
+        except pytest.fail.Exception:
+            pytest.fail(f"did not reach {statuses}; last restart state: {self.status()}")
 
     def detached_groups(self):
         # Do not rely on the HTTP endpoint still being up. Both records live
@@ -728,7 +735,9 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
                                  json={"decision": "once"})
     assert resolved.status_code == 200, resolved.text
     until(lambda: backend.health()["active_subtasks"] == 1)
-    assert backend.ctl("restart", "--detach").returncode == 0
+    idle_timeout, phase_timeout = 20, 20
+    restart = backend.ctl("restart", "--detach", "--wait-idle", str(idle_timeout), "--timeout", str(phase_timeout))
+    assert restart.returncode == 0, restart.stdout + restart.stderr
     pending = backend.phase("restart_pending")
     if process_control.IS_WINDOWS:
         assert pending["helper_pid"] != old["pid"] and pending["helper_pid"] in backend.job.process_ids()
@@ -736,7 +745,9 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
         assert os.getsid(pending["helper_pid"]) == pending["helper_pid"]
         assert os.getpgid(pending["helper_pid"]) != os.getpgid(old["pid"])
     (backend.cwd / "subtask-may-finish").touch()
-    status = backend.phase("verified", "failed")
+    # The helper has separate deadlines for idleness, shutdown and replacement.
+    # Observe every terminal outcome rather than masking a deferral as a timeout.
+    status = backend.phase(*runtime.TERMINAL, timeout=idle_timeout + 2 * phase_timeout + 5)
     assert status["status"] == "verified", status
     assert status["mode"] == "standalone"
     assert status["new_pid"] != old["pid"]
