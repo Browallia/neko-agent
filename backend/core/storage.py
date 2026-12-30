@@ -2302,7 +2302,7 @@ def context_messages(
 
     if include_subtasks:
         subs = db.execute(
-            """SELECT id, owner, task_mode, runner_meta, title, target_provider, target_model, status, progress, result, error
+            """SELECT id, title, target_provider, target_model, status, progress, result, error
                FROM subtasks
                WHERE owner='main' AND local_analysis=0 AND (message_id < ? OR status IN ('queued', 'running'))
                ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END, id DESC
@@ -2312,8 +2312,6 @@ def context_messages(
         if subs:
             lines = []
             for s in subs:
-                if ref_inputs is not None and taint_policy.subtask_is_externally_tainted(s):
-                    ref_inputs["external_subtasks"] = True
                 detail = ""
                 if s["status"] in ("queued", "running"):
                     progress = s["progress"] or s["status"]

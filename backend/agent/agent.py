@@ -233,8 +233,6 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     ]
     if not native and ref_inputs.get("external_callbacks"):
         storage.mark_turn_tainted(trust_turn_id, taint_policy.CALLBACK_CONTEXT)
-    if ref_inputs.get("external_subtasks"):
-        storage.mark_turn_tainted(trust_turn_id, taint_policy.SUBTASK_RESULT)
 
     request = (turn.get("_batch_request") or turn["content"]).strip()
     followup = bool(

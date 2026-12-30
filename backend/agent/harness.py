@@ -324,7 +324,7 @@ def _related_resumable(db, topic_id, request, recent_ids):
 def _inflight_subtasks(db: sqlite3.Connection) -> tuple[str, tuple[int, ...]]:
     """A bounded snapshot of visible main-chat work, independent of ledger deltas."""
     rows = db.execute(
-        """SELECT id, title, status, count(*) OVER () AS total
+        """SELECT id, title, status, workdir, count(*) OVER () AS total
            FROM subtasks
            WHERE owner='main' AND local_analysis=0 AND status IN ('queued', 'running', 'waiting_approval')
            ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'waiting_approval' THEN 1 ELSE 2 END, id DESC
@@ -335,7 +335,7 @@ def _inflight_subtasks(db: sqlite3.Connection) -> tuple[str, tuple[int, ...]]:
 
     lines = ["## In-flight subtasks (reference only)"]
     for row in rows:
-        title = " ".join((subtasks.safe_detail(row["title"]) or "").split())
+        title = " ".join((subtasks.safe_detail(row["title"], row["workdir"]) or "").split())
         # Keep titles on one line and prevent markup from closing native context tags.
         title = title.replace("<", "‹").replace(">", "›")
         # A byte cap keeps the block small for CJK titles too.

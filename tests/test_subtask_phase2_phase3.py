@@ -4,6 +4,8 @@ import sys
 import uuid
 
 import httpx
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend import app as web
@@ -492,6 +494,25 @@ def test_drawer_resume_preserves_session_and_does_not_spam_main_chat(monkeypatch
     assert len(exec_data["messages"]) >= 4
     assert exec_data["messages"][-2]["content"] == "补充看下 tests 目录"
     assert exec_data["messages"][-1]["content"] == "答复:补充看下 tests 目录"
+
+
+@pytest.mark.parametrize("mode", ["queue", "steer"])
+def test_main_chat_send_message_rejects_pending_approval(memory_trust_home, mode):
+    with storage.database() as db:
+        tid = db.execute(
+            """INSERT INTO subtasks(owner,title,prompt,target_provider,target_model,created_at,status,attempt)
+               VALUES ('main','Review','Review','codex','default',?,'waiting_approval',2)""",
+            (subtasks.now(),),
+        ).lastrowid
+
+    with pytest.raises(HTTPException) as exc:
+        subtasks.send_message(tid, "请补充核对范围", mode=mode, source="main_chat")
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "任务正在等待安全确认。"
+    with storage.database() as db:
+        row = db.execute("SELECT status,attempt FROM subtasks WHERE id=?", (tid,)).fetchone()
+        assert tuple(row) == ("waiting_approval", 2)
+        assert db.execute("SELECT 1 FROM subtask_messages WHERE subtask_id=?", (tid,)).fetchone() is None
 
 
 def test_send_subtask_message_tool_http_api_and_context_pinning(monkeypatch, tmp_path):

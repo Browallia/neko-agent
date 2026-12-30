@@ -1227,7 +1227,7 @@ def send_message(
             if row["owner"] != "main":
                 raise HTTPException(409, f"任务{budget_guard.LIMIT_NOTICE}，额度恢复后请重试。")
             raise HTTPException(409, f"任务{budget_guard.LIMIT_NOTICE}，请先在主聊天的确认卡中选择继续或停下。")
-        if row["owner"] != "main" and row["status"] == "waiting_approval":
+        if row["status"] == "waiting_approval":
             raise HTTPException(409, "任务正在等待安全确认。")
         if emit_deferred_callback(db, tid):
             row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
