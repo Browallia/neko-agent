@@ -234,6 +234,7 @@ class RuntimeHealth:
 
 class RuntimeAdapter(Protocol):
     name: str
+    observes_native_web: bool = False
 
     def is_configured(self) -> bool: ...
 

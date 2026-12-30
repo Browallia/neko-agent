@@ -15,8 +15,10 @@ from backend.agent import (
     delivery,
     harness,
     memory_trust,
+    preference_writes,
     reply_sanitizer,
     runtime_chat,
+    taint_policy,
 )
 from backend.agent.tool_schemas import (
     API_CORE_TOOLS,
@@ -59,6 +61,15 @@ from backend.runtime.web_tools import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
 MAX_TOOL_ROUNDS = 6
+
+
+def _tool_arguments(call):
+    raw_args = call["function"].get("arguments") or "{}"
+    try:
+        args = json.loads(raw_args)
+    except (ValueError, TypeError):
+        return {}
+    return redact_data(args) if isinstance(args, dict) else {}
 
 
 def build_system_prompt(domain: str | None) -> str:
@@ -222,6 +233,11 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             rf"(?<![A-Za-z0-9_.+-]){re.escape(program)}(?![A-Za-z0-9_.+-])", context
         )
     ]
+    if not native and ref_inputs.get("external_callbacks"):
+        storage.mark_turn_tainted(trust_turn_id, taint_policy.CALLBACK_CONTEXT)
+    if ref_inputs.get("external_subtasks"):
+        storage.mark_turn_tainted(trust_turn_id, taint_policy.SUBTASK_RESULT)
+
     request = (turn.get("_batch_request") or turn["content"]).strip()
     followup = bool(
         re.fullmatch(
@@ -328,6 +344,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         )
     turn_start = len(messages) - 1
     round_limit = MAX_TOOL_ROUNDS
+    pending_preference_proposal = None
+    preference_written = False
     for round_idx in range(MAX_TOOL_ROUNDS + 4):
         if round_idx >= round_limit:
             break
@@ -344,15 +362,12 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             )
         round_tools = [
             schema for schema in available_tools
-            if schema["function"]["name"] in selected_tools
+            if (schema["function"]["name"] in selected_tools
+                or pending_preference_proposal and schema["function"]["name"] == "present_options")
             and (not choice or schema["function"]["name"] != "present_options")
             and (not final_round or not native and schema["function"]["name"] == "present_options")
         ] or None
-        if round_tools and choice and choice["choice"] in ("once", "keep"):
-            round_tools = [
-                t for t in round_tools if t["function"]["name"] not in PREFERENCE_TOOLS
-            ]
-        blocked = set()
+        blocked = set(PREFERENCE_TOOLS) if choice and choice["choice"] in ("once", "keep") else set()
         if memory_retry:
             blocked.update((set(BUILTIN_TOOL_NAMES) | set(WEB_TOOLS)) - MEMORY_RETRY_TOOLS)
             if round_tools is not None:
@@ -422,6 +437,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                if turn.get("_budget_pipeline") else {}),
             **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
                 envelope, directives="".join(native_directives), epoch=epoch,
+                external_callbacks=bool(ref_inputs.get("external_callbacks")),
                 mid=turn["id"], turn_start=turn_start, **cold_background,
             )}
                if native else {}),
@@ -443,6 +459,14 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     ok = bool(item.get("ok"))
                     summary = str(item.get("summary") or "")
                     subtask_row = item.get("subtask")
+                    preference_written |= ok and preference_writes.is_write(fn_name, parsed_args)
+                    proposal = preference_writes.blocked_proposal(fn_name, {
+                        "blocked_by": "untrusted_source_guard", "preference_write": item.get("blocked_preference_write"),
+                    }) if not ok else None
+                    if preference_written:
+                        pending_preference_proposal = None
+                    elif proposal:
+                        pending_preference_proposal = proposal
                     wiki_page = item.get("wiki_page")
                     wiki_ref = {"wiki_page": wiki_page} if wiki_page else {}
                     if fn_name != "reply_user":
@@ -465,6 +489,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                                 "ok": ok,
                                 "summary": summary,
                                 "subtask": subtask_row,
+                                **({"blocked_preference_write": proposal} if proposal else {}),
                                 **wiki_ref,
                             }
                         }
@@ -612,7 +637,10 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             if web_registry.get(fn_name) or external_tools.get(fn_name):
                 storage.mark_turn_tainted(trust_turn_id, fn_name)
             elif fn_name == "get_subtask_result":
-                storage.mark_turn_tainted(trust_turn_id, "system:subtask_result")
+                with database() as db:
+                    is_external = taint_policy.subtask_result_is_external(db, _tool_arguments(tc))
+                if is_external:
+                    storage.mark_turn_tainted(trust_turn_id, taint_policy.SUBTASK_RESULT)
             elif service and memory_trust.plugin_is_external(service.binding(fn_name)):
                 storage.mark_turn_tainted(trust_turn_id, f"plugin:{fn_name}")
         round_lead = ""
@@ -620,15 +648,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             tc_id = tc.get("id") or f"call_{round_idx}_{idx}"
             fn = tc.get("function") or {}
             fn_name = fn.get("name") or ""
-            raw_args = fn.get("arguments") or "{}"
-            try:
-                parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                if not isinstance(parsed_args, dict):
-                    parsed_args = {}
-            except json.JSONDecodeError:
-                parsed_args = {}
-
-            parsed_args = redact_data(parsed_args)
+            parsed_args = _tool_arguments(tc)
             trace_args = {} if fn_name == "attach_reply_image" else parsed_args
             yield {"status": f"正在调用：{TOOL_LABELS.get(fn_name, fn_name)}…"}
             yield {
@@ -714,6 +734,12 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     tool_options["model_facing"] = True
                 context = dict(turn, _tool_call_id=tc_id, _trust_turn_id=trust_turn_id) if fn_name == "dispatch_subtask" else turn
                 ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, context, **tool_options)
+            proposal = preference_writes.blocked_proposal(fn_name, result_obj) if not ok else None
+            preference_written |= ok and preference_writes.is_write(fn_name, parsed_args)
+            if preference_written:
+                pending_preference_proposal = None
+            elif proposal:
+                pending_preference_proposal = proposal
             card_receipt = None
             if fn_name == "present_options":
                 if ok:
@@ -770,6 +796,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     "ok": ok,
                     "summary": summary,
                     "subtask": subtask_row,
+                    **({"blocked_preference_write": proposal} if proposal else {}),
                     **wiki_ref,
                 }
             }
@@ -836,5 +863,6 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             "tool_calls": tool_trace,
             "subtasks": created_subtasks,
             "decision": decision_card,
+            "blocked_preference_write": pending_preference_proposal,
         }
     }

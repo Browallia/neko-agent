@@ -2095,6 +2095,7 @@ class CopilotAcpAdapter:
     """Native GitHub Copilot CLI ACP v1 adapter."""
 
     name = "copilot"
+    observes_native_web = True
     native_web_search = False
     supports_mcp = True
     supports_auxiliary_cli = True

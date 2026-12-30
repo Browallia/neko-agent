@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from backend.agent import checks, decisions, memory_trust, preferences
+from backend.agent import checks, decisions, memory_trust, preferences, taint_policy
 from backend.agent.tool_schemas import PREFERENCE_TOOLS
 from backend.core import config, i18n, media, storage, todos
 from backend.core.storage import (
@@ -516,7 +516,12 @@ def execute_tool(
                     args = {**args, "continue_with": ref}
             external = memory_trust.plugin_is_external(binding)
             if external:
-                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, f"plugin:{name}")
+                if caller and caller.scope_type == "subtask" and caller.subtask_id and caller.subtask_attempt:
+                    from backend.runtime.subtask_provenance import record
+
+                    record({"id": caller.subtask_id, "attempt": caller.subtask_attempt}, "worker:plugin")
+                else:
+                    storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, f"plugin:{name}")
             accepted = False
             try:
                 if main and caller.user_message_id and owns_tasks(package) and not turn.get("_background_app_mcp"):
@@ -802,8 +807,8 @@ def execute_tool(
                     (main, status, status, limit),
                 ).fetchall()
             items = [dict(r) for r in rows]
-            if any(item["owner"] != "main" for item in items):
-                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, "system:subtask_result")
+            if any(taint_policy.subtask_is_externally_tainted(item) for item in items):
+                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, taint_policy.SUBTASK_RESULT)
             for item in items:
                 item["delivery_status"] = subtasks.delivery_status(item)
                 item["blocker_kind"] = subtasks.blocker_kind(item)
@@ -835,8 +840,12 @@ def execute_tool(
             row = subtasks.detail(tid)
             if row.get("owner", "main") != "main" and not main:
                 raise ValueError("该任务不在当前会话中")
-            storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, "system:subtask_result")
             exec_data = subtasks.execution(tid)
+            with database() as db:
+                # The task can start a new attempt between detail and execution reads.
+                is_external = taint_policy.subtask_result_is_external(db, args, missing_is_external=True)
+            if taint_policy.subtask_is_externally_tainted(row) or is_external:
+                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, taint_policy.SUBTASK_RESULT)
             raw_steps = [
                 {
                     "kind": s.get("kind"),

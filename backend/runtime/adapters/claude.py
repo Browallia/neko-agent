@@ -120,6 +120,7 @@ class ClaudeBareAdapter:
     """Isolated Claude Code CLI adapter using --bare stream-json protocol."""
 
     name = "claude"
+    observes_native_web = True
     native_web_search = True
     supports_mcp = True
     binds_native_session_before_tools = True

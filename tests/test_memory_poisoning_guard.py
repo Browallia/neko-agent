@@ -164,7 +164,7 @@ def test_native_web_is_tainted_before_adapter_can_call_app_mcp(
     )
     assert results[0]["blocked_by"] == "untrusted_source_guard"
     with storage.database() as db:
-        assert "native:web_available" in storage.turn_taint_sources(db, mid)
+        assert "native:web_opaque" in storage.turn_taint_sources(db, mid)
 
 
 @pytest.mark.parametrize("provider", ["codex", "claude", "dsh"])
@@ -907,7 +907,6 @@ def test_catalog_taint_blocks_preference_write_after_native_resume(memory_trust_
 @pytest.mark.parametrize("mode,direct", [("builtin", True), ("off", True), ("builtin", False)])
 def test_network_shell_command_taint(memory_trust_home, monkeypatch, mode, direct):
     mid = message("本机查询")
-    enabled = direct and mode != "off"
     observed = []
 
     async def stream(turn, cancel):
@@ -923,6 +922,6 @@ def test_network_shell_command_taint(memory_trust_home, monkeypatch, mode, direc
         mcp_turn_ctx={"turn": {"id": mid, "content": "本机查询", "_non_user_turn": not direct}},
         web_settings=WebSearchConfig.parse({"web_search_mode": mode}),
     ))
-    assert observed == [(True, enabled)]
+    assert observed == [(True, False)]
     with storage.database() as db:
-        assert ("native:command" in storage.turn_taint_sources(db, mid)) == enabled
+        assert "native:command" not in storage.turn_taint_sources(db, mid)

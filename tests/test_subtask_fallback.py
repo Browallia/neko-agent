@@ -119,12 +119,8 @@ def test_watchdog_queues_peer_and_hands_off_with_fresh_session(monkeypatch, work
             ) as proc:
                 await read_jsonl(proc, cancel_event, idle_timeout=0.05)
 
-    def stream(adapter, turn, settings, cancel):
-        return adapter.stream(turn, cancel)
-
     monkeypatch.setattr(config, "CODEX_BIN", "codex")
     monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: Adapter())
-    monkeypatch.setattr(runners, "stream_with_web", stream)
     assert subtasks.claim()["id"] == tid
     with storage.database() as db:
         first = dict(db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone())

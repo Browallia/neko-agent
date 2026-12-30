@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from datetime import date
 from pathlib import Path
 
+from backend.agent import taint_policy
 from backend.core import (
     delivery_gate,
     event_review,
@@ -2301,7 +2302,7 @@ def context_messages(
 
     if include_subtasks:
         subs = db.execute(
-            """SELECT id, title, target_provider, target_model, status, progress, result, error
+            """SELECT id, owner, task_mode, runner_meta, title, target_provider, target_model, status, progress, result, error
                FROM subtasks
                WHERE owner='main' AND local_analysis=0 AND (message_id < ? OR status IN ('queued', 'running'))
                ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END, id DESC
@@ -2311,6 +2312,8 @@ def context_messages(
         if subs:
             lines = []
             for s in subs:
+                if ref_inputs is not None and taint_policy.subtask_is_externally_tainted(s):
+                    ref_inputs["external_subtasks"] = True
                 detail = ""
                 if s["status"] in ("queued", "running"):
                     progress = s["progress"] or s["status"]
@@ -2337,6 +2340,12 @@ def context_messages(
     # Native bootstrap budgets whole turns instead of pre-slicing each message.
     turn_limit = max_turn_chars if cold_background is None else None
     full_callbacks = {row["id"] for row in recent[:4] if row["callback_subtask_id"]}
+    if ref_inputs is not None:
+        callback_ids = {row["callback_subtask_id"] for row in recent if row["callback_subtask_id"]}
+        ref_inputs["external_callbacks"] = any(
+            taint_policy.subtask_result_is_external(db, {"subtask_id": tid}, missing_is_external=True)
+            for tid in callback_ids
+        )
     for row in reversed(recent):
         raw_content = (row["content"] or "").strip()
         raw_reply = (row["reply"] or "").strip()
@@ -2608,10 +2617,6 @@ def iter_trusted_user_utterances(db, *, message_id=None, after_id=None):
     yield from db.execute(f"SELECT id,content,created_at FROM messages WHERE {where} ORDER BY id", params)
 
 
-_USER_ANCHORED = "preference:user_anchored"
-_PRIOR_SESSION_TAINT = "session:prior_taint"
-
-
 def bind_native_session_turn(provider, session_id, message_id, *, resuming):
     """Make session taint sticky and publish it before a resumed CLI can call MCP."""
     if not session_id or type(message_id) is not int or message_id <= 0:
@@ -2620,15 +2625,14 @@ def bind_native_session_turn(provider, session_id, message_id, *, resuming):
         db.execute("BEGIN IMMEDIATE")
         # New sessions start clean unless this turn already consumed external data;
         # a pre-upgrade session of unknown provenance is not assumed clean.
-        direct = db.execute("""SELECT 1 FROM turn_taint WHERE message_id=? AND source NOT IN (?,?)
-            LIMIT 1""", (message_id, _USER_ANCHORED, _PRIOR_SESSION_TAINT)).fetchone()
+        direct = any(taint_policy.is_sticky_source(source) for source in turn_taint_sources(db, message_id))
         row = db.execute("""INSERT INTO native_session_trust(provider,session_id,message_id,tainted)
             SELECT ?,?,id,? FROM messages WHERE id=?
             ON CONFLICT(provider,session_id) DO UPDATE SET message_id=excluded.message_id,
                 tainted=native_session_trust.tainted OR ?
             RETURNING tainted""", (provider, session_id, resuming or bool(direct), message_id, bool(direct))).fetchone()
         if resuming and row and row[0]:
-            mark_turn_tainted(message_id, _PRIOR_SESSION_TAINT, db=db)
+            mark_turn_tainted(message_id, taint_policy.PRIOR_SESSION, db=db)
 
 
 def mark_turn_tainted(message_id, source, *, db=None):
@@ -2640,7 +2644,7 @@ def mark_turn_tainted(message_id, source, *, db=None):
     db.execute("DELETE FROM turn_taint WHERE created_at < datetime('now','-7 days')")
     db.execute("""INSERT INTO turn_taint(message_id,source) SELECT id,? FROM messages WHERE id=?
         ON CONFLICT(message_id,source) DO UPDATE SET created_at=CURRENT_TIMESTAMP""", (source[:100], message_id))
-    if source not in (_USER_ANCHORED, _PRIOR_SESSION_TAINT):
+    if taint_policy.is_sticky_source(source):
         # Web/app MCP and bridge tools can record taint after the session event,
         # even if the CLI turn is cancelled and never saves its session metadata.
         db.execute("UPDATE native_session_trust SET tainted=1 WHERE message_id=? AND tainted=0", (message_id,))
@@ -2652,8 +2656,8 @@ def turn_taint_sources(db, *message_ids):
         return ()
     return tuple(r[0] for r in db.execute(
         f"SELECT DISTINCT source FROM turn_taint WHERE message_id IN ({','.join('?' for _ in ids)}) "
-        "AND created_at >= datetime('now','-7 days') AND source != ? ORDER BY source", (*ids, _USER_ANCHORED)
-    ))
+        "AND created_at >= datetime('now','-7 days') ORDER BY source", ids
+    ) if taint_policy.blocks_preference(r[0]))
 
 
 def reminders_muted():

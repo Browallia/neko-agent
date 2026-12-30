@@ -59,7 +59,7 @@ export function inboxTone(items: readonly PendingItem[]) {
 export function sortInbox(items: PendingItem[]) {
   function priority(item: PendingItem) {
     if (item.kind === "approval") return 0;
-    return item.decision.preference_conflict || item.decision.circuit_break ? 1 : 2;
+    return item.decision.preference_confirm || item.decision.preference_conflict || item.decision.circuit_break ? 1 : 2;
   }
 
   return [...items].sort((left, right) =>

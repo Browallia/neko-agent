@@ -398,7 +398,10 @@ TOOLS = [
                         "type": "string",
                         "description": "Brief difference; for behavior/profile edits, supply preference_write separately",
                     },
-                    "preference_write": preference_writes.SCHEMA,
+                    "preference_write": {
+                        **preference_writes.SCHEMA,
+                        "description": "Copy the blocked preference_write verbatim. Omit preference_conflict for a simple save confirmation.",
+                    },
                     "title": {
                         "type": "string",
                         "description": "Max 24 chars",

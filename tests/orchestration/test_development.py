@@ -127,14 +127,15 @@ def test_mac_command_isolated(repo):
     assert "secret" not in output and "private" not in output
 
 
-def test_native_command_protocol(repo, monkeypatch):
+@pytest.mark.parametrize("isolated", [False, True])
+def test_native_command_protocol(repo, monkeypatch, isolated):
     """The child must see only a one-command grant and the correct task environment."""
     from backend.core import config
 
     cli = repo.parent / "fake-codex"
     cli.write_text("""#!/usr/bin/env python3
 import json, os, sys
-assert 'sandbox_workspace_write.network_access=true' in sys.argv
+assert 'sandbox_workspace_write.network_access=EXPECTED_NETWORK' in sys.argv
 assert os.environ['NEKO_SUBTASK_ID'] == '7'
 assert 'GH_TOKEN' not in os.environ
 for line in sys.stdin:
@@ -156,7 +157,7 @@ for line in sys.stdin:
     if method == 'turn/start':
         print(json.dumps({'id':'approval','method':'item/commandExecution/requestApproval',
               'params':{'threadId':'t','turnId':'u','itemId':'i','command':'npm test','cwd':os.getcwd()}}), flush=True)
-""")
+""".replace("EXPECTED_NETWORK", str(not isolated).lower()))
     cli.chmod(0o700)
     monkeypatch.setenv("GH_TOKEN", "unrelated")
     monkeypatch.setattr(config, "CODEX_BIN", str(cli))
@@ -170,14 +171,16 @@ for line in sys.stdin:
         request_and_wait=ask, verify_and_consume_token=consume))
     turn = RuntimeTurn(messages=[{"role": "user", "content": "test"}], workdir=str(repo),
                        sandbox="workspace-write", development=True, subtask_id=7,
-                       allow_native_tools=True, timeout=8)
+                       allow_native_tools=True, timeout=8, isolated_checkout=isolated)
     ctx = policy.SafetyContext(scope_type="subtask", subtask_id=7, subtask_attempt=1, workdir=str(repo))
 
     async def run():
         with policy.safety_context(ctx):
             return [event async for event in codex.CodexAppServerAdapter().stream(turn)]
 
-    assert any(event.value == "verified" for event in asyncio.run(run()))
+    observed = asyncio.run(run())
+    assert any(event.value == "verified" for event in observed)
+    assert any(event.kind == "step" and event.meta.get("command_may_network") for event in observed) is isolated
     ask.assert_awaited_once()
 
 

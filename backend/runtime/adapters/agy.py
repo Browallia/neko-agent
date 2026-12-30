@@ -208,6 +208,7 @@ def _permission_args(turn: RuntimeTurn, *, acp: bool = False) -> list[str]:
 
 class AgyAdapter:
     name = "agy"
+    observes_native_web = True
     native_web_search = True
     supports_mcp = False
     supports_auxiliary_cli = True

@@ -20,6 +20,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from backend.agent import taint_policy
 from backend.agent.harness import (
     BEHAVIOR_HEADING,
     DYNAMIC_SEP,
@@ -281,7 +282,7 @@ def _collect_pending_callbacks(
         with storage.database() as db:
             rows = [dict(row) for row in db.execute(
                 f"""SELECT m.id, m.reply, m.quoted_text, m.callback_subtask_id, m.callback_revision,
-                          m.decision, m.created_at, s.report_path
+                          m.decision, m.created_at, s.report_path, s.owner, s.task_mode, s.runner_meta
                    FROM messages m LEFT JOIN subtasks s ON s.id=m.callback_subtask_id
                    WHERE m.id < ?
                      AND (m.id > ? OR m.id IN (SELECT value FROM json_each(?)))
@@ -391,12 +392,15 @@ def _collect_pending_callbacks(
     # Defer normal new deliveries on a burst; never hide a failure or a decision.
     remaining = 2400 if compact else 4800
     deferred = []
+    tainted_callbacks = {row["id"] for row in rows if row["callback_subtask_id"] is not None
+                         and taint_policy.subtask_is_externally_tainted(row)}
     for priority, mid, tid, text, old in sorted(candidates, key=lambda item: (not item[0], item[1])):
         if not priority and len(text) > remaining and callbacks:
             updated_revs[mid] = {**(old if isinstance(old, dict) else {}), "deferred": True}
             deferred.append(tid)
             continue
-        callbacks.append({"role": "assistant", "content": text})
+        callbacks.append({"role": "assistant", "content": text,
+                          **({"external_callback": True} if mid in tainted_callbacks else {})})
         remaining -= len(text)
     if deferred:
         pending = ", ".join(f"#{tid}" for tid in deferred)
@@ -415,6 +419,7 @@ class NativePrompt:
     epoch: int | None = None
     mid: int | None = None
     turn_start: int | None = None
+    external_callbacks: bool = False
 
     def current_start(self, messages):
         if self.turn_start is not None:
@@ -983,9 +988,10 @@ def stream(
         if memory_retry:
             # Same thread identity; this internal round exposes neither web channel.
             backend, web_mcp = "off", False
-        if trust_turn_id and not memory_retry and (backend in ("native", "hybrid") or
-                not backend and allow_native_tools and not agy_acp and getattr(adapter, "native_web_search", False)):
-            storage.mark_turn_tainted(trust_turn_id, "native:web_available")
+        native_backend = backend or ("native" if allow_native_tools and not agy_acp
+                                     and getattr(adapter, "native_web_search", False) else "off")
+        if trust_turn_id and not memory_retry and taint_policy.opaque_native_web(adapter, native_backend):
+            storage.mark_turn_tainted(trust_turn_id, taint_policy.OPAQUE_WEB)
         external_mcp_configured = getattr(adapter, "external_mcp_configured", None)
         mcp_snapshot = getattr(adapter, "mcp_snapshot", None) if is_codex else None
         if trust_turn_id and mcp_snapshot and codex_resident.eligible(turn):
@@ -1044,8 +1050,9 @@ def stream(
                 next_cb_revs = {}
             attempted_resume = bool(turn.session_id)
             attribution_primary = 0 if attempted_resume else 1
-        if pending_callbacks and trust_turn_id:
-            storage.mark_turn_tainted(trust_turn_id, "system:callback_context")
+        if trust_turn_id and (any(item.get("external_callback") for item in pending_callbacks or ())
+                              or native_prompt and native_prompt.external_callbacks and not turn.session_id):
+            storage.mark_turn_tainted(trust_turn_id, taint_policy.CALLBACK_CONTEXT)
         if use_app_mcp:
             if native_prompt is not None:
                 payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
@@ -1062,6 +1069,13 @@ def stream(
                     cold_header=cold_header,
                     protocol=_MCP_PROTOCOL,
                 )
+            if trust_turn_id and native_prompt and native_prompt.external_callbacks and turn.session_id:
+                full_prompt = fallback
+
+                def fallback():
+                    storage.mark_turn_tainted(trust_turn_id, taint_policy.CALLBACK_CONTEXT)
+                    return full_prompt() if callable(full_prompt) else full_prompt
+
             turn = replace(turn, system_static=sys_static, system_dynamic="")
             if backend:
                 turn = prepare_turn(turn, backend)
@@ -1180,9 +1194,14 @@ def stream(
             await bind_session(turn.session_id, True)
         async with aclosing(adapter.stream(turn, cancel_event)) as events:
             async for evt in events:
-                if (trust_turn_id and turn.shell_network_enabled and evt.kind == "step"
-                        and isinstance(evt.value, dict) and evt.value.get("kind") == "command"):
-                    await asyncio.to_thread(storage.mark_turn_tainted, trust_turn_id, "native:command")
+                if trust_turn_id and evt.kind == "step" and isinstance(evt.value, dict):
+                    source = taint_policy.native_step_source(
+                        evt.value, evt.meta, command_may_network=(
+                            not is_codex or turn.sandbox != "read-only" or turn.shell_network_enabled
+                        ),
+                    )
+                    if source:
+                        await asyncio.to_thread(storage.mark_turn_tainted, trust_turn_id, source)
                 if (
                     allow_tools and trust_turn_id and evt.kind == "session"
                     and isinstance(evt.value, str) and evt.value != turn.session_id
@@ -1266,9 +1285,6 @@ def stream(
                 idle_timeout=180.0 if (agy_acp or provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
                 main_session=allow_tools and (provider in ("dsh", "copilot") or is_codex or (provider in ("agy", "claude") and not memory_retry)),
-                networked_read_only_shell=bool(
-                    allow_native_tools and is_codex and not memory_retry and direct_input
-                ),
                 trust_turn_id=trust_turn_id,
                 midloop_steer=steer_hook if provider in ("dsh", "copilot") or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
@@ -1291,16 +1307,6 @@ def stream(
                             ref_context.injected_profile.update(profile_ids)
                             ref_context.injected_wiki.update(wiki_ids)
                             reported_refs = ref_payloads[0]
-                    if trust_turn_id and evt.kind == "step" and isinstance(evt.value, dict):
-                        from backend.runtime.app_mcp import APP_MCP_NAME
-
-                        kind = evt.value.get("kind")
-                        server, tool = evt.meta.get("mcp_server"), str(evt.meta.get("tool_name") or "")
-                        external_mcp = (server and server != APP_MCP_NAME) or (
-                            tool.startswith("mcp__") and not tool.startswith(f"mcp__{APP_MCP_NAME}__")
-                        )
-                        if kind == "web" or evt.meta.get("builtin_web") or kind == "mcp" and external_mcp:
-                            await asyncio.to_thread(storage.mark_turn_tainted, trust_turn_id, f"native:{kind}")
                     # A retry can change the session key before queued events are consumed.
                     yield evt, session_key, next_cb_revs, context_snapshots
 

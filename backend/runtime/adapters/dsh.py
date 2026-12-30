@@ -146,6 +146,7 @@ async def _frame_or_steer(proc, turn, cancel, steer):
 class DshAdapter:
     name = "dsh"
     supports_mcp = True
+    observes_native_web = True
     native_web_search = False
     probe_health = staticmethod(dsh_config.probe_health)
     supports_auxiliary_cli = True

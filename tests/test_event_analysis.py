@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -331,6 +330,11 @@ def test_event_limits_and_replay(source):
         assert box.analyze(str(i), revision=1, title="mail", summary="")
     assert event_analysis.claim()
     assert not box.analyze("12", revision=1, title="mail", summary="")
+    for _ in range(3):
+        assert event_analysis.claim()
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM turn_taint WHERE source=?", (f"plugin:{box.plugin_id}",)).fetchone()[0] == 12
+    assert not box.analyze("12", revision=1, title="mail", summary="")
 
 
 def test_durable_confirmation(source):
@@ -473,14 +477,14 @@ def test_event_worker_does_not_inherit_full_access(source, monkeypatch):
     async def progress(*args):
         pass
 
-    async def stream(adapter, turn, settings, cancel):
+    async def stream(adapter, turn, settings, cancel, **kwargs):
         captured.append((turn, settings))
         yield RuntimeEvent("delta", "reviewed")
         yield RuntimeEvent("done", None)
 
     monkeypatch.setattr(config, "CODEX_BIN", "fake")
     monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: object())
-    monkeypatch.setattr(runners, "stream_with_web", stream)
+    monkeypatch.setattr(runners.subtask_provenance, "stream_with_web", stream)
 
     async def run():
         return await runners.run_subtask(task, [], progress, asyncio.Event())
@@ -642,7 +646,7 @@ async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, mo
 
     monkeypatch.setattr(config, "CODEX_BIN", "fake")
     monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: SimpleNamespace(is_configured=lambda: True))
-    monkeypatch.setattr(runners, "stream_with_web", model)
+    monkeypatch.setattr(runners.subtask_provenance, "stream_with_web", model)
     messages = [{"role": "user", "content": "Review changes"}]
     # Keep the fixture focused on adapter input rather than live budget accounting.
     for candidate in (task, without_selection):
@@ -967,7 +971,7 @@ async def test_trusted_worker_offers_only_public_web_tools(source, monkeypatch, 
     monkeypatch.setattr(event_analysis, 'prefetch', attachment)
     monkeypatch.setattr(config, 'CODEX_BIN', 'fake')
     monkeypatch.setattr(runners.adapters, 'get_adapter', lambda _: object())
-    monkeypatch.setattr(runners, 'stream_with_web', model)
+    monkeypatch.setattr(runners.subtask_provenance, 'stream_with_web', model)
     result = await runners.run_subtask(task, [{'role': 'user', 'content': 'Review'}], progress, asyncio.Event())
     assert result.text == 'reviewed'
 

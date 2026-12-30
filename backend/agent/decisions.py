@@ -195,8 +195,23 @@ def normalize_decision(
     if "preference_conflict" in args or "preference_write" in args:
         change = preference_writes.proposal(args["preference_write"]) if "preference_write" in args else None
         conflict = _clean_text(args.get("preference_conflict"), MAX_PROMPT_LEN)
-        if change and not conflict:
-            conflict = "确认长期偏好变更"
+        if args.get("preference_confirm") is True or change and not conflict:
+            if not change:
+                raise ValueError("请提供要确认的完整偏好条目")
+            card, _ = normalize_decision({
+                "title": "确认写入长期偏好",
+                "question": "请核对要写入的内容",
+                "options": [
+                    {"id": "remember", "label": "确认写入（推荐）"},
+                    {"id": "once", "label": "仅本次生效"},
+                    {"id": "keep", "label": "暂不写入"},
+                ],
+                "allow_custom": False,
+                "allow_delegate": False,
+            })
+            card.update(preference_confirm=True, preference_write=change)
+            card["questions"][0]["prompt"] = preference_writes.preview(change)
+            return card, "请核对下面的条目，再选择是否保存为长期偏好。"
         if not conflict:
             raise ValueError("请说明原偏好和本次要求的差异")
         card, _ = normalize_decision(
@@ -433,6 +448,12 @@ def validate_and_resolve(
     raw_answers = reply_payload.get("answers") or []
     resolved_answers: list[dict[str, Any]] = []
 
+    if decision.get("preference_confirm") and (
+        mode != "option" or not isinstance(raw_answers, list) or len(raw_answers) != 1
+        or not isinstance(raw_answers[0], dict) or raw_answers[0].get("custom_text")
+    ):
+        raise ValueError("请直接选择确认卡中的一个选项")
+
     if mode == "delegate":
         if not decision.get("allow_delegate", True):
             raise ValueError("该确认卡不支持自主决策")
@@ -559,10 +580,14 @@ def validate_and_resolve(
     return updated
 
 
+def is_preference_card(card):
+    return bool((card or {}).get("preference_confirm") or (card or {}).get("preference_conflict"))
+
+
 def preference_choice(source):
     """Resume from a validated, persisted resolution, never the client label."""
     card = source.get("decision") or {}
-    if not card.get("preference_conflict") or card.get("status") != "resolved":
+    if not is_preference_card(card) or card.get("status") != "resolved":
         return None
     answers = (card.get("resolution") or {}).get("answers") or []
     if not answers:
@@ -571,7 +596,7 @@ def preference_choice(source):
     choice = {
         "choice": answer["option_id"] or "custom",
         "answer": answer["custom_text"] or answer["label"],
-        "conflict": card["preference_conflict"],
+        "conflict": card.get("preference_conflict") or card["questions"][0]["prompt"],
         "request": source["content"],
         "quote": source.get("quoted_text"),
         "source_id": source["id"],

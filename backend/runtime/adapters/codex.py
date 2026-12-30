@@ -321,6 +321,7 @@ class CodexAppServerAdapter:
     """Native Codex app-server adapter over local stdio JSON-RPC."""
 
     name = "codex"
+    observes_native_web = True
     native_web_search = True
     supports_mcp = True
     supports_auxiliary_cli = True
@@ -668,8 +669,9 @@ class CodexAppServerAdapter:
             search_mode = "live" if turn.web_backend in ("native", "hybrid") else "disabled"
             argv.extend(["-c", f'web_search="{search_mode}"'])
         if allow_native_tools and turn.sandbox == "workspace-write":
-            # Enable networking without expanding filesystem grants.
-            argv.extend(["-c", "sandbox_workspace_write.network_access=true",
+            # Managed checkouts can prove local build/test commands stayed offline.
+            network = "false" if turn.isolated_checkout else "true"
+            argv.extend(["-c", f"sandbox_workspace_write.network_access={network}",
                          "-c", "sandbox_workspace_write.writable_roots=[]"])
         if turn.owner_tools:
             if allow_native_tools:
@@ -923,6 +925,7 @@ class CodexAppServerAdapter:
         total_tokens = 0
         usage_totals: dict[str, int] = {}
 
+        worker_command_may_network = not (turn.isolated_checkout and turn.sandbox == "workspace-write")
         while True:
             turn_params: dict[str, Any] = {
                 "threadId": thread_id,
@@ -934,8 +937,8 @@ class CodexAppServerAdapter:
                     }
                 ],
             }
-            if turn.shell_network_enabled:
-                turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": True}
+            if turn.sandbox == "read-only" and (turn.shell_network_enabled or turn.main_session):
+                turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": turn.shell_network_enabled}
             if include_image:
                 turn_params["input"].extend(
                     {"type": "image", "url": f"data:{mime};base64,{data}"}
@@ -1032,6 +1035,14 @@ class CodexAppServerAdapter:
                             approved = await _approve_command(
                                 packet.get("params"), turn, thread_id, turn_id, cancel_event,
                             )
+                            if approved and not worker_command_may_network:
+                                # Approval may run a command outside the offline sandbox.
+                                # Record possible contact even if the worker is interrupted.
+                                approval = packet["params"]
+                                yield RuntimeEvent("step", summarize_step(
+                                    "command", {"id": approval["itemId"], "command": approval["command"]},
+                                    workdir=workdir, status="running",
+                                ), {"command_may_network": True})
                             await rpc.respond(packet, {"decision": "accept" if approved else "decline"})
                             continue
                         if c1 and await _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
@@ -1126,6 +1137,7 @@ class CodexAppServerAdapter:
                             yield RuntimeEvent("step", step, {
                                 "builtin_web": builtin_web,
                                 "mcp_server": item.get("server") or item.get("namespace"),
+                                "command_may_network": worker_command_may_network,
                             })
                     elif method == "item/completed":
                         item = params.get("item") or {}
@@ -1208,7 +1220,8 @@ class CodexAppServerAdapter:
                                     duration_ms=dur_ms,
                                 )
                                 mcp_server = item.get("server") or item.get("namespace")
-                                meta = {"builtin_web": builtin_web, "mcp_server": mcp_server}
+                                meta = {"builtin_web": builtin_web, "mcp_server": mcp_server,
+                                        "command_may_network": worker_command_may_network}
                                 if kind == "mcp" and is_decision_card_tool(
                                     item.get("tool"), server=mcp_server, arguments=item.get("arguments"),
                                 ):
@@ -1223,7 +1236,9 @@ class CodexAppServerAdapter:
                                             "text": f"Main chat has used {native_tool_steps} tool steps. Conclude from the "
                                                     "evidence now, or use dispatch_subtask for remaining authorized "
                                                     "work instead of another local check. You can still use "
-                                                    "present_options for confirmation or choices. Do not duplicate "
+                                                    "present_options for confirmation or choices. If a preference write "
+                                                    "was blocked by untrusted_source_guard, call present_options with "
+                                                    "the returned preference_write before concluding. Do not duplicate "
                                                     "a dispatch or act on a pending choice.",
                                         }], cancel_event)
                                 # Hybrid can switch to built-in tools in the same turn

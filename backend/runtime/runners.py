@@ -28,6 +28,7 @@ from backend.runtime import (
     copilot_catalog,
     dsh_catalog,
     mcp_tools,
+    subtask_provenance,
 )
 from backend.runtime.adapters import (
     RuntimeEvent,
@@ -54,7 +55,7 @@ from backend.runtime.local_tools import (
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.step_summary import summarize_step
 from backend.runtime.tool_output import ToolOutput, encode, output_limit
-from backend.runtime.web_routing import prepare_turn, stream_with_web
+from backend.runtime.web_routing import prepare_turn
 from backend.runtime.web_text import PROTOCOL, parse_web_calls
 from backend.runtime.web_tools import WEB_TOOLS, WebTools
 
@@ -585,8 +586,8 @@ async def run_agy(
             def stream(request, cancel):
                 return _stream_agy_builtin(adapter, request, search_settings, cancel)
 
-            async for event in stream_with_web(
-                adapter, turn, search_settings, round_cancel, run=stream,
+            async for event in subtask_provenance.stream(
+                task, adapter, turn, search_settings, round_cancel, run=stream,
             ):
                 if event.kind == "progress" and isinstance(event.value, str):
                     await on_progress(event.value)
@@ -830,8 +831,8 @@ async def run_codex(
     tokens: int | None = None
     await on_progress("正在准备 Codex 分析环境…")
     try:
-        async for evt in stream_with_web(
-            adapter, turn, _worker_search_settings(task), cancel_event
+        async for evt in subtask_provenance.stream(
+            task, adapter, turn, _worker_search_settings(task), cancel_event,
         ):
             if on_activity is not None:
                 await on_activity()
@@ -1008,8 +1009,8 @@ async def run_claude(
     tokens: int | None = None
     await on_progress(f"正在启动 {label} 执行环境…")
     try:
-        async for evt in stream_with_web(
-            adapter, turn, _worker_search_settings(task), cancel_event
+        async for evt in subtask_provenance.stream(
+            task, adapter, turn, _worker_search_settings(task), cancel_event,
         ):
             if on_activity is not None:
                 await on_activity()
@@ -1342,8 +1343,8 @@ async def run_api_model(
             try:
                 stream = (
                     adapter.stream(request, round_cancel) if auxiliary
-                    else stream_with_web(adapter, request, search_settings, round_cancel,
-                                         prepare=prepare_api, run=stream_metered)
+                    else subtask_provenance.stream(task, adapter, request, search_settings, round_cancel,
+                                                   prepare=prepare_api, run=stream_metered)
                 )
                 async with aclosing(stream) as events:
                     async for event in events:
@@ -1429,6 +1430,8 @@ async def run_api_model(
                     raise asyncio.CancelledError("subtask cancelled")
                 tool_name, tool_args = _parse_tool_call_args(call)
                 skind = _local_tool_kind(tool_name)
+                if tool_name in allowed and skind in ("web", "command", "mcp"):
+                    await subtask_provenance.note(task, f"worker:{skind}")
                 item_id = str(call.get("id") or f"api-tool-{index}-{call_idx}")
                 t_start = time.monotonic()
                 if on_step is not None:

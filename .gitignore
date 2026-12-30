@@ -184,6 +184,7 @@ tests/*
 
 !tests/test_memory_provenance_snapshots.py
 !tests/test_memory_poisoning_guard.py
+!tests/test_taint_policy.py
 !tests/test_memory_refs_attribution.py
 !tests/test_read_wiki_outline_as_of.py
 !tests/test_lead_runtime.py

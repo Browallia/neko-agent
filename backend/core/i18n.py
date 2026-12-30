@@ -116,6 +116,9 @@ MESSAGES = {
         "\n\n> ⚠️ **系统核验提示**：部分写入操作未能确认成功，请核实状态。",
         "\n\n> **Verification:** Some changes could not be verified.",
     ),
+    "write.preference_saved": ("已保存为长期偏好。", "Saved as a long-term preference."),
+    "write.preference_unchanged": ("这条长期偏好已是最新内容，不用再改。", "This preference is already up to date."),
+    "write.preference_skipped": ("已保留原来的长期偏好。", "Your long-term preferences were left unchanged."),
     "write.preference_failed": ("偏好写入未成功", "Could not save the preference"),
     "write.failures": (
         "\n偏好操作中出现失败：{details}",

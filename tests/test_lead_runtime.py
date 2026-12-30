@@ -801,9 +801,11 @@ def test_read_only_worker_network_does_not_depend_on_chat_or_resident_flags():
     assert not replace(worker, sandbox="workspace-write").shell_network_enabled
 
 
-@pytest.mark.parametrize("owner,direct", [(False, True), (True, True), (True, False), (False, False)])
+@pytest.mark.parametrize("owner,direct,main", [
+    (False, True, False), (True, True, False), (True, False, False), (False, False, False), (False, False, True),
+])
 @pytest.mark.parametrize("backend", ["builtin", "off"])
-def test_codex_chat_shell_policy(monkeypatch, owner, direct, backend):
+def test_codex_chat_shell_policy(monkeypatch, owner, direct, main, backend):
     from contextlib import asynccontextmanager
 
     from backend.core import config
@@ -825,6 +827,8 @@ def test_codex_chat_shell_policy(monkeypatch, owner, direct, backend):
             assert method == "turn/start"
             if direct and not owner and backend != "off":
                 assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": True}
+            elif main:
+                assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
             else:
                 assert "sandboxPolicy" not in params
             return {"turn": {"id": "turn"}}
@@ -841,11 +845,12 @@ def test_codex_chat_shell_policy(monkeypatch, owner, direct, backend):
     monkeypatch.setattr(adapter, "_initialize", initialize)
     monkeypatch.setattr(adapter, "_mcp_configs", lambda cwd: [])
     monkeypatch.setattr(codex, "managed_process", process)
+    monkeypatch.setattr(codex.codex_resident, "eligible", lambda _: False)
     monkeypatch.setattr(codex, "codex_app_mcp_args", lambda *a, **kw: [])
 
     async def run():
         turn = RuntimeTurn(messages=[{"role": "user", "content": "查询"}], networked_read_only_shell=direct,
-                           owner_tools=owner, owner_web=owner and direct, app_mcp_context="ctx",
+                           owner_tools=owner, owner_web=owner and direct, app_mcp_context="ctx", main_session=main,
                            session_id=sid, web_backend=backend if not owner or direct else "off", allow_native_tools=not owner)
         assert "done" in [event.kind async for event in adapter.stream(turn)]
         if owner:

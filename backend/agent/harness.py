@@ -497,7 +497,10 @@ def assemble_prompt(
 
     behavior = storage.read_behavior()
     static_prefix = build_static_prefix(db, behavior=behavior, local_stream=local_stream)
-    prefix_hash = context_hash(static_prefix)
+    # Profile is not part of the static prompt (and may be private), but an
+    # edit still invalidates a resident session that held the old preference.
+    profile_revision = db.execute("SELECT max(id) FROM memory_snapshots WHERE kind='profile'").fetchone()[0]
+    prefix_hash = context_hash(f"{static_prefix}\0profile:{profile_revision}" if profile_revision else static_prefix)
 
     now = datetime.now().astimezone()
     # Day-level date avoids per-minute KV cache invalidation.

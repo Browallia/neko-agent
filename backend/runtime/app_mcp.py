@@ -521,8 +521,13 @@ def execute_mcp_call(
             },
         )
         if any(tool["name"] not in tool_schemas.BUILTIN_TOOL_NAMES for tool in found):
+            subtask_id, attempt = turn.get("subtask_id"), turn.get("attempt")
+            if plugin_only and type(subtask_id) is int and type(attempt) is int:
+                from backend.runtime.subtask_provenance import record
+
+                record({"id": subtask_id, "attempt": attempt}, "worker:catalog")
             wrapped = memory_trust.wrap_external_catalog(
-                payload, turn.get("_trust_turn_id") or turn.get("id"),
+                payload, None if plugin_only else turn.get("_trust_turn_id") or turn.get("id"),
             )
             # Keep the pre-existing discovery result shape; only its descriptions are external.
             payload = {**wrapped.pop("data"), **wrapped}
@@ -596,7 +601,10 @@ def execute_mcp_call(
         if (name == "present_options" and ok)
         else ""
     )
+    from backend.agent.preference_writes import blocked_proposal
+
     wiki_page = result_obj.get("wiki_page") if ok and name in ("read_wiki", "save_to_wiki") else None
+    proposal = blocked_proposal(name, result_obj) if not ok else None
     record = {
         "id": call_id,
         "kind": "tool",
@@ -609,6 +617,7 @@ def execute_mcp_call(
         "decision": decision_card,
         "body": body_text,
         **({"wiki_page": wiki_page} if wiki_page else {}),
+        **({"blocked_preference_write": proposal} if proposal else {}),
         **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
     }
     if name == "present_options":
@@ -623,10 +632,11 @@ def execute_mcp_call(
             telemetry.record_event("card_validation_failed")
         result_obj = delivery.failure(str(result_obj.get("error") or "未生成有效选项卡"))
         record.update(ok=False, summary=result_obj["error"], decision=None, body="")
-    try:
-        _append_event(events_file, record)
-    except OSError:
-        pass
+    if not _append_event(events_file, record) and events_file and proposal:
+        # With no journal the parent cannot recover this denial from the stream.
+        from backend.agent.preference_confirmation import deliver
+
+        deliver(turn.get("id"), proposal, "")
     return result_obj
 
 

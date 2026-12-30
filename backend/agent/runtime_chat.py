@@ -5,7 +5,7 @@ import re
 from contextlib import aclosing, closing
 from dataclasses import replace
 
-from backend.agent import cli_chat, reply_sanitizer
+from backend.agent import cli_chat, reply_sanitizer, taint_policy
 from backend.core import storage, telemetry
 from backend.core.storage import count_tokens
 from backend.runtime import budget_guard, codex_deepseek
@@ -83,7 +83,7 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
     def prepare(request, backend):
         nonlocal schemas
         if backend in ("native", "hybrid") and trust_turn_id:
-            storage.mark_turn_tainted(trust_turn_id, "native:web_available")
+            storage.mark_turn_tainted(trust_turn_id, taint_policy.OPAQUE_WEB)
         request = prepare_turn(request, backend)
         schemas = tools if backend == "builtin" else [
             tool for tool in tools or [] if tool["function"]["name"] not in WEB_TOOLS

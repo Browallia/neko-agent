@@ -34,6 +34,7 @@ from backend.agent import (
     decisions,
     deepseek,
     delivery,
+    preference_confirmation,
     preferences,
     proposals,
     reply_sanitizer,
@@ -1283,7 +1284,7 @@ def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_
         card = finish.get("decision")
         if missing and not card and lookup_card:
             card = lookup_card()
-        deferred = (card or {}).get("preference_conflict")
+        deferred = decisions.is_preference_card(card) or finish.get("blocked_preference_write")
         if missing and not deferred:
             if not attempt and not streamed_live and not card:
                 telemetry.record_event("memory_retry")
@@ -1403,6 +1404,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         tool_calls_trace: list[dict] = []
         pending_tools = {}
         decision_card: dict | None = None
+        blocked_preference_write = None
         outcome_hint = None
         completed = False
         runtime_trace = telemetry.Trace()
@@ -1479,7 +1481,9 @@ def generate_events(turn, cloud, provider, *, images=()):
                         yield ev
                     elif "tool_result" in ev:
                         # Preserve evidence even if the next model round disconnects.
-                        result = ev["tool_result"]
+                        result = dict(ev["tool_result"])
+                        if proposal := result.pop("blocked_preference_write", None):
+                            blocked_preference_write = proposal
                         call = pending_tools.pop(result["id"], {})
                         trace = {
                             **call,
@@ -1494,7 +1498,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         if result["ok"] and is_write(trace):
                             # Retrying after a confirmed write could repeat the side effect.
                             turn["_decision_applied"] = True
-                        yield ev
+                        yield {"tool_result": result}
                     elif "decision" in ev:
                         decision_card = ev["decision"]
                         yield ev
@@ -1503,6 +1507,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         outcome = "ok"
                         outcome_hint = ev["finish"].get("turn_outcome")
                         tool_calls_trace = ev["finish"]["tool_calls"]
+                        blocked_preference_write = ev["finish"].get("blocked_preference_write") or blocked_preference_write
                         if ev["finish"].get("decision") is not None:
                             decision_card = ev["finish"]["decision"]
                         if ev["finish"].get("streamed_live") and not turn.get("_plugin_event"):
@@ -1595,10 +1600,18 @@ def generate_events(turn, cloud, provider, *, images=()):
             decision_card = saved
         else:
             decision_card = None
+        needs_preference_confirm = not choice and blocked_preference_write and not any(
+            call.get("ok") and call.get("name") in agent.PREFERENCE_TOOLS and is_write(call)
+            for call in tool_calls_trace
+        )
+        if decision_card is None and needs_preference_confirm:
+            decision_card, answer = preference_confirmation.deliver(reply_id(), blocked_preference_write, answer)
+            if decision_card:
+                yield {"decision": decision_card}
         request_text = "\n".join((turn.get("_batch_request") or turn["content"],
                                    *(execution.steered_requests if execution else ())))
         if not completed and not choice and "_continuation_context" not in turn and not (
-            decision_card and decision_card.get("preference_conflict")
+            decisions.is_preference_card(decision_card)
         ) and delivery.missing_memories(delivery.memory_requests(request_text)):
             telemetry.record_event("memory_missing")
             suffix = i18n.t("write.memory_warning", language)
@@ -1608,9 +1621,9 @@ def generate_events(turn, cloud, provider, *, images=()):
         expects_card = not choice and (outcome_hint == "needs_decision" or delivery.expects_card(request_text, answer) or any(
             call.get("name") == "present_options" for call in tool_calls_trace
         ))
-        expects_card = bool(decision_card or expects_card or (not choice and re.search(
+        expects_card = bool(decision_card or needs_preference_confirm or expects_card or (not choice and re.search(
             r"请你?选择|(?<!不)(?<!无)需要你确认|你选哪|请确认是否|please (?:choose|confirm whether)", answer, re.IGNORECASE)))
-        if decision_card is None and answer:
+        if decision_card is None and answer and not needs_preference_confirm:
             cleaned, extracted = decisions.extract_from_text(answer)
             if choice and extracted:
                 answer = cleaned or i18n.t("chat.choice", language)
@@ -1728,7 +1741,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                 turn["_context_precompute"] = (effective_provider, model, context_epoch)
         if (
             not choice and not turn.get("_plugin_event")
-            and not (decision_card or {}).get("preference_conflict")
+            and not decisions.is_preference_card(decision_card)
         ):
             turn["_organize"] = True
         return
@@ -1985,6 +1998,25 @@ def _commit_decision_reply(db, decision_reply, reply_message_id, client_id) -> t
     return fetch_turn(db, mid), original
 
 
+def _resolve_preference_confirmation(decision_reply, client_id):
+    with storage.preference_transaction() as db:
+        source = _decision_turn(db, decision_reply.message_id)
+        if decision_state.check_message(decision_reply, source):
+            raise ReplayedDecision(_replayed_turn(db, source))
+        validated = _validate_decision_reply(source["decision"], decision_reply)
+        # The client's chat text/labels do not become evidence for this edit.
+        content = validated["resolution"]["summary"]
+        mid = db.execute(
+            """INSERT INTO messages(content,reply,created_at,archived,reply_to,steer_status)
+               VALUES(?,'',?,0,?,'done')""", (content, subtasks.now(), source["id"]),
+        ).lastrowid
+        resolved, _ = _commit_decision_reply(db, decision_reply, mid, client_id)
+        answer = preference_confirmation.receipt(db, resolved, mid)
+        db.execute("UPDATE messages SET reply=?, turn_outcome='answered' WHERE id=?", (answer, mid))
+        storage.sync_message_fts(db, mid)
+        return {**fetch_turn(db, mid), "resolved_decision_turn": resolved}
+
+
 def _decision_chat_response(request, turn):
     if "text/event-stream" in request.headers.get("accept", ""):
         return from_thread.run_sync(immediate_chat, turn)
@@ -2013,6 +2045,18 @@ def respond(
             if decision_state.check_message(decision_reply, source):
                 return _decision_chat_response(request, _replayed_turn(db, source))
         validated_decision = _validate_decision_reply(source["decision"], decision_reply)
+        if validated_decision.get("preference_confirm"):
+            if attachments or mention_inputs:
+                raise HTTPException(422, "请直接提交这张确认卡，不要附带文件或引用")
+            option = validated_decision["resolution"]["answers"][0]["option_id"]
+            if option in ("remember", "keep"):
+                try:
+                    turn = _resolve_preference_confirmation(decision_reply, client_id)
+                except ReplayedDecision as replay:
+                    return _decision_chat_response(request, replay.turn)
+                events.publish("chat_user_message", turn["id"], {"turn": turn})
+                events.publish("chat_done", turn["id"], {"turn": turn})
+                return _decision_chat_response(request, turn)
         if decisions.has_checklist_question(validated_decision):
             text = decisions.format_checklist_reply(validated_decision) or text
             if "\x00" in text or SECRET.search(text):
@@ -2071,14 +2115,14 @@ def respond(
         raise HTTPException(400, "子任务仅支持文字，请移除附件")
     if decision_reply is not None:
         validated = validated_decision
-        if validated.get("preference_conflict") and offline(provider):
+        if decisions.is_preference_card(validated) and offline(provider):
             raise HTTPException(409, "请切换到可用主聊模型后提交，原选择卡仍保留")
     elif reply_to:
         with database() as db:
             source = fetch_turn(db, reply_to)
         card = (source or {}).get("decision") or {}
-        if card.get("status") == "pending" and card.get("preference_conflict"):
-            raise HTTPException(409, "请先在原选择卡选择或填写自定义回复")
+        if card.get("status") == "pending" and decisions.is_preference_card(card):
+            raise HTTPException(409, "请先在原确认卡上选择如何处理这条偏好")
     is_compact_cmd = (
         not attachments
         and decision_reply is None

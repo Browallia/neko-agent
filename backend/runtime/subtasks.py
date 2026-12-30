@@ -48,6 +48,7 @@ from backend.runtime import (
     runners,
     step_summary,
     subtask_fallback,
+    subtask_provenance,
     subtask_workspaces,
 )
 from backend.runtime import pipeline as relay
@@ -593,8 +594,8 @@ def enqueue_for_message(
                  message_id, title, prompt, target_provider, target_model,
                  created_at, delivery_mode, workdir, quota_fallback_from, target_effort,
                  task_kind, task_mode,
-                 depends_on_json, on_dep_fail, dependency_mode, progress, owner, dispatch_key
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                 depends_on_json, on_dep_fail, dependency_mode, progress, owner, dispatch_key, runner_meta
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
             (
                 message_id,
                 clean_title,
@@ -614,6 +615,7 @@ def enqueue_for_message(
                 initial_progress,
                 _owner,
                 _dispatch_key,
+                json.dumps(subtask_provenance.seed(db, _owner, norm_mode, message_id)),
             ),
         ).fetchone()
         if project:
@@ -721,8 +723,8 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
             """INSERT INTO subtasks(
                  message_id,title,prompt,target_provider,target_model,
                  created_at,delivery_mode,workdir,quota_fallback_from,target_effort,
-                 task_kind,task_mode,dispatch_key
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                 task_kind,task_mode,dispatch_key,runner_meta
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
             (
                 mid,
                 title,
@@ -735,7 +737,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
                 fallback or body._fallback,
                 resolved_effort,
                 norm_kind,
-                norm_mode, dispatch_key,
+                norm_mode, dispatch_key, json.dumps(subtask_provenance.seed(db, "main", norm_mode, mid)),
             ),
         ).fetchone()
         dag.bind_task(db, row, workspace)
@@ -1252,6 +1254,12 @@ def send_message(
         subtask_dict = dict(row)
         msg_dict = dict(msg_row)
 
+        if row["status"] in ("running", "queued"):
+            followup_meta = _json_object(row["runner_meta"])
+            subtask_provenance.record_parent(db, followup_meta, anchor_message_id)
+            if followup_meta != _json_object(row["runner_meta"]):
+                db.execute("UPDATE subtasks SET runner_meta=? WHERE id=?",
+                           (json.dumps(followup_meta, ensure_ascii=False), tid))
         if row["status"] == "running":
             action = "steered" if mode == "steer" else "queued_live"
             db.notify("subtask_progress", tid)
@@ -1272,6 +1280,7 @@ def send_message(
                 "SELECT 1 FROM messages WHERE id=?", (new_anchor,)
             ).fetchone():
                 new_anchor = None
+            subtask_provenance.record_parent(db, resumed_meta, new_anchor)
             updated = db.execute(
                 """UPDATE subtasks SET status='queued', attempt=attempt+1,
                      started_at=NULL, finished_at=NULL, error=NULL,
@@ -2514,6 +2523,8 @@ def _queue_retry(
         for key in ("reports", "callback_deliveries")
         if key in previous_meta and (key != "reports" or handoff)
     }
+    retained_meta.update(subtask_provenance.retained(row))
+    subtask_provenance.record_parent(db, retained_meta, anchor_message_id)
     if not changed and not fresh and previous_meta.get("resumed_from_subtask_id"):
         retained_meta["resumed_from_subtask_id"] = previous_meta["resumed_from_subtask_id"]
     next_effort = (
@@ -2665,6 +2676,7 @@ def _finish_transaction(tid, attempt):
 def finish(
     tid, attempt, status, result=None, error=None, reported=None, meta=None,
     *, auto_fallback=True, live_output="", workspace_snapshot=None,
+    provenance_observed=False,
 ):
     if isinstance(result, str):
         result = redact_plugin_secret(result)
@@ -2729,7 +2741,8 @@ def finish(
 
         merged_meta = _json_object(row["runner_meta"])
         if isinstance(meta, dict):
-            merged_meta.update({k: v for k, v in meta.items() if k != "resumed_from_subtask_id"})
+            merged_meta.update({k: v for k, v in meta.items() if k not in {"resumed_from_subtask_id", "taint_checked", "taint_sources"}})
+        subtask_provenance.complete(merged_meta, observed=provenance_observed)
         delivery_reply = _delivery_reply(
             parsed_closeout or {}, result or (f"子任务失败：{error}" if status != "done" else ""),
             report_path=new_report_path, task_status=status, sandbox=task_sandbox(row, meta=merged_meta),
@@ -4020,6 +4033,7 @@ async def execute(task: dict):
 
     watcher = asyncio.create_task(watch_db_cancel())
     result = reported = meta = None
+    provenance_observed = False
     workspace_snapshot = None
     error = None
     auto_fallback = True
@@ -4050,6 +4064,8 @@ async def execute(task: dict):
             if updated is None:
                 return
             task = dict(updated)
+            subtask_provenance.begin(db, task)
+            task["_track_provenance"] = True
             if task.get("resume_from_subtask_id"):
                 parent = db.execute("SELECT target_model,runner_meta FROM subtasks WHERE id=?",
                                     (task["resume_from_subtask_id"],)).fetchone()
@@ -4190,6 +4206,7 @@ async def execute(task: dict):
                 on_delta=on_delta,
                 control=control,
             )
+        provenance_observed = not res.error
         result = res.text
         reported = res.tokens
         error = res.error
@@ -4306,6 +4323,7 @@ async def execute(task: dict):
         auto_fallback=auto_fallback,
         live_output=live_output,
         workspace_snapshot=workspace_snapshot,
+        provenance_observed=provenance_observed,
     )
 
 
