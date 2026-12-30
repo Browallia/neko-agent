@@ -17,7 +17,7 @@ from backend.runtime.adapters.base import (
     RuntimeIndeterminateTurn,
     RuntimeTurn,
 )
-from backend.runtime.web_tools import WEB_GUIDANCE
+from backend.runtime.web_tools import WEB_GUIDANCE, WRITABLE_WEB_GUIDANCE
 
 NativeCapability = Literal["yes", "no", "unknown"]
 
@@ -90,6 +90,8 @@ def backend_for(
 
 def prepare_turn(turn: RuntimeTurn, backend: str) -> RuntimeTurn:
     guidance = WEB_GUIDANCE[backend]
+    if backend != "off" and turn.sandbox in ("workspace-write", "danger-full-access"):
+        guidance += WRITABLE_WEB_GUIDANCE
     if turn.system_static or turn.system_dynamic:
         static_part = "\n\n".join(filter(None, [turn.system_static, guidance]))
         dynamic_part = turn.system_dynamic

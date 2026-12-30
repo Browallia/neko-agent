@@ -257,11 +257,10 @@ def _default_options(
 
     if bk == "env_sandbox":
         return (
-            "当前执行环境受限，接下来希望怎么处理？",
+            "部分验证受执行环境限制。可先查看缺失的证据，再决定是否单独做只读核验。",
             [
-                {"label": "放开沙箱后重跑", "description": "允许任务所需操作后重新执行", "recommended": True},
+                {"label": "查看受限的验证步骤", "description": "核对已有证据和未验证项，不改变权限", "recommended": True},
                 {"label": "跳过受限验证并按现有结果收尾", "description": "接受尚未完成的验证"},
-                {"label": "查看执行步骤", "description": "检查具体受限操作与输出"},
             ],
         )
 
@@ -548,6 +547,8 @@ def review_subtask(
     model_data = {}
     # A worker receipt can embed external data and this model can propose actions.
     # Keep the review path HTTP-only; the deterministic receipt still works offline.
+    # Keep a sandbox diagnosis deterministic: polishing must not reintroduce an escalation button.
+    use_llm = use_llm and delivery["blocker_kind"] != "env_sandbox"
     review_routes = aux_llm.routes() if use_llm else []
     if use_llm and not review_routes:
         logger.info("子任务 #%s Router 润色跳过：没有可用的 HTTP 辅助模型", tid)
@@ -594,7 +595,7 @@ def review_subtask(
                 **({"plan_id": message["plan_id"]} if (message["plan_id"] or 0) > 0 else {}),
                 **({"resource_key": message["resource_key"]} if message["resource_key"] else {}),
                 "question": question,
-                "allow_delegate": delivery["blocker_kind"] != "human_gate",
+                "allow_delegate": delivery["blocker_kind"] not in ("human_gate", "env_sandbox"),
                 "options": choices,
             }, allow_single_option=True)
         except ValueError:

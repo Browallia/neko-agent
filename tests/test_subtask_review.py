@@ -398,3 +398,13 @@ def test_done_with_three_explicit_next_actions_emits_up_to_three_while_partial_c
     for status, cap in [("done", 3), ("partial", 2)]:
         _, options = subtask_review._default_options(task, {"status": status, "next": "；".join(actions)})
         assert [option["label"] for option in options] == actions[:cap]
+
+
+def test_sandbox_diagnosis_cannot_be_polished_into_a_permission_request(task, monkeypatch):
+    monkeypatch.setattr(subtask_review, 'submit', lambda *a, **kw: None)
+    subtasks.finish(task, 1, 'done', result='<closeout>\nstatus: blocked\nblocker_kind: env_sandbox\n'
+                    'risk: 无法读取其余文件\nnext: 放开沙箱后重跑\n</closeout>')
+    monkeypatch.setattr(aux_llm, 'routes', lambda: pytest.fail('diagnosis should not ask a model to propose actions'))
+    subtask_review.review_subtask(task, _fetch(task)['id'])
+    card = _fetch(task)['decision']
+    assert card and not card['allow_delegate'] and '只读核验' in str(card) and '放开沙箱' not in str(card)

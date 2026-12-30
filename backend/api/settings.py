@@ -5,8 +5,16 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.agent import compaction, preferences
-from backend.core import config, delivery_gate, i18n, storage, web_search_config
+from backend.core import (
+    config,
+    delivery_gate,
+    event_review,
+    i18n,
+    storage,
+    web_search_config,
+)
 from backend.core.storage import get_settings
+from backend.plugins import manager
 from backend.runtime import adapters, budget_guard, codex_catalog, subtasks
 from backend.runtime.provider_registry import registry as runtime_registry
 
@@ -43,6 +51,7 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
         effective_effort=effective_effort,
         codex_effort=codex_effort,
     )
+    public["event_review_sources"] = event_review.sources(manager.host())
     public['providers'] = runtime_registry.public_providers()
     public['provider_models'] = _provider_models(settings)
     public = {k: v for k, v in public.items() if not k.startswith(('provider_thread:', 'provider_model:'))}
@@ -174,6 +183,9 @@ class SettingsPatch(BaseModel):
     budget_dreaming_tokens: int | None = Field(None, ge=1, le=100_000_000)
     budget_dreaming_calls: int | None = Field(None, ge=1, le=10_000)
     budget_dreaming_cloud_fallback: bool | None = None
+    trusted_event_repos: str | None = Field(None, max_length=4096)
+    trusted_event_authors: str | None = Field(None, max_length=4096)
+    trusted_event_source: str | None = Field(None, max_length=160)
     execution_permission_mode: Literal["standard", "full_access"] | None = None
     intranet_access: Literal["off", "allowlist", "allow_all"] | None = None
     intranet_allowlist: str | None = Field(None, max_length=4096)
@@ -227,7 +239,7 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
 @router.put("/api/settings")
 def update_settings(body: SettingsPatch, request: Request = None):
     if (body.stt_base_url is not None or body.stt_model is not None or
-        body.model_fields_set.intersection({"execution_permission_mode", "intranet_access", "intranet_allowlist"})) and (
+        body.model_fields_set.intersection({"execution_permission_mode", "intranet_access", "intranet_allowlist", *event_review.DEFAULTS})) and (
         request is not None and not request.app.state.authorize_update(request)
     ):
         raise HTTPException(403, "请在主机上修改受保护设置")
@@ -295,6 +307,18 @@ def _update_settings(body, db):
     for key in (*i18n.DEFAULT_SETTINGS, "context_idle_rotate_hours"):
         if (value := getattr(body, key)) is not None:
             patch[key] = value
+    for key in event_review.DEFAULTS:
+        if (value := getattr(body, key)) is None:
+            continue
+        if key == "trusted_event_source":
+            if value and value not in event_review.sources(manager.host()):
+                raise HTTPException(400, "请选择已启用的评审来源")
+            patch[key] = value
+        else:
+            try:
+                patch[key] = ", ".join(event_review.names(value, key))
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
     for key in web_search_config.DEFAULTS:
         value = getattr(body, key)
         if value is None:

@@ -172,7 +172,7 @@ async def respond(reader, model, token, key, allow_tools, *, metered_request=Non
             b'{"error":{"message":"Unsupported tool type: web_search"}}'
         )
     data = translate(body, model)
-    # PA main chat uses its own JSON tool protocol. Auxiliary jobs are tool-free.
+    # Only forward function schemas when the host mounted a tool channel for this turn.
     if not allow_tools:
         data.pop("tools", None)
     if key in json.dumps(data, ensure_ascii=False):

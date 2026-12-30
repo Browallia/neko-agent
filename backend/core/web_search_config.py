@@ -3,7 +3,7 @@
 import ipaddress
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, get_args
 from urllib.parse import urlsplit
 
@@ -73,6 +73,11 @@ class WebSearchConfig:
     @property
     def full_access(self):
         return self.execution_permission_mode == "full_access"
+
+    def public_review(self):
+        """Keep review workers on the managed public-web channel, never raw network or LAN."""
+        return replace(self, mode="builtin" if self.mode in ("auto", "builtin") else "off",
+                       execution_permission_mode="standard", intranet_access="off", intranet_allowlist=())
 
     @classmethod
     def parse(cls, settings: dict) -> "WebSearchConfig":

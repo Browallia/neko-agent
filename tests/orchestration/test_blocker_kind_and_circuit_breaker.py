@@ -86,7 +86,7 @@ def review_payloads(harness, monkeypatch):
     pytest.param("blocker_kind: none", "none", "done", None, id="none"),
     pytest.param("blocker_type: bug", "code", "blocked", "重试该子任务", id="code"),
     pytest.param("block_kind: approval", "human_gate", "blocked", "补充授权后继续", id="human_gate"),
-    pytest.param("阻塞分类: 环境受限", "env_sandbox", "blocked", "放开沙箱后重跑", id="env_sandbox"),
+    pytest.param("阻塞分类: 环境受限", "env_sandbox", "blocked", "查看受限的验证步骤", id="env_sandbox"),
     pytest.param(None, None, "failed", None, id="legacy-crash"),
 ])
 def test_cb01_cb02_worker_blocker_reaches_all_delivery_views(
@@ -108,16 +108,18 @@ def test_cb01_cb02_worker_blocker_reaches_all_delivery_views(
     raw_callback, = harness.check.delivery_unique(tid)
     callback = _turn(raw_callback["id"])
     assert callback["callback_meta"]["blocker_kind"] == kind
-    payload, = review_payloads
-    assert (payload["delivery_status"], payload["blocker_kind"]) == (outcome, kind)
+    if kind == "env_sandbox":
+        assert not review_payloads  # The read-only diagnosis is not rewritten by a model.
+    else:
+        payload, = review_payloads
+        assert (payload["delivery_status"], payload["blocker_kind"]) == (outcome, kind)
     if recommended:
         assert callback["callback_revision"] == 1
         options = callback["decision"]["questions"][0]["options"]
         assert [option["label"] for option in options if option.get("recommended")] == [recommended]
-        if kind == "human_gate":
-            assert callback["decision"]["allow_delegate"] is False
         if kind in ("human_gate", "env_sandbox"):
-            assert not {"重试该子任务", "换执行器重跑"}.intersection(option["label"] for option in options)
+            assert callback["decision"]["allow_delegate"] is False
+            assert not {"重试该子任务", "换执行器重跑", "放开沙箱后重跑"}.intersection(option["label"] for option in options)
     elif kind == "none":
         assert callback["decision"] is None
 

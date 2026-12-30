@@ -211,6 +211,10 @@ test("models and limits fits search, budget and delivery controls across drawer 
     const delivery = dialog.locator(".delivery-settings");
     await delivery.waitFor();
     await page.evaluate(() => document.fonts.ready);
+    const review = dialog.locator("#settings-web-search form details");
+    assert.equal(await review.evaluate(el => el.open), false);
+    await review.locator("summary").click();
+    assert.equal(await review.locator("input").count(), 2);
     const selects = dialog.locator(".web-search-settings select");
 
     async function checkLayout(viewportWidth, drawerWidth, columns) {
@@ -240,7 +244,7 @@ test("models and limits fits search, budget and delivery controls across drawer 
             stacked: fieldRect.top >= labelRect.bottom && fieldRect.left === labelRect.left };
         });
       });
-      assert.deepEqual(fields.map(field => field.text), ["日常默认（推荐）", "标准模式", "关闭", "优先用模型自带搜索", "DuckDuckGo · 无需密钥"]);
+      assert.deepEqual(fields.map(field => field.text), ["日常默认（推荐）", "标准模式", "关闭", "优先用模型自带搜索", "DuckDuckGo · 无需密钥", "关闭"]);
       for (const field of fields) {
         assert.equal(field.margin, "0px");
         assert.ok(field.usableWidth >= field.textWidth, JSON.stringify(field));

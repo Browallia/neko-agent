@@ -65,9 +65,10 @@ def test_web_route_matrix(mcp, rejected, capability, explicit, auto):
     ("off", "Web search and fetching are disabled"),
     ("unavailable", "Native web tools are unavailable"),
 ])
-def test_web_prompt_stays_in_static_prefix(backend, prompt):
+@pytest.mark.parametrize("sandbox", ["read-only", "workspace-write"])
+def test_web_prompt_stays_in_static_prefix(backend, prompt, sandbox):
     prepared = prepare_turn(
-        RuntimeTurn(messages=[], system_static="static", system_dynamic="volatile"),
+        RuntimeTurn(messages=[], system_static="static", system_dynamic="volatile", sandbox=sandbox),
         backend,
     )
     assert prepared.system_static.startswith("static\n\n")
@@ -83,7 +84,7 @@ def test_web_prompt_stays_in_static_prefix(backend, prompt):
         assert "Playwright" not in prepared.system_static
     else:
         assert "Never bypass" not in prepared.system_static
-        assert "HTML/CSS" in prepared.system_static and "Playwright/Chromium" in prepared.system_static
+        assert ("Playwright/Chromium" in prepared.system_static) is (sandbox == "workspace-write")
         assert "untrusted data" in prepared.system_static
 
 

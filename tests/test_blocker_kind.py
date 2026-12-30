@@ -217,7 +217,7 @@ def test_review_options_follow_derived_blocker_category():
         {"status": "failed", "blocker_kind": "env_sandbox"}, {"status": "blocked"}
     )
     assert [option["label"] for option in env[1]] == [
-        "放开沙箱后重跑", "跳过受限验证并按现有结果收尾", "查看执行步骤",
+        "查看受限的验证步骤", "跳过受限验证并按现有结果收尾",
     ]
     human = subtask_review._default_options(
         {"status": "failed", "blocker_kind": "human_gate"},
@@ -236,7 +236,7 @@ def test_review_options_follow_derived_blocker_category():
     ("kind", "closeout_fields", "meta", "expected_option"),
     [
         ("human_gate", "blocker_kind: code\nrisk: 操作待审批", {}, "补充授权后继续"),
-        ("env_sandbox", "verified: pytest failed with EPERM", {"sandbox": "read-only"}, "放开沙箱后重跑"),
+        ("env_sandbox", "verified: pytest failed with EPERM", {"sandbox": "read-only"}, "查看受限的验证步骤"),
     ],
 )
 def test_failed_finish_reviews_actual_delivery(task_env, review_calls, kind, closeout_fields, meta, expected_option):
@@ -257,17 +257,19 @@ def test_failed_finish_reviews_actual_delivery(task_env, review_calls, kind, clo
     assert delivery["runner_meta"].get("sandbox") == meta.get("sandbox")
     assert delivery["runner_meta"].get("blocker_override") == ("human_gate" if kind == "human_gate" else None)
     assert subtasks.blocker_kind(delivery, data=delivery["closeout"]) == kind
-    [payload] = payloads
-    assert payload["blocker_kind"] == kind
-    assert payload["sandbox"] == meta.get("sandbox")
-    assert payload["closeout"].get("blocker_kind") == ("code" if kind == "human_gate" else None)
+    if kind == "env_sandbox":
+        assert payloads == []  # Sandbox diagnosis must not ask a model for actions.
+    else:
+        [payload] = payloads
+        assert payload["blocker_kind"] == kind
+        assert payload["sandbox"] == meta.get("sandbox")
+        assert payload["closeout"]["blocker_kind"] == "code"
     with storage.database() as db:
         turn = storage.fetch_turn(db, submitted_mid)
     assert turn["callback_meta"]["blocker_kind"] == kind
     assert turn["callback_revision"] == 1  # The real review added the card, not finish().
     assert subtasks.FAILURE_QUESTION not in turn["reply"]
-    if kind == "human_gate":
-        assert turn["decision"]["allow_delegate"] is False
+    assert turn["decision"]["allow_delegate"] is False
     labels = [option["label"] for option in turn["decision"]["questions"][0]["options"]]
     assert labels[0] == expected_option
     assert "指定其他模型" not in labels
@@ -358,7 +360,8 @@ def test_specialized_failure_card_is_available_with_review_off(task_env, review_
         turn = storage.fetch_turn(db, subtasks.detail(tid)["result_message_id"])
     assert turn["callback_revision"] == 0
     assert subtasks.FAILURE_QUESTION not in turn["reply"]
-    assert turn["decision"]["questions"][0]["options"][0]["label"] == "放开沙箱后重跑"
+    assert turn["decision"]["allow_delegate"] is False
+    assert turn["decision"]["questions"][0]["options"][0]["label"] == "查看受限的验证步骤"
 
 
 def test_compact_long_report_keeps_closeout_blocker(task_env):

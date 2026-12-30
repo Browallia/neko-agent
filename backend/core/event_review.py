@@ -1,0 +1,67 @@
+"""Host-owned opt-in for bounded review tools; never infer identity from prose."""
+
+import re
+
+DEFAULTS = dict(trusted_event_source="", trusted_event_repos="", trusted_event_authors="")
+_LOGIN = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?"
+_REPO = _LOGIN + r"/[a-zA-Z0-9_.-]{1,100}"
+_PR = re.compile(rf"github:github\.com:({_REPO}):mr:([1-9][0-9]*)")
+_SHA = re.compile(r"[0-9a-fA-F]{40}")
+
+
+def _valid(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value) and value.split("/")[-1] not in (".", "..")
+
+
+def names(value, key):
+    if not isinstance(value, str) or len(value) > 4096:
+        raise ValueError("无效的信任列表")
+    entries = [v.strip(" ") for v in value.split(",") if v.strip(" ")]
+    pattern = _REPO if key == "trusted_event_repos" else _LOGIN
+    if not all(_valid(v, pattern) for v in entries):
+        raise ValueError("请用英文逗号分隔完整仓库名或账号，不含链接和通配符")
+    return tuple(dict.fromkeys(v.lower() for v in entries))
+
+
+def sources(host):
+    if not host:
+        return {}
+    return {f"{pid}@{pkg.fingerprint}": f"{pkg.manifest['name']} ({pid})"
+            for pid, pkg in list(host.packages.items()) if pkg.enabled and (pkg.official or pkg.approved)
+            and callable(getattr(pkg.instance, "fetch_event_context", None))}
+
+
+def snapshot(facts, refs, fingerprint):
+    """Old batches remain plain reference lists; no mutable inbox lookup after claim."""
+    ctx = facts.get("review_context")
+    if (len(refs) != 1 or not isinstance(ctx, dict) or ctx.get("reference") != refs[0]
+            or not _valid(ctx.get("head_sha"), _SHA)):
+        return refs
+    selected = {k: ctx[k] for k in ("head_sha", "prev_sha") if _valid(ctx.get(k), _SHA)}
+    identity = {key: ctx[key] for key, pattern in (("head_repo", _REPO), ("author", _LOGIN))
+                if _valid(ctx.get(key), pattern)}
+    return {refs[0]: {"context": selected, "fingerprint": fingerprint, "identity": identity}}
+
+
+def trusted(source, saved, metadata, settings, fingerprint):
+    ref = source["reference"]
+    context = saved.get("context")
+    if (source["task_mode"] != "review" or source["dispatch_key"] != f"event:{source['message_id']}:triage"
+            or not (match := _PR.fullmatch(ref)) or saved.get("fingerprint") != fingerprint
+            or settings.get("trusted_event_source") != f"{source['plugin_id']}@{fingerprint}"
+            or not isinstance(metadata, dict) or metadata.get("ref") != ref
+            # Older sources do not report visibility. An explicit private/invalid flag always vetoes opt-in.
+            or metadata.get("private", False) is not False
+            or not isinstance(context, dict) or not _valid(context.get("head_sha"), _SHA)
+            or metadata.get("head_sha") != context["head_sha"]):
+        return False
+    repo, author = metadata.get("head_repo"), metadata.get("author")
+    if (not (_valid(repo, _REPO) and _valid(author, _LOGIN))
+            or saved.get("identity") != {"head_repo": repo, "author": author}):
+        return False
+    try:
+        repos = names(settings["trusted_event_repos"], "trusted_event_repos")
+        authors = names(settings["trusted_event_authors"], "trusted_event_authors")
+        return (repo.lower() == match[1].lower() and repo.lower() in repos) or author.lower() in authors
+    except (ValueError, KeyError):
+        return False

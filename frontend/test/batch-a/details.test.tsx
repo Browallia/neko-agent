@@ -63,7 +63,7 @@ test("web settings follow a remote snapshot without resetting drafts on unrelate
     intranet_allowlist: "[::1]", web_search_mode: "builtin", web_search_provider: "searxng",
     web_search_searxng_base_url: "https://search.example" };
   render(<WebSearchSettings busy={false} settings={settings} save={save} />);
-  expect([...el.querySelectorAll("select")].map(s => s.value)).toEqual(["full_access", "allowlist", "builtin", "searxng"]);
+  expect([...el.querySelectorAll("select")].map(s => s.value)).toEqual(["full_access", "allowlist", "builtin", "searxng", ""]);
   const hosts = el.querySelector("input")!;
   expect(hosts.value).toBe("[::1]");
   expect(el.querySelector<HTMLInputElement>("input[type=url]")!.value).toBe("https://search.example");
@@ -74,6 +74,13 @@ test("web settings follow a remote snapshot without resetting drafts on unrelate
   click(summary);
   render(<WebSearchSettings busy={false} settings={{ ...settings }} save={save} />);
   expect(hosts.value).toBe("trusted.example");
+  const review = section.querySelector("details")!;
+  expect(review.open).toBe(false);
+  click(review.querySelector("summary"));
+  edit(review.querySelector("input")!, "example/app");
+  click(button(el, "保存联网设置"));
+  expect(save).toHaveBeenCalledWith(expect.objectContaining({ trusted_event_repos: "example/app" }));
+  expect(save.mock.calls[0][0]).not.toHaveProperty("trusted_event_source");
 });
 
 test("settings sections toggle independently and save automatic rotation without losing drafts", async () => {
@@ -101,4 +108,19 @@ test("settings sections toggle independently and save automatic rotation without
   click(button(rotation, "保存设置"));
   await tick();
   expect(save).toHaveBeenCalledWith({ context_rotate_max_tokens: null, context_idle_rotate_hours: 8 });
+});
+
+test("trusted review explains public disclosure and when built-in tools are unavailable", async () => {
+  const { WebSearchSettings } = await import("../../src/components/web-search-settings");
+  const save = vi.fn();
+  const view = (mode: string) => <WebSearchSettings busy={false} save={save} settings={{ web_search_mode: mode }} />;
+  const { el, render } = mount(view("auto"));
+  const review = el.querySelector("form details")!;
+  click(review.querySelector("summary"));
+  expect(review.textContent).toContain("搜索词和抓取地址");
+  expect(review.textContent).toContain("请勿对私有或敏感 PR 启用");
+  for (const mode of ["auto", "native", "off", "builtin"]) {
+    render(view(mode));
+    expect(review.textContent?.includes("可信 PR 才能使用内置联网工具")).toBe(mode === "native" || mode === "off");
+  }
 });

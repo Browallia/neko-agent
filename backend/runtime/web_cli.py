@@ -8,10 +8,10 @@ from backend.core import config
 MCP_NAME = "personal_agent_web"
 
 
-def mcp_server(turn_id=None) -> dict:
+def mcp_server(turn_id=None, *, public_only=False) -> dict:
     return {
         "command": sys.executable,
-        "args": ["-m", "backend.runtime.web_mcp"],
+        "args": ["-m", "backend.runtime.web_mcp", *(["--public-only"] if public_only else [])],
         "env": {
             "PYTHONPATH": str(config.PROJECT_ROOT),
             "PERSONAL_AGENT_HOME": str(config.ROOT),
@@ -20,8 +20,8 @@ def mcp_server(turn_id=None) -> dict:
     }
 
 
-def codex_mcp_args(turn_id=None) -> list[str]:
-    server = mcp_server(turn_id)
+def codex_mcp_args(turn_id=None, *, public_only=False) -> list[str]:
+    server = mcp_server(turn_id, public_only=public_only)
     env = ", ".join(
         f"{key} = {json.dumps(value)}" for key, value in server.pop("env").items()
     )
