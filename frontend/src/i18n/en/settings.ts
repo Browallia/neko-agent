@@ -2,7 +2,8 @@ import type keys from "../zh/settings.ts";
 
 export default {
   "可信 PR 的只读联网评审": "Read-only web tools for trusted PRs",
-  "默认关闭。仅对所选插件版本报告的 GitHub.com PR 生效。来源仓库或作者精确匹配时，允许用内置联网工具查资料；不会开放本机命令。搜索词可能发送给搜索服务。": "Off by default. Only GitHub.com PRs reported by the selected plugin version are eligible. An exact source repository or author match allows built-in web tools, not local commands. Search terms may be sent to the search provider.",
+  "默认关闭。仅信任所选插件版本中精确匹配的 GitHub.com 来源仓库或 PR 作者。工具只能读取公开资料，不能读取私有源码或执行本机命令。搜索词和抓取地址可能泄露评审内容；请勿对私有或敏感 PR 启用，包括通过作者名单匹配的 PR。": "Off by default. Trust applies only to exact GitHub.com source repository or PR author matches from the selected plugin version. Tools can read public material, not private source, and cannot run local commands. Both search terms and fetch URLs can disclose review content. Do not enable this for private or sensitive PRs, including through the author list.",
+  "请将联网模式设为「优先用模型自带搜索」或「仅让 Neko 代为搜索」，可信 PR 才能使用内置联网工具。": "Select automatic web access or Neko’s built-in search to enable web tools for trusted PRs.",
   "评审来源": "Review source",
   "来源已更改，请重新选择": "Source changed; select it again",
   "可信来源仓库（逗号分隔）": "Trusted source repositories (comma-separated)",

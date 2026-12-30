@@ -409,15 +409,18 @@ class CodexAppServerAdapter:
             resident_common.digest(configs),
         )
 
-    def _project_overrides(self, workdir, *, auxiliary=False):
+    def _project_overrides(self, workdir, *, auxiliary=False, web_mcp=False):
         # Codex merges TOML tables: `mcp_servers={}` does not clear lower layers.
         argv = ["-c", "features.apps=false", "-c", "features.plugins=false",
                 "-c", "features.code_mode=false"]
         if auxiliary:
             argv.extend(["-c", "features.skill_mcp_dependency_install=false",
                          "-c", "features.in_app_browser=false"])
+        reserved = set() if auxiliary else {APP_MCP_NAME, MCP_NAME}
+        if web_mcp:
+            reserved.add(MCP_NAME)
         for name, _ in self._mcp_configs(workdir):
-            if (not auxiliary and name in (APP_MCP_NAME, MCP_NAME)) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            if name in reserved or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
                 raise RuntimeFailure("本机 MCP 配置与项目工具冲突，无法隔离运行")
             argv.extend(["-c", f"mcp_servers.{name}.enabled=false"])
         return argv
@@ -676,16 +679,17 @@ class CodexAppServerAdapter:
                 raise RuntimeFailure("项目工具配置不可用")
             argv.extend(self._project_overrides(turn.workdir))
         app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
-        if turn.web_mcp and not app_web:
-            argv.extend(codex_mcp_args(turn.trust_turn_id, public_only=turn.isolated_auxiliary))
-        development = bool(turn.development and turn.subtask_id and allow_native_tools
-                           and turn.sandbox == "workspace-write")
-        base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)
+        standalone_web = turn.web_mcp and not app_web
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
         if turn.isolated_auxiliary and turn.app_mcp_context:
             raise RuntimeFailure("Auxiliary inference does not support app tools")
         if turn.isolated_auxiliary:
-            argv.extend(await asyncio.to_thread(self._project_overrides, workdir, auxiliary=True))
+            argv.extend(await asyncio.to_thread(self._project_overrides, workdir, auxiliary=True, web_mcp=standalone_web))
+        if standalone_web:
+            argv.extend(codex_mcp_args(turn.trust_turn_id, public_only=turn.isolated_auxiliary))
+        development = bool(turn.development and turn.subtask_id and allow_native_tools
+                           and turn.sandbox == "workspace-write")
+        base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)
         c1 = bool(
             turn.app_mcp_list_subtasks and turn.app_mcp_context and not use_bridge
             and not (turn.owner_tools or turn.auxiliary or turn.subtask_id is not None)
@@ -744,7 +748,7 @@ class CodexAppServerAdapter:
                 return
             cold_argv = argv + app_args(turn.app_mcp_context, turn.safety_secret_file)
             bridge = (codex_deepseek.bridge(
-                model, cold_argv, base_env, allow_tools=allow_native_tools or turn.owner_tools,
+                model, cold_argv, base_env, allow_tools=allow_native_tools or turn.owner_tools or turn.web_mcp,
                 metered_request=turn.metered_request,
             ) if use_bridge else nullcontext(base_env))
             selection = (resident_common.main_slot("codex")

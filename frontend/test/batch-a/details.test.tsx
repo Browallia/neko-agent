@@ -109,3 +109,18 @@ test("settings sections toggle independently and save automatic rotation without
   await tick();
   expect(save).toHaveBeenCalledWith({ context_rotate_max_tokens: null, context_idle_rotate_hours: 8 });
 });
+
+test("trusted review explains public disclosure and when built-in tools are unavailable", async () => {
+  const { WebSearchSettings } = await import("../../src/components/web-search-settings");
+  const save = vi.fn();
+  const view = (mode: string) => <WebSearchSettings busy={false} save={save} settings={{ web_search_mode: mode }} />;
+  const { el, render } = mount(view("auto"));
+  const review = el.querySelector("form details")!;
+  click(review.querySelector("summary"));
+  expect(review.textContent).toContain("搜索词和抓取地址");
+  expect(review.textContent).toContain("请勿对私有或敏感 PR 启用");
+  for (const mode of ["auto", "native", "off", "builtin"]) {
+    render(view(mode));
+    expect(review.textContent?.includes("可信 PR 才能使用内置联网工具")).toBe(mode === "native" || mode === "off");
+  }
+});

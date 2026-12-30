@@ -259,6 +259,43 @@ def test_fetch_pins_addresses_extracts_text_and_truncates(monkeypatch):
     assert calls == ["example.org", "example.org"]
 
 
+@pytest.mark.parametrize("host,path,mime,body", [
+    ("api.github.com", "/repos/example/repo/pulls/1", "application/json", '{"body":"<script>data</script>"}'),
+    ("api.github.com", "/repos/example/repo/commits", "application/vnd.github+json", '[{"sha":"abc"}]'),
+    ("raw.githubusercontent.com", "/example/repo/" + "a" * 40 + "/app.py", "text/plain", '\n  # <src>\ndef main():\n    pass\n'),
+])
+def test_public_review_fetch_preserves_json_and_raw_source(monkeypatch, host, path, mime, body):
+    async def resolve(*args, **kwargs):
+        return [(0, 0, 0, "", ("93.184.216.34", 443))]
+
+    def respond(request):
+        assert request.headers["host"] == host and request.url.path == path
+        assert "authorization" not in request.headers and "cookie" not in request.headers
+        return httpx.Response(200, headers={"Content-Type": mime + "; charset=utf-8"}, content=body.encode())
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", resolve)
+    tools = WebTools(WebSearchConfig().public_review(), transport=httpx.MockTransport(respond))
+    url = "https://" + host + path
+    assert asyncio.run(tools.fetch(url)) == {"url": url, "title": "", "text": body, "truncated": False}
+
+
+def test_json_fetch_keeps_watch_private_address_and_size_limits(monkeypatch):
+    from backend.runtime import web_tools
+
+    async def resolve(loop, host, *_args, **_kwargs):
+        return [(0, 0, 0, "", ("10.0.0.1" if host == "internal.example" else "93.184.216.34", 443))]
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", resolve)
+    monkeypatch.setattr(web_tools, "MAX_BODY", 8)
+    tools = WebTools(WebSearchConfig(intranet_access="allow_all"), transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"message": "over limit"} if req.url.path == "/large" else {})))
+    assert asyncio.run(tools.fetch("https://example.org/large"))["truncated"]
+    with pytest.raises(WebToolError):
+        asyncio.run(tools.fetch_watch("https://example.org"))
+    with pytest.raises(WebToolError):
+        asyncio.run(tools.fetch("https://internal.example"))
+
+
 @pytest.mark.parametrize(
     "target",
     [

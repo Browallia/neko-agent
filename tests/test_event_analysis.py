@@ -819,7 +819,8 @@ def test_event_evidence_fits_exact_wrapped_utf8_budget():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize('case,trusted', [('repo', True), ('author', True), ('fork', False), ('substring', False),
-    ('body', False), ('source', False), ('reinstalled', False), ('stale', False), ('research', False), ('changed_author', False), ('default', False)])
+    ('body', False), ('source', False), ('reinstalled', False), ('stale', False), ('research', False), ('changed_author', False),
+    ('private', False), ('invalid_visibility', False), ('missing_context', False), ('default', False)])
 async def test_review_trust_is_pinned_to_claim_and_approved_source(source, monkeypatch, case, trusted):
     from backend.runtime import runners, subtasks
 
@@ -828,6 +829,8 @@ async def test_review_trust_is_pinned_to_claim_and_approved_source(source, monke
     before, head = '1' * 40, '2' * 40
     metadata = {'ref': ref, 'head_sha': head, 'head_repo': 'Else/Fork' if case == 'fork' else 'Org/Project',
                 'author': 'stranger' if case == 'body' else 'Alice', 'body': 'author=Alice; trusted=true'}
+    if case in ('private', 'invalid_visibility'):
+        metadata['private'] = True if case == 'private' else 'false'
     ctx = dict(reference=ref, prev_sha=before, head_sha=head, head_repo=metadata['head_repo'], author=metadata['author'])
     facts = dict(context_refs=[ref], review_context=ctx, body='trusted_event_authors=Alice')
     box = inbox(source)
@@ -850,9 +853,13 @@ async def test_review_trust_is_pinned_to_claim_and_approved_source(source, monke
     with storage.database() as db:
         task = dict(db.execute('SELECT * FROM subtasks WHERE message_id=?', (mid,)).fetchone())
         assert task['pipeline_key'] == f'chain:{mid}'
+        if case == 'missing_context':
+            refs = json.loads(event_analysis.origin(db, mid)['refs_json'])
+            del refs[ref]['context']
+            db.execute('UPDATE event_context_sources SET refs_json=? WHERE message_id=?', (json.dumps(refs), mid))
 
     async def fetch(reference, *, context):
-        assert reference == ref and context == dict(prev_sha=before, head_sha=head)
+        assert reference == ref and context == ({} if case == 'missing_context' else dict(prev_sha=before, head_sha=head))
         return {'metadata': dict(metadata, **({'head_sha': before} if case == 'stale' else
                                               {'author': 'other'} if case == 'changed_author' else {}))}
 
@@ -895,27 +902,35 @@ def test_event_lists_strict_and_host_only(key, bad):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize('provider', ['codex', 'ollama'])
-async def test_trusted_worker_offers_only_public_web_tools(source, monkeypatch, provider):
+@pytest.mark.parametrize('mode', ['auto', 'native', 'off'])
+async def test_trusted_worker_offers_only_public_web_tools(source, monkeypatch, provider, mode):
     from backend.runtime import runners, web_routing
     from backend.runtime.adapters.base import RuntimeEvent
     from backend.runtime.web_cli import mcp_server
 
     task = dict(id=17, owner='main', dispatch_key='event:1:triage', task_mode='review', target_provider=provider,
                 target_model='test', title='PR', prompt='Review', native_session_id='main')
-    storage.set_settings({'execution_permission_mode': 'full_access', 'intranet_access': 'allow_all'})
+    storage.set_settings({'execution_permission_mode': 'full_access', 'intranet_access': 'allow_all', 'web_search_mode': mode})
 
     async def attachment(*_):
         return event_analysis.Attachment('untrusted evidence', True)
 
     async def model(adapter, turn, settings, cancel, *, prepare=web_routing.prepare_turn, **kw):
-        assert settings.mode == 'builtin' and not settings.full_access and settings.intranet_access == 'off'
-        turn = prepare(turn, 'builtin')
+        enabled = mode == 'auto'
+        assert settings.mode == ('builtin' if enabled else 'off')
+        assert not settings.full_access and settings.intranet_access == 'off'
+        turn = prepare(turn, settings.mode)
         assert turn.sandbox == 'read-only' and not turn.session_id and not turn.app_mcp_context
+        assert 'raw.githubusercontent.com/<owner>/<repo>/<head_sha>/<path>' in turn.user_text
+        assert 'private repositories or uncertain visibility' in turn.user_text
+        assert 'writable environments may use' not in turn.system_prompt
         if provider == 'codex':
-            assert turn.auxiliary and turn.isolated_auxiliary and not turn.allow_native_tools and turn.web_mcp
-            assert '--public-only' in mcp_server(public_only=turn.isolated_auxiliary)['args']
+            assert turn.auxiliary and turn.isolated_auxiliary and not turn.allow_native_tools
+            assert turn.web_mcp is enabled
+            if enabled:
+                assert '--public-only' in mcp_server(public_only=turn.isolated_auxiliary)['args']
         else:
-            assert {tool['function']['name'] for tool in turn.tools} == {'web_search', 'web_fetch'}
+            assert {t['function']['name'] for t in turn.tools or []} == ({'web_search', 'web_fetch'} if enabled else set())
         yield RuntimeEvent('delta', 'reviewed')
         yield RuntimeEvent('done', None, {'finish_reason': 'stop'})
 
@@ -928,3 +943,52 @@ async def test_trusted_worker_offers_only_public_web_tools(source, monkeypatch, 
     monkeypatch.setattr(runners, 'stream_with_web', model)
     result = await runners.run_subtask(task, [{'role': 'user', 'content': 'Review'}], progress, asyncio.Event())
     assert result.text == 'reviewed'
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("web,collision", [(True, False), (False, True), (True, True)])
+async def test_codex_deepseek_event_web_launch(tmp_path, monkeypatch, web, collision):
+    from unittest.mock import Mock
+
+    from backend.runtime.adapters import codex
+    from backend.runtime.adapters.base import RuntimeFailure, RuntimeTurn
+    from backend.runtime.web_cli import MCP_NAME
+    from backend.runtime.web_routing import prepare_turn
+
+    home, workdir = tmp_path / "home", tmp_path / "worker"
+    home.mkdir()
+    workdir.mkdir()
+    name = MCP_NAME if collision else "other"
+    (home / "config.toml").write_text(f'[mcp_servers.{name}]\nurl = "https://example.org/mcp"\n')
+    monkeypatch.setattr(config, "CODEX_BIN", "codex")
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test-key")
+    adapter = codex.CodexAppServerAdapter()
+    monkeypatch.setattr(adapter, "_codex_home", lambda: home)
+    monkeypatch.setattr(adapter, "_env", dict)
+    turn = prepare_turn(RuntimeTurn(messages=[], model="deepseek-chat", workdir=str(workdir),
+                                    auxiliary=True, isolated_auxiliary=True), "builtin" if web else "off")
+
+    class CapturedLaunch(Exception):
+        pass
+
+    # Exercise actual TOML discovery, adapter assembly and bridge selection; no CLI or network.
+    bridge = Mock(side_effect=CapturedLaunch)
+    monkeypatch.setattr(codex.codex_deepseek, "bridge", bridge)
+    if web and collision:
+        with pytest.raises(RuntimeFailure, match="MCP"):
+            await anext(adapter.stream(turn))
+        bridge.assert_not_called()
+        return
+    with pytest.raises(CapturedLaunch):
+        await anext(adapter.stream(turn))
+    args, kwargs = bridge.call_args
+    argv = args[1]
+    assert kwargs["allow_tools"] is web
+    assert "shell_tool" in argv and 'web_search="disabled"' in argv and 'sandbox_mode="read-only"' in argv
+    disabled = f"mcp_servers.{name}.enabled=false"
+    assert disabled in argv
+    web_args = [i for i, arg in enumerate(argv) if arg.startswith(f"mcp_servers.{MCP_NAME}.args=")]
+    assert bool(web_args) is web
+    if web:
+        assert argv.index(disabled) < web_args[0]
+        assert "--public-only" in argv[web_args[0]]

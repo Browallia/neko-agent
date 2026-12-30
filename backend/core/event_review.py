@@ -45,11 +45,15 @@ def snapshot(facts, refs, fingerprint):
 
 def trusted(source, saved, metadata, settings, fingerprint):
     ref = source["reference"]
+    context = saved.get("context")
     if (source["task_mode"] != "review" or source["dispatch_key"] != f"event:{source['message_id']}:triage"
             or not (match := _PR.fullmatch(ref)) or saved.get("fingerprint") != fingerprint
             or settings.get("trusted_event_source") != f"{source['plugin_id']}@{fingerprint}"
             or not isinstance(metadata, dict) or metadata.get("ref") != ref
-            or metadata.get("head_sha") != saved["context"]["head_sha"]):
+            # Older sources do not report visibility. An explicit private/invalid flag always vetoes opt-in.
+            or metadata.get("private", False) is not False
+            or not isinstance(context, dict) or not _valid(context.get("head_sha"), _SHA)
+            or metadata.get("head_sha") != context["head_sha"]):
         return False
     repo, author = metadata.get("head_repo"), metadata.get("author")
     if (not (_valid(repo, _REPO) and _valid(author, _LOGIN))
