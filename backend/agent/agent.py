@@ -184,15 +184,13 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                LIMIT 8""",
             (turn["id"],),
         ).fetchall()
-        known_tasks = {row["id"] for row in recent_tasks}.union(envelope.resumable_ids)
+        known_tasks = {row["id"] for row in recent_tasks}.union(envelope.resumable_ids, envelope.inflight_ids)
         waiting_auth = any(
             subtasks.is_waiting_for_auth(row["status"], row["result"], row["error"], report_path=row["report_path"])
             for row in recent_tasks
         )
         handoff_id, handoff_note = compaction.pending_handoff_for_prompt(db, provider)
-        # Harness already injects active_ledger (open subtasks, pending decisions, todos, echoes)
-        # for cloud/native main chat, so suppress the duplicate subtask block in context_messages.
-        has_harness_ledger = not local_model
+        # The harness already supplies in-flight and resumable task pointers.
         messages = context_messages(
             db,
             system,
@@ -200,7 +198,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             None if local_model else turn["domain"],
             turn["id"],
             include_profile=local_model or include_profile,
-            include_subtasks=not has_harness_ledger,
+            include_subtasks=False,
             handoff_note=handoff_note,
             recent_limit=compaction.KEEP_RECENT_TURNS if native else recent_limit,
             min_recent_turns=compaction.KEEP_RECENT_TURNS if native else 4,
@@ -301,8 +299,10 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         native_directives.append(
             "\nHandle this check directly. Do not delegate, rewrite preferences or query old tasks."
         )
-    if not native:
-        messages[0]["content"] += "".join(native_directives)
+    if not native and native_directives:
+        system = messages[0]["content"]
+        tail = "\n" + envelope.inflight if envelope.inflight else ""
+        messages[0]["content"] = system.removesuffix(tail) + "".join(native_directives) + tail
     corrected = False
     results = {}
 
@@ -337,7 +337,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     external_loaded = False
 
     if turn.get("_budget_checkpoint"):
-        messages = turn["_budget_checkpoint"]
+        checkpoint = turn["_budget_checkpoint"]
+        # Keep saved tool exchanges, but rebuild volatile context from this turn.
+        messages = checkpoint if native else [messages[0], *checkpoint[1:]]
         selected_tools.update(
             call["function"]["name"] for message in messages for call in message.get("tool_calls", [])
             if isinstance(call, dict) and isinstance(call.get("function"), dict) and call["function"].get("name")

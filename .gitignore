@@ -193,6 +193,7 @@ tests/*
 !tests/test_lead_runtime.py
 !tests/test_owned_tasks.py
 !tests/test_project_context.py
+!tests/test_main_chat_inflight.py
 !tests/test_strict_task_workdir.py
 !tests/test_task_workspace.py
 !tests/test_aux_llm_routes.py

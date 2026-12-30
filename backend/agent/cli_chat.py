@@ -610,6 +610,7 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
         ledger_delta,
         _WIKI_HEADING + "\n" + wiki_delta if wiki_delta else "",
         *dict.fromkeys(str(item["content"]) for item in callbacks),
+        env.inflight,
     ))))
     seen_delta = [wiki_id for wiki_id, line in env.wiki_hits if wiki_id in new_ids and line in wiki_delta]
 
@@ -626,7 +627,7 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
         bootstrap, overflow, seen_full = _native_bootstrap(
             prompt, history, ledger, handoff=handoff, ref_profile=full_profile,
         )
-        full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow))))
+        full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow, env.inflight))))
         return bootstrap + full_delta + full_user, snapshot(seen_full), (full_profile, set(seen_full))
 
     incremental_snapshot = snapshot(seen + seen_delta)

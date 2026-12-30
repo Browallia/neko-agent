@@ -230,7 +230,7 @@ TOOLS = [
         "function": {
             "name": "send_subtask_message",
             "description": (
-                "Add to or steer a running task, or resume a finished, failed or stopped task. Prefer this to dispatch for same-topic follow-ups."
+                "Sync new user preferences/constraints or verified findings to affected running tasks within scope; also resumes closed tasks."
             ),
             "parameters": {
                 "type": "object",

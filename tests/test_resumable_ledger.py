@@ -38,13 +38,16 @@ def test_recent_resumable_ground_truth_is_bounded_and_safe(memory_trust_home):
         secret = "ghp_" + "abc123" * 6
         db.execute("UPDATE subtasks SET title=? WHERE id=?", (f"Review {secret}", tasks[-1]))
         task(db, "too old", hours=25)
-        task(db, "still working", status="running")
+        running = task(db, "still working", status="running")
         task(db, "owned", owner="plugin:sample")
         task(db, "local", local=1)
         task(db, "missing native session", session=" ")
-        ledger = harness.active_ledger(db)
+        envelope = harness.assemble_prompt(db, domain="work", turn={"id": 1}, text_for_model="next")
+    ledger = envelope.ledger
     recent = line(ledger, "Recent resumable")
-    assert ledger.index("- Subtasks:") < ledger.index(recent)
+    assert envelope.inflight_ids == (running,)
+    assert envelope.dynamic_suffix.endswith(envelope.inflight)
+    assert "still working" not in ledger
     assert len(recent) <= 300
     assert list(map(int, re.findall(r"#(\d+)\[", recent))) == tasks[:0:-1]
     assert "[cancelled/review/runner]" in recent
