@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from backend.core import config, decision_state, events
+from backend.core import config, decision_state, events, fs_security
 from backend.core.storage import database, reply_anchor
 from backend.safety import action_tokens
 from backend.safety.policy import (
@@ -213,17 +213,20 @@ class ApprovalBroker:
 
         try:
             audit_dir = config.ROOT / "audit"
-            audit_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if fs_security.IS_WINDOWS:
+                fs_security.ensure_private_dir(audit_dir)
+            else:
+                audit_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             jsonl_path = audit_dir / "safety.jsonl"
             if not jsonl_path.is_symlink():
-                fd = os.open(
-                    str(jsonl_path),
-                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-                    0o600,
+                fd = fs_security.open_regular_nofollow(
+                    jsonl_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600,
                 )
                 with os.fdopen(fd, "a", encoding="utf8") as fh:
+                    if fs_security.IS_WINDOWS:
+                        fs_security.verify_private_path(jsonl_path, fd=fh.fileno())
                     fh.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
+        except (OSError, ValueError):
             logger.warning("Failed to append safety.jsonl audit file")
 
     # --- Anti-nag Short Circuit ---

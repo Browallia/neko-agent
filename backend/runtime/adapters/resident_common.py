@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import os
@@ -20,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock
 
-from backend.core import telemetry
+from backend.core import file_lock, fs_security, process_control, telemetry
 from backend.runtime import app_mcp
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.process import cli_env, managed_process
@@ -103,8 +102,10 @@ class ResidentMcpHandle:
         if self.mcp_proc is None:
             return True
         try:
-            with self.request_lock.open("rb") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.request_lock.open("rb") as lock, file_lock.locked_fd(
+                lock.fileno(), blocking=False
+            ):
+                pass
             return True
         except OSError:
             return False
@@ -117,6 +118,28 @@ class ResidentMcpHandle:
             safety_secret_file=str(self.secret_path) if turn.safety_secret_file else "",
             web_tools=web_tools, reload_context=True,
         )
+        if process_control.IS_WINDOWS:
+            env = with_loopback_no_proxy(cli_env({
+                **server["env"], "NEKO_APP_LISTENER_FD": "self-bind",
+                "NEKO_APP_REQUEST_LOCK": str(self.request_lock),
+                "NEKO_APP_HTTP_POST_ONLY": "1" if post_only else "0",
+            }))
+            self.mcp_proc = await self.stack.enter_async_context(spawn(
+                [server["command"], *server["args"]], workdir, env,
+                stdout=asyncio.subprocess.PIPE, capture_stderr=True,
+            ))
+            assert self.mcp_proc.stdout is not None
+            async with asyncio.timeout(10):
+                line = await self.mcp_proc.stdout.readline()
+            try:
+                ready = json.loads(line.decode("utf-8"))
+                port = ready.get("port")
+            except (UnicodeError, ValueError, AttributeError):
+                port = None
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise RuntimeFailure("常驻 MCP 监听端口初始化失败")
+            self.mcp_port = port
+            return
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(64)
@@ -165,9 +188,10 @@ class ResidentMcpHandle:
             self._publish()
 
     def deactivate(self):
+        # A failed disk revocation must not look like a successfully idle slot.
+        fs_security.unlink_force(self.context_path)
+        fs_security.unlink_force(self.secret_path)
         self.context = None
-        self.context_path.unlink(missing_ok=True)
-        self.secret_path.unlink(missing_ok=True)
 
 
 def _linux_resources(groups):
@@ -188,6 +212,8 @@ def _linux_resources(groups):
 async def resources(groups):
     if sys.platform.startswith("linux"):
         return await asyncio.to_thread(_linux_resources, groups)
+    if sys.platform == "win32":
+        return await asyncio.to_thread(process_control.windows_rss_kib, groups), 0
     if sys.platform == "darwin":
         proc = await asyncio.create_subprocess_exec(
             "/bin/ps", "-axo", "pgid=,rss=", stdout=asyncio.subprocess.PIPE,
@@ -252,9 +278,14 @@ class ResidentHost:
     async def _resource_reason(self, conn):
         try:
             groups = {proc.pid for proc in conn.processes if proc is not None}
+            if process_control.IS_WINDOWS:
+                for proc in conn.processes:
+                    job = getattr(proc, "_neko_job", None)
+                    if job is not None:
+                        groups.update(job.process_ids())
             rss, fds = await resources(groups)
         except (OSError, TimeoutError, ValueError):
-            return None
+            return "rebuild_resources_unavailable" if process_control.IS_WINDOWS else None
         conn.rss_mb = round(rss / 1024, 1)
         if conn.rss_mb > self.limit("MAX_RSS_MB", 768):
             return "rebuild_rss_limit"

@@ -16,7 +16,7 @@ from threading import Thread
 
 import httpx
 
-from backend.core import storage
+from backend.core import fs_security, process_control, storage
 from backend.core.public_network import PublicNetworkError
 from backend.ops import release, server_ctl, update_deploy, update_gate
 from backend.ops import server_runtime as runtime
@@ -101,11 +101,10 @@ def release_admission(path, tx, old):
 
 
 def snapshot(path, tx, name):
-    backups = path.parent / "backups"
-    backups.mkdir(mode=0o700, exist_ok=True)
-    info = backups.lstat()
-    if backups.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise UpdateError("upgrade backups require a private directory")
+    try:
+        backups = fs_security.ensure_private_dir(path.parent / "backups")
+    except ValueError as exc:
+        raise UpdateError("upgrade backups require a private directory") from exc
     dst = backups / f'{name}-{tx["id"]}.sqlite3'
     storage.backup_database(dst)
     return str(dst)
@@ -128,7 +127,7 @@ def stop_for_cutover(path, old, policy, state, *, launch):
     try:
         hook = subprocess.Popen(
             policy[1], cwd=launch["cwd"], stdin=subprocess.DEVNULL,
-            start_new_session=True,
+            **process_control.subprocess_isolation_kwargs(),
         )
     except OSError:
         raise UpdateError("could not execute configured restart hook") from None
@@ -363,6 +362,7 @@ def prune(path, tx):
 
 
 def perform(path, root, tx, command, expected_version):
+    update_deploy.require_managed_update(root)
     with ExitStack() as stack:
         client = stack.enter_context(httpx.Client(timeout=1, trust_env=False))
         stack.enter_context(lock(path, "restart.lock"))
@@ -411,8 +411,30 @@ def worker(path, root, command, expected):
     return int(tx["status"] != ("rolled_back" if command == "rollback" else "verified"))
 
 
+def _update_handoff_active(path) -> bool:
+    """Return True while a freshly spawned Windows update worker is acquiring update.lock."""
+    handoff = path / "update.handoff.json"
+    if not handoff.is_file():
+        return False
+    try:
+        data = runtime.read_json(handoff)
+    except (OSError, ValueError):
+        return False
+    pid = data.get("pid")
+    ident = data.get("identity")
+    if type(pid) is not int or pid <= 0 or not isinstance(ident, str) or not ident:
+        return False
+    if process_control.process_identity(pid) == ident:
+        return True
+    handoff.unlink(missing_ok=True)
+    return False
+
+
 def launch(path, root, command, *, expected=None, wait=False):
+    update_deploy.require_managed_update(root)
     with lock(path, "update.lock") as fd:
+        if _update_handoff_active(path):
+            raise UpdateError("an update is already in progress")
         previous = update_gate.transaction(path)
         old = active_server(path)
         if command == "apply":
@@ -487,6 +509,8 @@ def status(path, *, current_version=None):
     if tx and tx.get("status") not in TERMINAL and (path / "update.lock").is_file():
         try:
             with lock(path, "update.lock"):
+                if _update_handoff_active(path):
+                    return tx
                 return {**tx, "status": "interrupted", "error": "update worker exited"}
         except UpdateError:
             pass
@@ -495,11 +519,14 @@ def status(path, *, current_version=None):
 
 def main():
     if sys.argv[1:2] == ["_worker"]:
-        fd, command, expected = sys.argv[2:]
+        if process_control.IS_WINDOWS:
+            return 1
+        fd_arg, command, expected = sys.argv[2:]
+        rt = runtime.runtime_dir(runtime.agent_home())
         try:
-            return worker(runtime.runtime_dir(runtime.agent_home()), Path.cwd(), command, expected)
+            return worker(rt, Path.cwd(), command, expected)
         finally:
-            os.close(int(fd))
+            os.close(int(fd_arg))
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("check", "apply", "rollback", "status"))
@@ -520,6 +547,7 @@ def main():
         elif args.command == "status":
             result = status(home / "runtime") or {"status": "idle"}
         else:
+            update_deploy.require_managed_update(root)
             result = launch(runtime.runtime_dir(home), root, args.command, wait=not args.detach)
         print(json.dumps(result))
         return int(result.get("status") in {"failed", "cancelled", "interrupted"} or (

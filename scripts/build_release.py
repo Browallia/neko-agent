@@ -17,8 +17,10 @@ from backend.version import DB_SCHEMA_VERSION, VERSION
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_PATHS = (
     "backend", "neko_plugin_sdk", "frontend/package.json", "requirements.txt", "start.sh",
-    "pyproject.toml", ".env.example", "CHANGELOG.md", "LICENSE", "README.md",
-    "scripts/install.sh", "docs/plugin-sdk.md",
+    "start.ps1", "pyproject.toml", ".env.example", "CHANGELOG.md", "LICENSE", "README.md",
+    "scripts/install.sh", "scripts/install.ps1",
+    "scripts/windows/install-service.ps1", "scripts/windows/neko-agent.winsw.xml",
+    "docs/plugin-sdk.md",
 )
 
 
@@ -189,9 +191,9 @@ def package_release(root, dist, output, tag, repo, *, auto_update_eligible=False
         "highlights_truncated": truncated,
         "release_notes_url": f"{base_url}/tag/{tag}",
     }
-    (output / "SHA256SUMS.txt").write_text(f"{sha256}  {filename}\n", encoding="ascii")
+    (output / "SHA256SUMS.txt").write_text(f"{sha256}  {filename}\n", encoding="ascii", newline="\n")
     (output / "release-manifest.json").write_bytes(json_bytes(manifest))
-    (output / "RELEASE_NOTES.md").write_text(notes + "\n" if notes else "", encoding="utf-8")
+    (output / "RELEASE_NOTES.md").write_text(notes + "\n" if notes else "", encoding="utf-8", newline="\n")
     return manifest
 
 

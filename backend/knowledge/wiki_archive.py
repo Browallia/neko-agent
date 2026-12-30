@@ -6,7 +6,7 @@ import subprocess
 from datetime import UTC, timedelta
 from pathlib import PurePosixPath
 
-from backend.core import storage
+from backend.core import fs_security, storage
 from backend.knowledge import dreaming_schedule, topics, wiki, wiki_engine
 from backend.safety.secret_detector import SECRET
 
@@ -116,9 +116,9 @@ def maintain(now):
         if not candidates:
             return audit
         if (
-            root.is_symlink()
-            or (root / ".git").is_symlink()
-            or (root / "archive").is_symlink()
+            fs_security.is_symlink_or_reparse(root)
+            or fs_security.is_symlink_or_reparse(root / ".git")
+            or fs_security.is_symlink_or_reparse(root / "archive")
         ):
             return audit
         if not wiki_engine.WikiGitRepo(root).available:
@@ -131,11 +131,11 @@ def maintain(now):
             relative = archive_path(page["space_slug"], page["slug"])
             target = root / relative
             if (
-                live.is_symlink()
-                or live.parent.is_symlink()
-                or target.parent.is_symlink()
+                fs_security.is_symlink_or_reparse(live)
+                or fs_security.is_symlink_or_reparse(live.parent)
+                or fs_security.is_symlink_or_reparse(target.parent)
                 or target.exists()
-                or target.is_symlink()
+                or fs_security.is_symlink_or_reparse(target)
             ):
                 continue
             original = None
@@ -180,7 +180,11 @@ def maintain(now):
             if row is None or wiki.unpack(row) != page or _protected(db, page, cutoff):
                 continue
             try:
-                if not live.is_file() or live.is_symlink() or live.parent.is_symlink():
+                if (
+                    not live.is_file()
+                    or fs_security.is_symlink_or_reparse(live)
+                    or fs_security.is_symlink_or_reparse(live.parent)
+                ):
                     continue
                 md = (
                     original
@@ -228,11 +232,15 @@ def maintain(now):
 def read_vault_archives(root):
     """Archived Markdown belongs to the same snapshot as active Wiki files."""
     folder = root / "archive"
-    if folder.is_symlink():
+    if fs_security.is_symlink_or_reparse(folder):
         raise ValueError("Invalid Wiki archive symlink")
     items = []
     for path in sorted(folder.glob("*/*.md")):
-        if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        if (
+            fs_security.is_symlink_or_reparse(path)
+            or fs_security.is_symlink_or_reparse(path.parent)
+            or not path.is_file()
+        ):
             raise ValueError("Invalid Wiki archive entry")
         items.append((path.parent.name, path.stem, path.read_bytes().decode("utf-8")))
     return items

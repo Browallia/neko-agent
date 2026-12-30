@@ -63,7 +63,8 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
   const version = update.noticeVersion;
   const updating = update.pending || update.busy === "apply";
   const release = matchingRelease(update.info, update.latest);
-  const canApply = update.info?.can_apply && update.latest && version === update.latest && !needsManualUpgrade(release);
+  const canApply = update.info?.can_apply && update.info.update_block_reason !== "windows_manual"
+    && update.latest && version === update.latest && !needsManualUpgrade(release);
   const relevant = !transaction?.target_version || transaction.target_version === version;
   const stage = update.busy === "apply" ? tr("正在发起更新") : relevant ? update.stage : "";
   const firstHighlight = !updating && version === update.latest
@@ -168,15 +169,16 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
   const notesUrl = safeNotesUrl(release?.notes_url);
   const date = releaseDate(release?.published_at);
   const manual = needsManualUpgrade(release);
-  const canApply = info?.can_apply && !manual;
+  const windowsManual = info?.update_block_reason === "windows_manual";
+  const canApply = info?.can_apply && !manual && !windowsManual;
   const diskVersion = info?.restart_required ? info.disk_version : null;
   const prepareUpdate = canApply && canPrepareUpdate(info, latest);
   const showManualRestart = update.restartNeeded && !info?.can_restart && !prepareUpdate;
   const restartGuidance = info?.restart_block_reason === "readonly" || info?.restart_block_reason === "requires_policy"
     ? tr("请让管理员在网页之外重启 Neko。")
     : tr("请让管理员在当前工作完成后重新启动 Neko。");
-  const webInstallUnavailable = latest && !update.restartNeeded && !info?.can_apply && !manual;
-  const showManualApply = webInstallUnavailable && info?.can_check && info.deploy_mode !== "external";
+  const webInstallUnavailable = latest && !update.restartNeeded && !canApply && !manual;
+  const showManualApply = webInstallUnavailable && info?.can_check && (windowsManual || info.deploy_mode !== "external");
   const status = busy === "check" ? tr("正在检查更新")
     : busy === "apply" ? tr("正在发起更新")
     : stage || (checked && !latest && !error && !update.restartNeeded ? tr("已是最新版本") : "");
@@ -216,10 +218,13 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
         {status && <p role="status">{status}</p>}
         {error && <p role="alert">{error}</p>}
         {info?.pending_update.rollback_error && <p role="alert">{info.pending_update.rollback_error}</p>}
-        {webInstallUnavailable && <p>{tr("当前无法从网页更新，请联系管理员。")}</p>}
+        {webInstallUnavailable && <p>{windowsManual ? tr("Windows 需手动升级。") : tr("当前无法从网页更新，请联系管理员。")}</p>}
         {showManualApply && <details>
           <summary>{tr("查看更新方法")}</summary>
-          <p>{tr("请让管理员在 Neko 所在设备上安装新版本，然后重新启动。")}</p>
+          {windowsManual ? <>
+            <p>{tr("先停止 Neko，在安装根目录用 PowerShell 逐条运行以下命令，成功后重新启动。")}</p>
+            {info.manual_update_commands?.map(command => <p key={command}><code>{command}</code></p>)}
+          </> : <p>{tr("请让管理员在 Neko 所在设备上安装新版本，然后重新启动。")}</p>}
         </details>}
         {!inDialog && update.restartError && <p role="alert">{update.restartError}</p>}
       </div>

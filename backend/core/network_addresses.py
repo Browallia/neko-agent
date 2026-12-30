@@ -17,6 +17,8 @@ from backend.safety.secret_detector import redact_secrets
 VIRTUAL_PREFIXES = (
     "docker", "br-", "veth", "virbr", "cni", "vmnet", "podman", "vboxnet",
     "flannel", "cali", "lxcbr", "dummy", "utun", "tun", "tap",
+    "vethernet", "wsl", "hyper-v", "loopback", "vmware", "virtualbox", "wintun",
+    "clash", "flclash", "mihomo",
 )
 FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
 VPN = ipaddress.ip_network("100.64.0.0/10")
@@ -40,8 +42,98 @@ IfAddrs._fields_ = [
 ]
 
 
+def _windows_interface_addresses():
+    """Enumerate up Windows network adapters via Win32 GetAdaptersAddresses."""
+    from ctypes import wintypes
+
+    class _SOCKET_ADDRESS(ctypes.Structure):
+        _fields_ = [("lpSockaddr", ctypes.c_void_p), ("iSockaddrLength", ctypes.c_int)]
+
+    class _IP_ADAPTER_UNICAST_ADDRESS(ctypes.Structure):
+        pass
+
+    _IP_ADAPTER_UNICAST_ADDRESS._fields_ = [
+        ("Length", wintypes.ULONG),
+        ("Flags", wintypes.DWORD),
+        ("Next", ctypes.POINTER(_IP_ADAPTER_UNICAST_ADDRESS)),
+        ("Address", _SOCKET_ADDRESS),
+    ]
+
+    class _IP_ADAPTER_ADDRESSES(ctypes.Structure):
+        pass
+
+    _IP_ADAPTER_ADDRESSES._fields_ = [
+        ("Length", wintypes.ULONG),
+        ("IfIndex", wintypes.DWORD),
+        ("Next", ctypes.POINTER(_IP_ADAPTER_ADDRESSES)),
+        ("AdapterName", ctypes.c_char_p),
+        ("FirstUnicastAddress", ctypes.POINTER(_IP_ADAPTER_UNICAST_ADDRESS)),
+        ("FirstAnycastAddress", ctypes.c_void_p),
+        ("FirstMulticastAddress", ctypes.c_void_p),
+        ("FirstDnsServerAddress", ctypes.c_void_p),
+        ("DnsSuffix", ctypes.c_wchar_p),
+        ("Description", ctypes.c_wchar_p),
+        ("FriendlyName", ctypes.c_wchar_p),
+        ("PhysicalAddress", ctypes.c_ubyte * 8),
+        ("PhysicalAddressLength", wintypes.DWORD),
+        ("Flags", wintypes.DWORD),
+        ("Mtu", wintypes.DWORD),
+        ("IfType", wintypes.DWORD),
+        ("OperStatus", ctypes.c_int),
+    ]
+
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+        get_adapters = iphlpapi.GetAdaptersAddresses
+    except (OSError, AttributeError):
+        return []
+    get_adapters.argtypes = [
+        wintypes.ULONG,
+        wintypes.ULONG,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    get_adapters.restype = wintypes.ULONG
+
+    flags = 0x0002 | 0x0004 | 0x0010  # SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER
+    size = wintypes.ULONG(32768)
+    buf = ctypes.create_string_buffer(size.value)
+    rc = get_adapters(socket.AF_UNSPEC, flags, None, buf, ctypes.byref(size))
+    if rc == 111:  # ERROR_BUFFER_OVERFLOW
+        buf = ctypes.create_string_buffer(size.value)
+        rc = get_adapters(socket.AF_UNSPEC, flags, None, buf, ctypes.byref(size))
+    if rc != 0:
+        return []
+
+    addresses = []
+    adapter_ptr = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES))
+    while adapter_ptr:
+        adapter = adapter_ptr.contents
+        if adapter.OperStatus == 1 and adapter.IfType != 24:  # IfOperStatusUp, non-loopback
+            name = adapter.FriendlyName or adapter.Description or ""
+            unicast_ptr = adapter.FirstUnicastAddress
+            while unicast_ptr:
+                unicast = unicast_ptr.contents
+                sockaddr = unicast.Address.lpSockaddr
+                socklen = unicast.Address.iSockaddrLength
+                if sockaddr and socklen >= 8:
+                    family = int.from_bytes(ctypes.string_at(sockaddr, 2), sys.byteorder)
+                    if family == socket.AF_INET and socklen >= 8:
+                        addr = ipaddress.ip_address(ctypes.string_at(sockaddr + 4, 4))
+                        addresses.append((name, addr))
+                    elif family == socket.AF_INET6 and socklen >= 24:
+                        addr = ipaddress.ip_address(ctypes.string_at(sockaddr + 8, 16))
+                        addresses.append((name, addr))
+                unicast_ptr = unicast.Next
+        adapter_ptr = adapter.Next
+    return addresses
+
+
 def interface_addresses():
-    """Enumerate up interfaces using the POSIX socket address layouts."""
+    """Enumerate up interfaces across POSIX and Windows."""
+    if sys.platform == "win32":
+        return _windows_interface_addresses()
     darwin = sys.platform == "darwin"
     if not darwin and not sys.platform.startswith("linux"):
         return []

@@ -89,6 +89,15 @@ def reply_instruction(
 
 
 MESSAGES = {
+    "update.windows_manual": (
+        "Windows 需手动升级。先停止 Neko，在安装根目录用 PowerShell 逐条运行以下命令，成功后重新启动：\n{commands}",
+        "Windows requires a manual update. Stop Neko, run these PowerShell commands from the installation "
+        "root one at a time, and restart after they succeed:\n{commands}",
+    ),
+    "subtask.windows_no_sandbox": (
+        "Windows 暂不支持隔离执行本机命令。请使用工作区文件工具。",
+        "Sandboxed commands are unavailable on Windows. Use the workspace file tools instead.",
+    ),
     "subtask.command_permission": (
         "需要在沙箱外执行本机命令，可能访问其他文件和账号。请确认本次操作。",
         "This command would run outside the sandbox and may access other files and accounts. Confirm this operation.",

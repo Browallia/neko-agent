@@ -88,19 +88,34 @@ def _import_pack(source, store, algorithm, remaining, objects_left):
         folder.mkdir(exist_ok=True)
         for ext in ("pack", "idx"):
             for file in (root / "objects/pack").glob(f"*.{ext}"):
-                with (
-                    tempfile.NamedTemporaryFile(dir=folder) as tmpfile,
-                    file.open("rb") as content,
-                ):
-                    import shutil
+                import shutil
 
-                    shutil.copyfileobj(content, tmpfile)
-                    tmpfile.flush()
-                    os.fchmod(tmpfile.fileno(), 0o444)
+                with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmpfile:
+                    tmp_path = Path(tmpfile.name)
                     try:
-                        os.link(tmpfile.name, folder / file.name)
+                        with file.open("rb") as content:
+                            shutil.copyfileobj(content, tmpfile)
+                        tmpfile.flush()
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(tmpfile.fileno(), 0o444)
+                    except BaseException:
+                        tmpfile.close()
+                        tmp_path.unlink(missing_ok=True)
+                        raise
+                try:
+                    if not hasattr(os, "fchmod"):
+                        os.chmod(tmp_path, 0o444)
+                    try:
+                        os.link(tmp_path, folder / file.name)
                     except FileExistsError:
                         pass
+                finally:
+                    if not hasattr(os, "fchmod"):
+                        try:
+                            os.chmod(tmp_path, 0o600)
+                        except OSError:
+                            pass
+                    tmp_path.unlink(missing_ok=True)
         return max(total, source.stat().st_size), count
 
 
@@ -127,14 +142,31 @@ def _import_object(source, store, algorithm, remaining):
     if folder.resolve() != folder:
         raise PermissionError("Invalid Git object store")
     folder.mkdir(exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=folder) as tmp:
-        tmp.write(data)
-        tmp.flush()
-        os.fchmod(tmp.fileno(), 0o444)
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
         try:
-            os.link(tmp.name, folder / name[2:])
+            tmp.write(data)
+            tmp.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(tmp.fileno(), 0o444)
+        except BaseException:
+            tmp.close()
+            tmp_path.unlink(missing_ok=True)
+            raise
+    try:
+        if not hasattr(os, "fchmod"):
+            os.chmod(tmp_path, 0o444)
+        try:
+            os.link(tmp_path, folder / name[2:])
         except FileExistsError:
             pass
+    finally:
+        if not hasattr(os, "fchmod"):
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
 
     return max(len(raw), len(data))
 

@@ -9,13 +9,14 @@ import sys
 import time
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 import uvicorn
 
 from backend import app as web
-from backend.core import events
+from backend.core import events, fs_security, process_control
 from backend.ops import server_ctl, server_runner
 from backend.ops import server_runtime as runtime
 from backend.runtime import app_mcp
@@ -58,7 +59,7 @@ async def run(task, *args, **kwargs):
         decision = get_policy_engine().evaluate("run_command", {"command": "rm -rf ./test-directory"})
         grant = await get_approval_broker().request_and_wait("run_command", decision, ttl_override=12)
         assert grant.approved
-        async with asyncio.timeout(6):
+        async with asyncio.timeout(30 if sys.platform == "win32" else 6):
             while not Path("subtask-may-finish").exists():
                 await asyncio.sleep(0.04)
     return runners.RunnerResult(text=(
@@ -73,7 +74,7 @@ async def startup(self, sockets=None):
     if self.started:
         path = runtime.agent_home() / "runtime/server.json"
         registration = runtime.read_json(path)
-        registration["argv"] = sys.orig_argv
+        registration["argv"] = [sys.executable, *sys.orig_argv[1:]]
         runtime.write_json(path, registration)
 
 def reply(turn):
@@ -90,7 +91,7 @@ main()
 """
 
 
-def until(check, timeout=10):
+def until(check, timeout=30 if process_control.IS_WINDOWS else 10):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if result := check():
@@ -314,6 +315,13 @@ class Backend:
             "CODEX_BIN": "", "CLAUDE_BIN": "", "OLLAMA_FAST_MODEL": "test-model",
             "TEST_RESTART_ENV": "spaces & quotes \" and $variables",
         }
+        if process_control.IS_WINDOWS:
+            # Winsock needs SystemRoot even in a deliberately minimal environment.
+            self.env.update(
+                SYSTEMROOT=os.environ["SYSTEMROOT"], USERPROFILE=str(tmp_path), PYTHONUTF8="1",
+                TEMP=str(tmp_path), TMP=str(tmp_path), HOST="127.0.0.1", NEKO_NO_BANNER="1",
+            )
+        self.job = process_control.ProcessJob()
         self.auth = {"Authorization": f"Bearer {TOKEN}"}
         self.http = httpx.Client(
             base_url=f"http://127.0.0.1:{self.port}", timeout=2, trust_env=False,
@@ -324,15 +332,18 @@ class Backend:
         self.env.update(env)
         with (self.cwd / "initial.log").open("ab") as log:
             self.old = subprocess.Popen(
-                command, env=self.env, cwd=self.cwd, start_new_session=True,
+                command, env=self.env, cwd=self.cwd,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                **process_control.subprocess_isolation_kwargs(suspended=True),
             )
+        if process_control.IS_WINDOWS:
+            self.job.start_suspended(self.old.pid)
         try:
             health = until(self.health)
         except BaseException:
             print((self.cwd / "initial.log").read_text())
             raise
-        assert health["pid"] == self.old.pid
+        assert process_control.is_same_or_descendant(health["pid"], self.old.pid)
         return health
 
     def health(self):
@@ -345,7 +356,7 @@ class Backend:
     def ctl(self, *args, **env):
         return subprocess.run(
             [*CTL, *args], env={**self.env, **env}, cwd=self.cwd,
-            capture_output=True, text=True, timeout=15, check=False,
+            capture_output=True, text=True, timeout=45 if process_control.IS_WINDOWS else 15, check=False,
         )
 
     def status(self):
@@ -380,6 +391,10 @@ class Backend:
     def close(self):
         groups = {self.old.pid} if self.old else set()
         try:
+            if process_control.IS_WINDOWS:
+                if self.old:
+                    process_control.terminate_process_tree(self.old.pid, job=self.job, force=True)
+                return
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 # Always reap known groups, even if a helper disappears while
                 # inspecting it. Recheck after TERM for a late replacement.
@@ -387,15 +402,16 @@ class Backend:
                     groups.update(self.detached_groups())
                 finally:
                     for group in groups:
-                        with suppress(ProcessLookupError):
+                        with suppress(ProcessLookupError, PermissionError):
                             os.killpg(group, sig)
                 if sig == signal.SIGTERM:
                     time.sleep(0.35)
         finally:
+            self.job.close()
             self.http.close()
             if self.old:
-                if self.old.poll() is None:
-                    with suppress(ProcessLookupError):
+                if not process_control.IS_WINDOWS and self.old.poll() is None:
+                    with suppress(ProcessLookupError, PermissionError):
                         os.killpg(self.old.pid, signal.SIGKILL)
                 self.old.wait(timeout=3)
 
@@ -410,13 +426,18 @@ def backend(tmp_path):
 
 
 def test_sigterm_releases_real_sse_connection(backend):
+    if process_control.IS_WINDOWS:
+        backend.env.update(NEKO_SERVICE_MANAGER="winsw", NEKO_RESTART_CMD="Restart-Service neko-agent")
     backend.start([*RUNNER, "--timeout-graceful-shutdown", "30"])
     with backend.http.stream("GET", "/api/events", headers=backend.auth) as stream:
         events = stream.iter_lines()
         assert json.loads(next(events).removeprefix('data: '))['type'] == 'sync'
         assert next(events) == ""
         start = time.monotonic()
-        backend.old.terminate()
+        if process_control.IS_WINDOWS:
+            server_ctl._request_service_stop(backend.runtime)
+        else:
+            backend.old.terminate()
         # A due schedule may publish between the initial sync and SIGTERM.
         # The terminal notification still has to be the last complete frame.
         assert list(events)[-2:] == ['data: {"type":"server_restarting"}', ""]
@@ -439,21 +460,37 @@ def test_missing_registration_pid_prevents_restart_and_is_cleaned_on_shutdown(ba
     assert backend.status() == {}
     assert backend.health()["pid"] == old["pid"]
 
-    backend.old.terminate()
-    assert backend.old.wait(timeout=3) == 0
+    if not process_control.IS_WINDOWS:
+        backend.old.terminate()
+        assert backend.old.wait(timeout=3) == 0
+        assert not record_path.exists()
+
+
+def test_registration_with_missing_pid_is_cleaned_on_shutdown(tmp_path):
+    # A damaged registration cannot authenticate a Windows control-channel stop.
+    record_path = tmp_path / "runtime" / "server.json"
+    with runtime.registration(tmp_path, {}, "test"):
+        record = runtime.read_json(record_path)
+        del record["pid"]
+        runtime.write_json(record_path, record)
     assert not record_path.exists()
 
 
 def test_idle_control_connection_does_not_block_other_clients(backend):
     backend.start()
     record = runtime.read_json(backend.runtime / "server.json")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as idle:
-        idle.connect(record["control_socket"])
+    payload = {"action": "unknown", "started_at": record["started_at"]}
+    if record.get("control_port"):
+        family, address = socket.AF_INET, (record["control_host"], record["control_port"])
+        payload["control_secret"] = server_ctl._read_control_secret(record["control_secret_file"])
+    else:
+        family, address = socket.AF_UNIX, record["control_socket"]
+    with socket.socket(family, socket.SOCK_STREAM) as idle:
+        idle.settimeout(5)
+        idle.connect(address)
         with pytest.raises(server_ctl.RestartError, match="unknown control action"):
             server_ctl.request(record, {"action": "unknown"})
-        idle.sendall(json.dumps({
-            "action": "unknown", "started_at": record["started_at"],
-        }).encode() + b"\n")
+        idle.sendall(json.dumps(payload).encode() + b"\n")
         assert json.loads(idle.recv(4096)) == {"error": "unknown control action"}
 
 
@@ -551,7 +588,11 @@ main()
         assert result.status_code == 202, result.text
         expected = "cancelled"
     else:
-        os.kill(state["helper_pid"], signal.SIGKILL)
+        if process_control.IS_WINDOWS:
+            assert state["helper_pid"] in backend.job.process_ids()
+            process_control.terminate_process_tree(state["helper_pid"], force=True)
+        else:
+            os.kill(state["helper_pid"], signal.SIGKILL)
         expected = "failed"
 
     until(lambda: not backend.health()["draining_for_restart"], timeout=7)
@@ -645,10 +686,12 @@ def test_force_kill_without_pidfd_never_requests_stop(tmp_path, monkeypatch):
     record = {"pid": 99, "started_at": "original"}
     monkeypatch.delenv("NEKO_ROLLBACK_CMD", raising=False)
     monkeypatch.setattr(server_ctl, "open_pidfd", lambda _: None)
+    monkeypatch.setattr(server_ctl, "process_identity", lambda _: None)
     monkeypatch.setattr(server_ctl, "probe", lambda *_: record)
     monkeypatch.setattr(server_ctl, "request", lambda *_: pytest.fail("unexpected stop request"))
     options = {"delay": 0, "timeout": 1, "force": True, "force_kill": True}
-    with pytest.raises(server_ctl.RestartError, match="requires Linux pidfd support"):
+    reason = "could not identify the old server" if process_control.IS_WINDOWS else "requires Linux pidfd support"
+    with pytest.raises(server_ctl.RestartError, match=reason):
         server_ctl.run_restart(None, tmp_path, record, {}, options, ("standalone", []))
 
 
@@ -669,8 +712,13 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
         return response.json()["items"]
 
     approval = until(approvals)[0]
-    detail = backend.http.get(f"/api/subtasks/{task_id}", headers=backend.auth)
-    assert detail.status_code == 200 and detail.json()["status"] == "waiting_approval"
+
+    def waiting_for_approval():
+        detail = backend.http.get(f"/api/subtasks/{task_id}", headers=backend.auth)
+        assert detail.status_code == 200
+        return detail.json()["status"] == "waiting_approval"
+
+    until(waiting_for_approval, timeout=8)
     assert backend.health()["active_subtasks"] == 0
     resolved = backend.http.post(f"/api/approvals/{approval['id']}/resolve", headers=backend.auth,
                                  json={"decision": "once"})
@@ -678,8 +726,11 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     until(lambda: backend.health()["active_subtasks"] == 1)
     assert backend.ctl("restart", "--detach").returncode == 0
     pending = backend.phase("restart_pending")
-    assert os.getsid(pending["helper_pid"]) == pending["helper_pid"]
-    assert os.getpgid(pending["helper_pid"]) != os.getpgid(old["pid"])
+    if process_control.IS_WINDOWS:
+        assert pending["helper_pid"] != old["pid"] and pending["helper_pid"] in backend.job.process_ids()
+    else:
+        assert os.getsid(pending["helper_pid"]) == pending["helper_pid"]
+        assert os.getpgid(pending["helper_pid"]) != os.getpgid(old["pid"])
     (backend.cwd / "subtask-may-finish").touch()
     status = backend.phase("verified", "failed")
     assert status["status"] == "verified", status
@@ -705,8 +756,12 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     record = runtime.read_json(backend.runtime / "server.json")
     assert record["cwd"] == str(backend.cwd)
     assert TOKEN not in json.dumps(record)
-    assert (backend.runtime / "server.json").stat().st_mode & 0o777 == 0o600
-    assert (backend.runtime / "restart_status.json").stat().st_mode & 0o777 == 0o600
+    for filename in ("server.json", "restart_status.json"):
+        path = backend.runtime / filename
+        if process_control.IS_WINDOWS:
+            fs_security.verify_private_path(path)
+        else:
+            assert path.stat().st_mode & 0o777 == 0o600
     if sys.platform == "linux":
         proc = Path("/proc") / str(status["new_pid"])
         variables = dict(
@@ -721,24 +776,31 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
 def test_hook_runs_detached_and_can_replace_server(backend):
     hook = backend.cwd / "hook with spaces.py"
     hook.write_text("""
-import fcntl
 import json
 import os
 import signal
 import subprocess
 import sys
 from pathlib import Path
+from backend.core import file_lock, process_control
 
 path = Path(os.environ["PERSONAL_AGENT_HOME"])
 record = json.loads((path / "runtime/server.json").read_text())
-(path / "hook.json").write_text(json.dumps([os.getsid(0), sys.argv[1], os.getcwd(),
-                                           os.environ["TEST_RESTART_ENV"]]))
-os.kill(record["pid"], signal.SIGTERM)
+if process_control.IS_WINDOWS:
+    from backend.ops import server_ctl
+    state = json.loads((path / "runtime/restart_status.json").read_text())
+    helper = state["helper_pid"]
+    assert process_control.is_same_or_descendant(os.getpid(), helper)
+    server_ctl.request(record, {"action": "stop", "id": state["id"]})
+else:
+    helper = os.getsid(0)
+    os.kill(record["pid"], signal.SIGTERM)
+(path / "hook.json").write_text(json.dumps([helper, sys.argv[1], os.getcwd(), os.environ["TEST_RESTART_ENV"]]))
 with (path / "runtime/server.lock").open("rb") as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    file_lock.lock_fd(lock.fileno())
 with (path / "server.log").open("ab") as log:
     subprocess.Popen(record["argv"], cwd=record["cwd"], stdin=subprocess.DEVNULL,
-                     stdout=log, stderr=log, start_new_session=True)
+                     stdout=log, stderr=log, **process_control.subprocess_isolation_kwargs(detached=True))
 """)
     arg = "$HOME;literal"
     old = backend.start(NEKO_RESTART_CMD=shlex.join([sys.executable, str(hook), arg]))
@@ -764,13 +826,18 @@ def test_hook_failure_records_exit_and_leaves_old_server(backend):
 
 def test_failed_replacement_preserves_log_and_can_roll_back(backend):
     config = backend.home / "server.env"
-    config.write_text('NEKO_TEST_CONFIG="test from server.env"\n')
-    config.chmod(0o600)
+    content = 'NEKO_TEST_CONFIG="test from server.env"\n'
+    fs_security.atomic_write_text(config, content, private=True)
     old = backend.start(NEKO_ROLLBACK_CMD=shlex.join([
-        sys.executable, "-c", "import os, sys; os.chmod(sys.argv[1], 0o600)", str(config),
+        sys.executable, "-c", "import sys; from pathlib import Path; from backend.core import fs_security; "
+        "fs_security.protect_private_path(Path(sys.argv[1]))", str(config),
     ]))
     assert backend.ctl("restart", "--delay", "1", "--force", "--detach").returncode == 0
-    config.chmod(0o644)
+    if process_control.IS_WINDOWS:
+        config.unlink()
+        config.write_text(content)  # Inherit the broader parent ACL.
+    else:
+        config.chmod(0o644)
     status = backend.phase("rolled_back", "failed")
     assert status["status"] == "rolled_back", status
     assert "replacement exited" in status["error"]
@@ -816,8 +883,7 @@ def test_invalid_environment_command_is_rejected(tmp_path, monkeypatch, key, raw
 ])
 def test_invalid_server_config_is_rejected(tmp_path, content, error):
     config = tmp_path / "config.toml"
-    config.write_text(content)
-    config.chmod(0o600)
+    fs_security.atomic_write_text(config, content, private=True)
     with pytest.raises(ValueError, match=error):
         runtime.launch_policy(tmp_path)
 
@@ -862,11 +928,16 @@ def test_missing_replacement_pid_times_out_and_cleans_up_child_group(tmp_path, m
 
     monkeypatch.setattr(server_ctl, "POLL", 0.001)
     monkeypatch.setattr(subprocess, "Popen", lambda *_, **__: Child())
-    monkeypatch.setattr(os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+    if process_control.IS_WINDOWS:
+        monkeypatch.setattr(process_control, "terminate_process_tree", lambda pid, *, force: signals.append((pid, force)))
+    else:
+        monkeypatch.setattr(os, "killpg", lambda pid, sig: signals.append((pid, sig)))
     state = {}
     with pytest.raises(server_ctl.RestartError, match="replacement did not pass"):
         server_ctl.start_replacement(None, tmp_path, old, state, 0.03)
-    assert signals == [(43, signal.SIGTERM), (43, signal.SIGKILL)]
+    assert signals == (
+        [(43, False), (43, True)] if process_control.IS_WINDOWS else [(43, signal.SIGTERM), (43, signal.SIGKILL)]
+    )
     assert waits == [0.03, None]
     assert state["log_tail"] == []
 
@@ -930,13 +1001,13 @@ def test_schedule_keeps_admission_open_and_releases_on_launch_failure(
     options = {"force": force, "delay": 3, "wait_idle": 10}
     monkeypatch.setattr(events, "monotonic", lambda: 100.0)
 
-    async def launch(*args, **kwargs):
-        await asyncio.sleep(0)
+    def launch(*args, **kwargs):
         assert not events.is_draining()
         if launch_fails:
             raise OSError("fake spawn failure")
+        return SimpleNamespace(pid=os.getpid())
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(subprocess, "Popen", launch)
     try:
         if launch_fails:
             with pytest.raises(server_ctl.RestartError, match="could not launch restart helper"):
@@ -981,6 +1052,45 @@ def test_teardown_reaps_ignoring_group_even_if_helper_identity_is_unreadable(tmp
         monkeypatch.setattr(Path, "read_bytes", disappearing)
     finally:
         service.close()
-    assert service.old.returncode == -signal.SIGKILL
-    with pytest.raises(ProcessLookupError):
-        os.killpg(service.old.pid, 0)
+    if process_control.IS_WINDOWS:
+        assert not process_control.process_alive(service.old.pid)
+    else:
+        assert service.old.returncode == -signal.SIGKILL
+        with pytest.raises(ProcessLookupError):
+            os.killpg(service.old.pid, 0)
+
+
+def test_schedule_detached_helper_survives_event_loop_shutdown_and_gc(tmp_path, monkeypatch):
+    """Detached restart helper must survive parent asyncio loop teardown (Windows ProactorEventLoop)."""
+    import gc
+
+    server = {
+        "pid": os.getpid(), "started_at": "original", "managed_by": "standalone",
+        "python_executable": sys.executable, "cwd": str(tmp_path),
+    }
+    options = {"force": True, "delay": 0, "wait_idle": 0}
+    real_popen = subprocess.Popen
+    spawned: list[subprocess.Popen] = []
+
+    def launch_sleeper(argv, *args, **kwargs):
+        assert argv[1:4] == ["-m", "backend.ops.server_ctl", "_helper"]
+        proc = real_popen([sys.executable, "-c", "import time; time.sleep(15)"], *args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", launch_sleeper)
+    try:
+        reply = asyncio.run(server_ctl.schedule(tmp_path, server, ("standalone", []), options))
+        assert reply["status"] == "scheduled"
+        assert len(spawned) == 1
+        # Event loop from asyncio.run() is now closed; force GC to ensure no transport __del__ kills the helper.
+        gc.collect()
+        time.sleep(0.2)
+        assert spawned[0].poll() is None
+    finally:
+        for proc in spawned:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        if state := server_ctl.restart_status(tmp_path):
+            events.set_draining(state["id"], False)

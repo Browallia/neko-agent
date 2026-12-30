@@ -403,6 +403,20 @@ test("legacy release without highlights shows just a link; unsafe or stale notes
   assert.equal(dialog.querySelector(".version-notes-link, .version-highlights, a"), null);
 });
 
+test("Windows manual updates show PowerShell steps without offering web cutover", async (t) => {
+  const app = mount(t, { latest: "0.9.2", canApply: false });
+  app.info.deploy_mode = "external";
+  app.info.update_block_reason = "windows_manual";
+  app.info.manual_update_commands = [String.raw`.\current\scripts\install.ps1 -InstallDir .`];
+  await app.render();
+  await app.click("查看详情", ".release-notice");
+  const dialog = app.container.querySelector("dialog[open]")!;
+  assert.match(dialog.textContent, /Windows 需手动升级/);
+  assert.equal(dialog.querySelector("details code")?.textContent, app.info.manual_update_commands[0]);
+  assert.doesNotMatch(dialog.textContent, /一键平滑更新/);
+  assert.deepEqual(app.requests, ["GET version"]);
+});
+
 for (const flag of ["breaking", "requires_manual_upgrade"] as const) {
   test(`${flag} shows a single manual upgrade warning and no apply action`, async (t) => {
     const app = mount(t, { latest: "0.9.2", canApply: false });

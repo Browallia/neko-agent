@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from backend.core import events, i18n, storage
+from backend.core import events, fs_security, i18n, storage
 from backend.knowledge import (
     dreaming_schedule,
     echoes,
@@ -125,9 +125,9 @@ def hub_cards(db, now, *, ready=None):
         try:
             report_day = date.fromisoformat(ref)
             path = storage.MEM / "dreams" / f"{report_day}.json"
-            if path.parent.is_symlink() or not path.is_file():
+            if fs_security.is_symlink_or_reparse(path.parent) or not path.is_file():
                 return result
-            with open(path, encoding="utf8", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
+            with os.fdopen(fs_security.open_regular_nofollow(path, os.O_RDONLY), encoding="utf8") as file:
                 report = json.load(file)
             if not isinstance(report, dict) or report["day"] != ref or not isinstance(report["headline"], str):
                 return result
@@ -874,7 +874,7 @@ def briefing_calendar(month: str | None = None):
 
     # Also include dream JSON files on disk
     dreams_dir = storage.MEM / "dreams"
-    if dreams_dir.is_dir() and not dreams_dir.is_symlink():
+    if dreams_dir.is_dir() and not fs_security.is_symlink_or_reparse(dreams_dir):
         for file_path in dreams_dir.glob(f"{prefix}-*.json"):
             mark(file_path.stem, "has_dream")
 

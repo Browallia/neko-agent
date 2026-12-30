@@ -193,3 +193,4 @@ tests/*
 !tests/test_aux_llm_routes.py
 !tests/test_context_precompute_backoff.py
 !tests/test_scheduler_busy.py
+!tests/test_windows_platform.py

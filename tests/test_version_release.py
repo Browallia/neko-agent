@@ -59,7 +59,12 @@ def source_repo(tmp_path):
     (dist / "assets/index-BWF6aK7Y.js").write_text("frontend")
     (dist / ".env").write_text("local data")
     subprocess.run(["git", "init", "-q", root], check=True)
+    if sys.platform == "win32":
+        build_release.git(root, "config", "core.autocrlf", "false")
     build_release.git(root, "add", "--", *build_release.RELEASE_PATHS)
+    if sys.platform == "win32":
+        # NTFS chmod cannot set the Git executable bit used by a POSIX release.
+        build_release.git(root, "update-index", "--chmod=+x", "--", "start.sh")
     build_release.git(
         root, "-c", "user.name=Release Test", "-c", "user.email=test@example.invalid",
         "commit", "-qm", "release fixture",
@@ -134,8 +139,8 @@ def test_release_contract(release_assets, source_repo):
     filename = f"neko-agent-{TAG}.tar.gz"
     tarball = output / filename
     sha256 = hashlib.sha256(tarball.read_bytes()).hexdigest()
-    assert json.loads((output / "release-manifest.json").read_text()) == result
-    assert (output / "SHA256SUMS.txt").read_text() == f"{sha256}  {filename}\n"
+    assert json.loads((output / "release-manifest.json").read_text(encoding="utf-8")) == result
+    assert (output / "SHA256SUMS.txt").read_text(encoding="ascii") == f"{sha256}  {filename}\n"
     assert result["tag"] == TAG
     assert result["version"] == version.VERSION
     assert result["channel"] == "stable"
@@ -150,16 +155,18 @@ def test_release_contract(release_assets, source_repo):
     }
     assert result["tarball_url"] == f"https://github.com/example/neko/releases/download/{TAG}/{filename}"
     notes, highlights, truncated = build_release.extract_changelog_section(
-        (source_repo / "CHANGELOG.md").read_text(), version.VERSION,
+        (source_repo / "CHANGELOG.md").read_text(encoding="utf-8"), version.VERSION,
     )
     assert notes and highlights
     assert result["highlights"] == highlights
     assert result["highlights_truncated"] == truncated
-    assert (output / "RELEASE_NOTES.md").read_text() == notes + "\n"
+    assert (output / "RELEASE_NOTES.md").read_text(encoding="utf-8") == notes + "\n"
     assert result["release_notes_url"] == f"https://github.com/example/neko/releases/tag/{TAG}"
     with tarfile.open(tarball) as archive:
         names = archive.getnames()
         assert {"backend/version.py", "neko_plugin_sdk/__init__.py", "docs/plugin-sdk.md",
+                "start.ps1", "scripts/install.ps1", "scripts/windows/install-service.ps1",
+                "scripts/windows/neko-agent.winsw.xml",
                 ".env.example", "frontend/dist/index.html", "RELEASE_META.json"} <= set(names)
         assert "frontend/dist/assets/index-BWF6aK7Y.js" in names
         assert not set(names) & {

@@ -343,6 +343,8 @@ export default {
   "本机已下载 {0}，当前运行 {1}。重启后生效。": "{0} is ready to use. Neko is running {1} until it restarts.",
   "请让管理员在网页之外重启 Neko。": "Ask your administrator to restart Neko outside the web app.",
   "当前无法从网页更新，请联系管理员。": "Can’t update here. Contact your administrator.",
+  "Windows 需手动升级。": "Windows requires a manual update.",
+  "先停止 Neko，在安装根目录用 PowerShell 逐条运行以下命令，成功后重新启动。": "Stop Neko, then run these PowerShell commands one at a time from the installation folder. Restart Neko after they succeed.",
   "一键平滑更新": "Update when ready",
   "取消更新": "Cancel update",
   "已填入输入框，检查一下再发送。": "Draft ready. Check before sending.",

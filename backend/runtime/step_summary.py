@@ -57,31 +57,47 @@ _SECRET_QUERY_KEY_RE = re.compile(
 _FIRST_SENTENCE_RE = re.compile(r"^(.+?)(?:[。！？\n]|(?<!\d)[.!?](?=\s|$))")
 
 
+def _workdir_variants(workdir: str) -> list[str]:
+    candidates = [os.path.abspath(workdir)]
+    stripped = workdir.strip()
+    if stripped.startswith("/"):
+        candidates.append(stripped)
+    variants: list[str] = []
+    for item in candidates:
+        base = item.rstrip("/\\")
+        if not base or base in ("/", "\\"):
+            continue
+        for variant in (base, base.replace("\\", "/")):
+            if variant not in variants:
+                variants.append(variant)
+    return variants
+
+
 def normalize_path(path: str, workdir: str | None = None) -> str:
     """Convert absolute paths under workdir into concise relative paths."""
     raw = (path or "").strip()
     if not raw:
         return ""
     if workdir:
-        base = os.path.abspath(workdir).rstrip(os.sep)
-        if base and base != os.sep:
+        for base in _workdir_variants(workdir):
             if raw == base:
                 return "."
-            prefix = base + os.sep
-            if raw.startswith(prefix):
-                return raw[len(prefix):]
+            for sep in ("/", "\\"):
+                prefix = base + sep
+                if raw.startswith(prefix):
+                    return raw[len(prefix):]
     return raw
 
 
 def _replace_workdir_in_text(text: str, workdir: str | None = None) -> str:
     if not workdir or not text:
         return text
-    base = os.path.abspath(workdir).rstrip(os.sep)
-    if not base or base == os.sep:
-        return text
-    # Replace `<workdir>/...` first, then standalone `<workdir>`
-    out = text.replace(base + os.sep, "")
-    out = re.sub(rf"(?<![/\w.-]){re.escape(base)}(?![/\w.-])", ".", out)
+    out = text
+    for base in _workdir_variants(workdir):
+        # Replace `<workdir>/...` and `<workdir>\...` first, then standalone `<workdir>`
+        for sep in ("/", "\\"):
+            out = out.replace(base + sep, "")
+        out = re.sub(rf"(?<![/\\\w.-]){re.escape(base)}(?![/\\\w.-])", ".", out)
     return out
 
 

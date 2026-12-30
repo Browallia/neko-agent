@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import re
+import secrets
 import select
 import signal
 import socket
@@ -16,11 +17,12 @@ import time
 import uuid
 from contextlib import ExitStack, suppress
 from datetime import UTC, datetime
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from backend.core import auth_token, events
+from backend.core import auth_token, events, fs_security, process_control
 from backend.ops import server_runtime as runtime
 from backend.ops import update_gate
 from backend.ops.terminal_qr import render_terminal_qr
@@ -156,13 +158,58 @@ def update(path, state, status, **changes):
             update_gate.change_lock(path, state["id"])
 
 
+def _read_control_secret(secret_file: str) -> str:
+    path = Path(secret_file)
+    fd = fs_security.open_regular_nofollow(path, os.O_RDONLY)
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        fs_security.verify_private_path(path, fd=handle.fileno(), secret=True, is_dir=False)
+        secret = handle.read().strip()
+    if not secret:
+        raise RestartError("control secret is empty")
+    return secret
+
+
+def _request_service_stop(path):
+    # SCM can request a stop immediately after WinSW starts, before the
+    # runner has published its authenticated control endpoint.
+    deadline = time.monotonic() + 15
+    while True:
+        with runtime.private_config(path / "server.json") as source:
+            server = json.load(source) if source else None
+        if runtime.has_identity(server) and server.get("control_port"):
+            return request(server, {"action": "service_stop"})
+        if time.monotonic() >= deadline:
+            raise RestartError("missing WinSW server registration")
+        time.sleep(POLL)
+
+
 def request(server, payload):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(5)
-        connection.connect(server["control_socket"])
-        connection.sendall(json.dumps({**payload, "started_at": server["started_at"]}).encode() + b"\n")
-        with connection.makefile("rb") as stream:
-            reply = json.loads(stream.readline(65536))
+    if server.get("control_port"):
+        host = str(server.get("control_host") or "127.0.0.1")
+        port = server.get("control_port")
+        secret_file = server.get("control_secret_file")
+        if (
+            not auth_token.is_loopback_host(host)
+            or type(port) is not int
+            or not 1 <= port <= 65535
+            or not isinstance(secret_file, str)
+            or not secret_file
+        ):
+            raise RestartError("invalid loopback control endpoint")
+        secret = _read_control_secret(secret_file)
+        with socket.create_connection((host, port), timeout=5) as connection:
+            connection.settimeout(5)
+            body = {**payload, "started_at": server["started_at"], "control_secret": secret}
+            connection.sendall(json.dumps(body).encode() + b"\n")
+            with connection.makefile("rb") as stream:
+                reply = json.loads(stream.readline(65536))
+    else:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5)
+            connection.connect(server["control_socket"])
+            connection.sendall(json.dumps({**payload, "started_at": server["started_at"]}).encode() + b"\n")
+            with connection.makefile("rb") as stream:
+                reply = json.loads(stream.readline(65536))
     if "error" in reply:
         raise RestartError(reply["error"])
     return reply
@@ -208,7 +255,7 @@ def format_pair_url(base_url: str, code: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, path, urlencode(query), ""))
 
 
-async def handle_control(path, policy, reader, writer, app=None):
+async def handle_control(path, policy, reader, writer, app=None, *, control_secret=None, on_stop=None):
     stop = False
     try:
         payload = json.loads(await asyncio.wait_for(reader.readline(), 2))
@@ -221,6 +268,15 @@ async def handle_control(path, policy, reader, writer, app=None):
             or payload.get("started_at") != server["started_at"]
         ):
             raise RestartError("the server instance changed")
+        expected_secret = control_secret
+        if expected_secret is None and server.get("control_secret_file"):
+            expected_secret = _read_control_secret(server["control_secret_file"])
+        if expected_secret is not None:
+            provided = payload.get("control_secret")
+            if not isinstance(provided, str) or not secrets.compare_digest(
+                provided.encode("utf-8"), expected_secret.encode("utf-8")
+            ):
+                raise RestartError("unauthorized control request")
         if payload.get("action") == "announce_switch":
             state = restart_status(path)
             if state.get("status") != "stopping" or state.get("id") != payload.get("id"):
@@ -255,6 +311,16 @@ async def handle_control(path, policy, reader, writer, app=None):
             if not enabled and (wake := drain_wake(app)) is not None:
                 wake()
             response = {"status": "ok"}
+        elif payload.get("action") == "service_stop":
+            # WinSW's stop executable runs for both Stop-Service and Restart-Service.
+            # A normal service stop has no restart transaction to authenticate it.
+            if not (
+                process_control.IS_WINDOWS and os.getenv("NEKO_SERVICE_MANAGER") == "winsw"
+                and policy[0] == "hook" and control_secret and on_stop is not None
+            ):
+                raise RestartError("not a WinSW-managed server")
+            stop = True
+            response = {"status": "stopping"}
         elif payload.get("action") == "stop":
             state = runtime.read_json(path / "restart_status.json")
             stop = (
@@ -316,7 +382,29 @@ async def handle_control(path, policy, reader, writer, app=None):
     finally:
         writer.close()
         if stop:
-            os.kill(os.getpid(), signal.SIGTERM)
+            if on_stop is not None:
+                on_stop()
+            else:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _handoff_active(path: Path) -> bool:
+    """Return True while a freshly spawned Windows helper is alive and acquiring restart.lock."""
+    handoff = path / "restart.handoff.json"
+    if not handoff.is_file():
+        return False
+    try:
+        data = runtime.read_json(handoff)
+    except (OSError, ValueError):
+        return False
+    pid = data.get("pid")
+    ident = data.get("identity")
+    if type(pid) is not int or pid <= 0 or not isinstance(ident, str) or not ident:
+        return False
+    if process_control.process_identity(pid) == ident:
+        return True
+    handoff.unlink(missing_ok=True)
+    return False
 
 
 async def schedule(path, server, policy, options, *, app=None):
@@ -328,6 +416,9 @@ async def schedule(path, server, policy, options, *, app=None):
         fd = runtime.lock_file(path / "restart.lock")
     except BlockingIOError as exc:
         raise RestartError("another restart is in progress") from exc
+    if _handoff_active(path):
+        os.close(fd)
+        raise RestartError("another restart is in progress")
     state = {
         "id": uuid.uuid4().hex, "old_pid": server["pid"], "old_started_at": server["started_at"],
         "new_pid": None, "mode": server["managed_by"], "error": None,
@@ -348,14 +439,37 @@ async def schedule(path, server, policy, options, *, app=None):
         if policy[0] == "requires_policy":
             raise RestartError("set NEKO_RESTART_CMD or explicitly configure NEKO_RESTART_MODE=supervised")
         with runtime.append_log(path / "restart.log") as log:
-            # The inherited lock remains held when the server and its caller exit.
-            await asyncio.create_subprocess_exec(
-                server["python_executable"], "-m", "backend.ops.server_ctl",
-                "_helper", str(fd), json.dumps(options),
+            if process_control.IS_WINDOWS:
+                helper_arg = "reacquire"
+                spawn_kwargs = {
+                    **process_control.subprocess_isolation_kwargs(detached=True),
+                    "close_fds": True,
+                }
+            else:
+                # The inherited lock remains held when the server and its caller exit.
+                helper_arg = str(fd)
+                spawn_kwargs = {
+                    "start_new_session": True,
+                    "close_fds": True,
+                    "pass_fds": (fd,),
+                }
+            child = await asyncio.to_thread(
+                subprocess.Popen,
+                [
+                    server["python_executable"], "-m", "backend.ops.server_ctl",
+                    "_helper", helper_arg, json.dumps(options),
+                ],
                 cwd=server["cwd"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                start_new_session=True, close_fds=True, pass_fds=(fd,),
                 env={**os.environ, "_NEKO_RESTART_POLICY": json.dumps(policy)},
+                **spawn_kwargs,
             )
+            if process_control.IS_WINDOWS:
+                ident = process_control.process_identity(child.pid)
+                if ident:
+                    runtime.write_json(
+                        path / "restart.handoff.json",
+                        {"pid": child.pid, "identity": ident, "id": state["id"]},
+                    )
     except (OSError, ValueError, RestartError, sqlite3.Error) as exc:
         if not state.get("change_lock"):
             raise RestartError("change unavailable or worker approval missing") from exc
@@ -446,12 +560,7 @@ def wait_idle(client, server, seconds, *, cancelled=lambda: False, root=None, le
 
 
 def process_identity(pid):
-    result = subprocess.run(
-        ["ps", "-p", str(pid), "-o", "stat=", "-o", "lstart="],
-        stdout=subprocess.PIPE, text=True, check=False, env={**os.environ, "LC_ALL": "C"},
-    ).stdout.strip()
-    fields = result.split(maxsplit=1)
-    return fields[1] if len(fields) == 2 and not fields[0].startswith("Z") else None
+    return process_control.process_identity(pid)
 
 
 def port_available(server):
@@ -468,7 +577,9 @@ def port_available(server):
                     continue
                 return False
             try:
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                # Winsock's SO_REUSEADDR can bind over an active listener.
+                if not process_control.IS_WINDOWS:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if family == socket.AF_INET6:
                     listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                 listener.bind(address)
@@ -534,7 +645,10 @@ def replacement(client, path, old, timeout, child=None, *, expected_version=None
             continue
         if (
             is_replacement(server, old["pid"], old["started_at"])
-            and (child is None or server["pid"] == child.pid)
+            and (
+                child is None
+                or process_control.is_same_or_descendant(server["pid"], child.pid)
+            )
         ):
             if matches_health(probe(client, server, path.parent), server, expected_version, expected_build):
                 return server["pid"]
@@ -548,25 +662,20 @@ def start_replacement(client, path, old, state, timeout, **expected):
         offset = os.fstat(log.fileno()).st_size
         child = subprocess.Popen(
             old["argv"], cwd=old["cwd"], stdin=subprocess.DEVNULL, stdout=log,
-            stderr=log, start_new_session=True, close_fds=True,
+            stderr=log, close_fds=True,
             env={**os.environ, **old["update_env"]} if "update_env" in old else None,
+            **process_control.subprocess_isolation_kwargs(detached=True),
         )
     try:
         update(path, state, "verifying", new_pid=child.pid)
         return replacement(client, path, old, timeout, child, **expected)
     except (OSError, ValueError, KeyError, RestartError):
         if child.poll() is None:
-            try:
-                os.killpg(child.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            process_control.terminate_process_tree(child.pid, force=False)
             try:
                 child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                process_control.terminate_process_tree(child.pid, force=True)
                 child.wait()
         state["log_file"] = old["log_file"]
         state["log_tail"] = startup_diagnostics(old["log_file"], offset, path.parent)
@@ -601,8 +710,11 @@ def stop_standalone(path, old, state, options):
         pidfd = open_pidfd(old["pid"])
         if pidfd is not None:
             stack.callback(os.close, pidfd)
-        if options["force_kill"] and (pidfd is None or not hasattr(signal, "pidfd_send_signal")):
+        if options["force_kill"] and not process_control.IS_WINDOWS and (
+            pidfd is None or not hasattr(signal, "pidfd_send_signal")
+        ):
             raise RestartError("--force-kill requires Linux pidfd support")
+        identity = None
         if pidfd is not None:
             def exited():
                 return bool(select.select([pidfd], [], [], 0)[0])
@@ -619,7 +731,11 @@ def stop_standalone(path, old, state, options):
         if not wait_stopped(old, exited, timeout):
             if not options["force_kill"] or exited():
                 raise RestartError("old server or listening port did not stop before the deadline")
-            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            if process_control.IS_WINDOWS:
+                if identity is None or not process_control.force_kill_verified_pid(old["pid"], identity):
+                    raise RestartError("could not force-terminate verified old server process")
+            else:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
             if not wait_stopped(old, exited, timeout):
                 raise RestartError("old server or listening port did not release after SIGKILL")
 
@@ -771,6 +887,8 @@ def reconcile_status(path):
     except BlockingIOError:
         return
     try:
+        if _handoff_active(path):
+            return
         drain = events.drain_info()
         if drain is not None and drain["reason"] == "restart":
             events.publish("restart_watchdog_recovered")
@@ -895,6 +1013,8 @@ def main():
     restart.add_argument("--force", action="store_true", help="skip waiting for idle")
     restart.add_argument("--force-kill", action="store_true", help="allow SIGKILL after a stop timeout")
     commands.add_parser("status")
+    if process_control.IS_WINDOWS:
+        commands.add_parser("service-stop", help="request a graceful WinSW service shutdown")
     doctor_cmd = commands.add_parser("doctor", help="run read-only system diagnostics")
     output = doctor_cmd.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", dest="as_json")
@@ -920,11 +1040,25 @@ def main():
     trigger.add_argument('--dedup-key')
     trigger.add_argument('--json', action='store_true', dest='as_json', help='read a JSON object from stdin')
     if sys.argv[1:2] == ["_helper"]:
-        fd, options = sys.argv[2:]
+        fd_arg, options = sys.argv[2:]
+        rt = runtime.runtime_dir(runtime.agent_home())
+        if fd_arg == "reacquire":
+            deadline = time.monotonic() + CONTROL_LOCK_TIMEOUT
+            while True:
+                try:
+                    lock_fd = runtime.lock_file(rt / "restart.lock")
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        return 1
+                    time.sleep(0.02)
+            (rt / "restart.handoff.json").unlink(missing_ok=True)
+        else:
+            lock_fd = int(fd_arg)
         try:
-            return worker(runtime.runtime_dir(runtime.agent_home()), json.loads(options))
+            return worker(rt, json.loads(options))
         finally:
-            os.close(int(fd))
+            os.close(lock_fd)
 
     args = parser.parse_args()
     try:
@@ -941,6 +1075,8 @@ def main():
         if args.command == "status":
             reconcile_status(path)
             result = runtime.read_json(status_file)
+        elif args.command == "service-stop":
+            result = _request_service_stop(path)
         elif args.command == "cancel":
             server = runtime.read_json(path / "server.json")
             result = request(server, {

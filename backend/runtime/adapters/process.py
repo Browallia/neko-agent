@@ -15,6 +15,7 @@ from inspect import isawaitable
 from pathlib import Path
 from typing import Any, TypeVar
 
+from backend.core import process_control
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeIdleTimeout
 
 # Image inputs can be echoed as Base64 in a single JSONL event. Leave room
@@ -54,16 +55,44 @@ _SAFE_ENV_KEYS = {
     "http_proxy",
     "https_proxy",
     "no_proxy",
+    # Windows runtime essentials (never secrets)
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "COMPUTERNAME",
 }
+_SAFE_ENV_KEYS_UPPER = {k.upper() for k in _SAFE_ENV_KEYS}
 
 
 def cli_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Return a sanitized child environment that never leaks host secrets."""
-    env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}
+    if process_control.IS_WINDOWS:
+        env = {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV_KEYS_UPPER}
+        path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+    else:
+        env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}
+        path_key = "PATH"
     local_bin = str(Path.home() / ".local" / "bin")
-    path = env.get("PATH", "")
-    if local_bin not in path.split(":"):
-        env["PATH"] = f"{local_bin}:{path}" if path else local_bin
+    path = env.get(path_key, "")
+    if local_bin not in path.split(os.pathsep):
+        env[path_key] = f"{local_bin}{os.pathsep}{path}" if path else local_bin
+    if path_key != "PATH":
+        env["PATH"] = env.pop(path_key)
     env.setdefault("NO_COLOR", "1")
     if extra:
         env.update(extra)
@@ -105,10 +134,32 @@ async def wait_or_cancel(operation: Awaitable[T], cancel_event: asyncio.Event | 
 async def terminate_process_group(
     proc: asyncio.subprocess.Process, *, grace: float = 0.8
 ) -> None:
-    """Reclaim a child process and its entire process group without leaving zombies."""
+    """Reclaim a child process and its entire process group/Job Object without leaving zombies."""
+    job: process_control.ProcessJob | None = getattr(proc, "_neko_job", None)
     if proc.stdin is not None:
         with suppress(OSError, RuntimeError):
             proc.stdin.close()
+    if process_control.IS_WINDOWS:
+        try:
+            if job and job.contains(proc.pid) and proc.returncode is None and grace > 0:
+                # Let a cooperative child exit on stdin EOF first.
+                with suppress(TimeoutError, OSError):
+                    await asyncio.wait_for(proc.wait(), timeout=min(grace, 0.8))
+        finally:
+            try:
+                # The leader may be gone while its descendants still own pipes.
+                process_control.terminate_process_tree(proc.pid, job=job, force=True)
+            finally:
+                if job is not None:
+                    job.close()
+                    proc._neko_job = None
+        with suppress(TimeoutError):
+            async with asyncio.timeout(1.5):
+                await _drain_process(proc)
+        # wait() can return immediately for a reaped leader even if a captured
+        # stderr writer is still held outside the Job.
+        proc._transport.close()
+        return
     if proc.returncode is None:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -130,6 +181,10 @@ async def terminate_process_group(
     # The leader may exit on TERM while a descendant ignores it.
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
+    await _drain_process(proc)
+
+
+async def _drain_process(proc: asyncio.subprocess.Process) -> None:
     for pipe in (proc.stdout, None if hasattr(proc, "stderr_tail") else proc.stderr):
         if pipe is not None:
             with suppress(OSError, RuntimeError):
@@ -152,16 +207,18 @@ async def managed_process(
     limit: int = STDOUT_LINE_LIMIT,
     pass_fds: tuple[int, ...] = (),
 ) -> AsyncIterator[asyncio.subprocess.Process]:
+    if pass_fds and process_control.IS_WINDOWS:
+        raise NotImplementedError("pass_fds is not supported on Windows")
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
         env=env,
-        start_new_session=True,
         stdin=asyncio.subprocess.PIPE,
         stdout=stdout,
         stderr=asyncio.subprocess.PIPE if capture_stderr else stderr,
         limit=limit,
-        pass_fds=pass_fds,
+        **process_control.subprocess_isolation_kwargs(suspended=True),
+        **({"pass_fds": pass_fds} if pass_fds else {}),
     ))
     try:
         proc = await asyncio.shield(spawn)
@@ -170,16 +227,19 @@ async def managed_process(
         await terminate_process_group(await spawn)
         raise
     stderr_task = None
-    if capture_stderr and proc.stderr is not None:
-        proc.stderr_tail = bytearray()
-
-        async def drain_stderr() -> None:
-            while chunk := await proc.stderr.read(4096):
-                proc.stderr_tail.extend(chunk)
-                del proc.stderr_tail[:-2048]
-
-        stderr_task = asyncio.create_task(drain_stderr(), context=Context())
     try:
+        if process_control.IS_WINDOWS:
+            proc._neko_job = process_control.ProcessJob()
+            proc._neko_job.start_suspended(proc.pid)
+        if capture_stderr and proc.stderr is not None:
+            proc.stderr_tail = bytearray()
+
+            async def drain_stderr() -> None:
+                while chunk := await proc.stderr.read(4096):
+                    proc.stderr_tail.extend(chunk)
+                    del proc.stderr_tail[:-2048]
+
+            stderr_task = asyncio.create_task(drain_stderr(), context=Context())
         yield proc
     finally:
         reap = asyncio.create_task(terminate_process_group(proc))
@@ -189,7 +249,12 @@ async def managed_process(
             await reap
             if stderr_task is not None:
                 stderr_task.cancel()
-                await asyncio.gather(stderr_task, return_exceptions=True)
+                drained = asyncio.gather(stderr_task, return_exceptions=True)
+                if process_control.IS_WINDOWS:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(drained, 0.25)
+                else:
+                    await drained
 
 
 def _stderr_suffix(proc: asyncio.subprocess.Process, workdir: str | None = None) -> str:

@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hmac
 import json
 import os
 import secrets
 import socket
-import stat
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -30,7 +27,7 @@ import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from backend.core import config, retrieval, telemetry
+from backend.core import config, file_lock, fs_security, retrieval, telemetry
 from backend.knowledge.router import SECRET
 from backend.runtime import app_task_tools
 from backend.runtime.tool_output import POLICIES, encode, format_tool_output
@@ -139,36 +136,33 @@ def codex_app_mcp_args(
 
 
 def write_safety_secret_file(path: Path, secret: str) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd, tmp_path = fs_security.create_private_temp_file(path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)
             f.write(secret)
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp_path, path)
+    finally:
+        fs_security.unlink_force(tmp_path)
 
 
 def _read_secure_file(path: str | Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) != 0o600):
-            raise PermissionError("Invalid private MCP file")
-        return handle.read()
+    target = Path(path)
+    fd = fs_security.open_regular_nofollow(target, os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        fs_security.verify_private_path(target, info=info, fd=fd, secret=True, is_dir=False)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from None
+    finally:
+        os.close(fd)
 
 
 def write_private_atomic(path: Path, data: bytes) -> None:
-    fd, name = tempfile.mkstemp(dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    fs_security.atomic_write_bytes(path, data, private=True)
 
 
 def _safety_secret() -> str:
@@ -754,8 +748,7 @@ class ReloadingContext:
         if not lock_path:
             yield
             return
-        with open(lock_path, "rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
+        with open(lock_path, "rb") as lock, file_lock.locked_fd(lock.fileno(), shared=True):
             yield
 
     def call(self, state, name, arguments, *, request_id):
@@ -782,13 +775,25 @@ _http_turn = ContextVar("resident_mcp_http_turn", default=None)
 _INACTIVE_TURN = {"ok": False, "error": "当前没有运行中的主会话轮次"}
 
 
-async def _serve_resident_http(server, reloader, fd):
-    """Serve only the current native thread on a private inherited loopback listener."""
+async def _serve_resident_http(server, reloader, fd: int | None):
+    """Serve only the current native thread on a private loopback listener."""
+    import contextlib
+    import threading
+
     import uvicorn
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from starlette.responses import Response
 
-    with socket.socket(fileno=fd) as listener:
+    if fd is None:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(64)
+        sys.stdout.write(json.dumps({"port": listener.getsockname()[1]}) + "\n")
+        sys.stdout.flush()
+    else:
+        listener = socket.socket(fileno=fd)
+
+    with listener:
         host = f"127.0.0.1:{listener.getsockname()[1]}".encode()
         manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
         post_only = os.getenv("NEKO_APP_HTTP_POST_ONLY") == "1"
@@ -824,18 +829,32 @@ async def _serve_resident_http(server, reloader, fd):
         ))
         loop = asyncio.get_running_loop()
         # The parent never writes: EOF means it exited, even on SIGKILL.
-        stdin_fd = sys.stdin.fileno()
+        if fs_security.IS_WINDOWS:
+            def _watch_stdin_eof() -> None:
+                try:
+                    while sys.stdin.buffer.read(1):
+                        pass
+                except OSError:
+                    pass
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(setattr, server, "should_exit", True)
 
-        def parent_exited():
-            loop.remove_reader(stdin_fd)
-            server.should_exit = True
-
-        loop.add_reader(stdin_fd, parent_exited)
-        try:
+            threading.Thread(target=_watch_stdin_eof, daemon=True).start()
             async with manager.run():
                 await server.serve(sockets=[listener])
-        finally:
-            loop.remove_reader(stdin_fd)
+        else:
+            stdin_fd = sys.stdin.fileno()
+
+            def parent_exited():
+                loop.remove_reader(stdin_fd)
+                server.should_exit = True
+
+            loop.add_reader(stdin_fd, parent_exited)
+            try:
+                async with manager.run():
+                    await server.serve(sockets=[listener])
+            finally:
+                loop.remove_reader(stdin_fd)
 
 
 async def main() -> None:
@@ -904,7 +923,8 @@ async def main() -> None:
         return _mcp_result(target, result, policy=policy)
 
     if listener_fd is not None and reloader is not None:
-        await _serve_resident_http(server, reloader, int(listener_fd))
+        fd_val = None if listener_fd == "self-bind" else int(listener_fd)
+        await _serve_resident_http(server, reloader, fd_val)
     else:
         async with stdio_server() as (read, write):
             await server.run(read, write, server.create_initialization_options())
