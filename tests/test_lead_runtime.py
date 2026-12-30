@@ -582,8 +582,15 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
             turn = user_turn(port._owners, f"{PROJECT_PLUGIN}/{pid}", uuid4(),
                             asyncio.Event(), memory_trust_home)
             names = {t.name for t in app_mcp.list_mcp_tools({"session_tools": turn.schemas})}
-            history = {"read_codex_session", "link_codex_session"} if "link_codex_session" in turn.schemas else set()
-            assert names == {*TASK_TOOLS, *PROJECT_TOOLS, *history}
+            declared = {t["name"]: t for t in package.manifest["tools"]}
+            expected = {*TASK_TOOLS, *PROJECT_TOOLS}
+            if "link_codex_session" in declared:
+                expected.update(("read_codex_session", "link_codex_session"))
+            if "follow_git_task" in declared:
+                assert declared["follow_git_task"]["risk_level"] == "L1"
+                assert declared["follow_git"]["risk_level"] == "L0"
+                expected.add("follow_git_task")
+            assert names == expected
             assert not (await turn.invoke("inspect_project", {"project_id": "other"}, "1"))["ok"]
             assert not (await turn.invoke("create_project", {}, "2"))["ok"]
             inspected = await turn.invoke("inspect_project", {}, "3")
