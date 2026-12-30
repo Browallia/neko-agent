@@ -612,13 +612,16 @@ def test_version_api_requires_explicit_update_authority(monkeypatch, tmp_path):
 @pytest.fixture
 def paired_restart_api(monkeypatch, tmp_path):
     from backend.api import updates
+    from backend.core.devices import Devices
 
     state = web.app.state
+    devices = Devices()
     path = runtime.runtime_dir(tmp_path)
     monkeypatch.setattr(web.config, "ROOT", tmp_path)
     monkeypatch.setattr(web.config, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(web, "TOKEN", "test-host-token")
-    monkeypatch.setattr(state.devices, "authenticate",
+    monkeypatch.setitem(state._state, "devices", devices)
+    monkeypatch.setattr(devices, "authenticate",
                         lambda token, **_: "dev_test" if token == "test-paired-token" else None)
     monkeypatch.setenv("NEKO_UPDATE_READONLY", "0")
     monkeypatch.delenv("NEKO_PAIRED_DEVICE_RESTART", raising=False)
@@ -802,6 +805,10 @@ def wait_for(predicate, timeout=10):
 def test_manual_recovery_after_candidate_crash(tmp_path, monkeypatch, mode):
     home = tmp_path / "data"
     path = runtime.runtime_dir(home)
+    # Keep the deliberately missing socket within sockaddr_un's size limit
+    # even under a deeply nested checkout or an xdist worker's temp root.
+    monkeypatch.chdir(tmp_path)
+    missing_socket = os.path.relpath(path / "missing.sock", tmp_path)
     root = tmp_path / "checkout"
     dist = root / "frontend/dist"
     dist.mkdir(parents=True)
@@ -839,12 +846,12 @@ home = Path(sys.argv[1])
 path = runtime.runtime_dir(home)
 fd = runtime.lock_file(path / "server.lock")
 try:
-    launch = {"control_socket": os.path.relpath(path / "missing.sock"), "managed_by": sys.argv[2]}
+    launch = {"control_socket": sys.argv[3], "managed_by": sys.argv[2]}
     with runtime.registration(home, launch, "candidate"):
         signal.pause()
 finally:
     os.close(fd)
-""", str(home), mode], cwd=PROJECT_ROOT)
+""", str(home), mode, missing_socket], cwd=PROJECT_ROOT)
     try:
         record = wait_for(lambda: updater.active_server(path))
         assert record["pid"] == child.pid

@@ -809,30 +809,29 @@ async def _serve_resident_http(server, reloader, fd: int | None):
         post_only = os.getenv("NEKO_APP_HTTP_POST_ONLY") == "1"
 
         async def app(scope, receive, send):
-            with reloader.borrow():
-                raw_headers = scope.get("headers", ())
-                headers = dict(raw_headers)
-                ambiguous = any(sum(key == name for key, _ in raw_headers) != 1
-                                for name in (b"host", b"authorization"))
-                active = reloader.active() if reloader else None
-                token = active.ctx.get("transport_token", "") if active else ""
-                if (ambiguous or scope.get("path") != "/mcp" or headers.get(b"host") != host
-                        or b"origin" in headers or not token or not hmac.compare_digest(
-                            headers.get(b"authorization", b""), b"Bearer " + token.encode())):
-                    await Response(status_code=403)(scope, receive, send)
-                    return
-                # MCP allows a stateless server to decline the optional SSE
-                # subscription. It must not indefinitely hold the turn fence.
-                if post_only and scope.get("method") != "POST":
-                    await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
-                    return
-                # Freeze authority at HTTP entry. A delayed MCP request admitted
-                # just before unlink must not borrow the next turn's context.
-                grant = _http_turn.set(active)
-                try:
-                    await manager.handle_request(scope, receive, send)
-                finally:
-                    _http_turn.reset(grant)
+            raw_headers = scope.get("headers", ())
+            headers = dict(raw_headers)
+            ambiguous = any(sum(key == name for key, _ in raw_headers) != 1
+                            for name in (b"host", b"authorization"))
+            active = reloader.active()
+            token = active.ctx.get("transport_token", "") if active else ""
+            if (ambiguous or scope.get("path") != "/mcp" or headers.get(b"host") != host
+                    or b"origin" in headers or not token or not hmac.compare_digest(
+                        headers.get(b"authorization", b""), b"Bearer " + token.encode())):
+                await Response(status_code=403)(scope, receive, send)
+                return
+            # MCP allows a stateless server to decline the optional SSE subscription.
+            if post_only and scope.get("method") != "POST":
+                await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
+                return
+            # Pin the grant at admission so delayed requests cannot acquire a new
+            # turn's authority. Fence actual tool execution, not HTTP response
+            # cleanup: the CLI may finish a turn as soon as it reads the response.
+            grant = _http_turn.set(active)
+            try:
+                await manager.handle_request(scope, receive, send)
+            finally:
+                _http_turn.reset(grant)
 
         server = uvicorn.Server(uvicorn.Config(
             app, lifespan="off", ws="none", log_level="warning", access_log=False,
@@ -912,10 +911,10 @@ async def main() -> None:
         window = active.get("context_window", 128_000)
         if (web is not None and not active.get("memory_delivery_retry")
                 and name in web_names and name not in (active.get("blocked_tools") or ())):
-            # Stdio web calls bypass reloader.call(). Do not block the MCP loop
+            # Web calls bypass reloader.call(). Do not block the MCP loop
             # behind a writer that may itself be waiting for another web call.
             with ExitStack() as fence:
-                if reloader and listener_fd is None:
+                if reloader:
                     try:
                         fence.enter_context(reloader.borrow(blocking=False))
                     except OSError:

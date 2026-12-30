@@ -31,6 +31,8 @@ from backend.agent.harness import (
     context_delta,
     context_hash,
 )
+from backend.agent.mcp_audit import drain_events as _drain_mcp_events
+from backend.agent.mcp_audit import watermark as _mcp_audit_watermark
 from backend.agent.native_context import _cold_stats_header, _wrap_turn_context
 from backend.agent.reply_sanitizer import sanitize_reply
 from backend.core import config, media, storage, telemetry
@@ -845,38 +847,6 @@ def _write_mcp_context(mcp_turn_ctx: dict[str, Any]) -> tuple[Path, Path]:
     return ctx_path, events_path
 
 
-def _drain_mcp_events(events_path: Path | None, offset: int) -> tuple[list[dict[str, Any]], int]:
-    if events_path is None or not events_path.is_file():
-        return [], offset
-    from backend.agent.delivery import saved_card
-
-    out: list[dict[str, Any]] = []
-    try:
-        with open(events_path, encoding="utf-8") as fh:
-            fh.seek(offset)
-            while (line := fh.readline()).endswith("\n"):
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict):
-                        if mid := item.get("delivery_mid"):
-                            saved, body = saved_card(mid, wait_for_commit=True)
-                            card = item.get("decision") or {}
-                            verified = saved.get("card_id") == card.get("card_id") if saved else (
-                                not card and body == item.get("body")
-                            )
-                            if not verified:
-                                offset = fh.tell()
-                                continue
-                            item["decision"] = saved
-                        out.append(item)
-                except json.JSONDecodeError:
-                    pass
-                offset = fh.tell()
-    except (OSError, sqlite3.Error, UnicodeError):
-        pass
-    return out, offset
-
-
 def stream(
     provider: str,
     model: str,
@@ -1308,7 +1278,7 @@ def stream(
                             ref_context.injected_wiki.update(wiki_ids)
                             reported_refs = ref_payloads[0]
                     # A retry can change the session key before queued events are consumed.
-                    yield evt, session_key, next_cb_revs, context_snapshots
+                    yield evt, session_key, next_cb_revs, context_snapshots, _mcp_audit_watermark(events_path)
 
         return _gen()
 
@@ -1376,11 +1346,11 @@ def stream(
         elif provider == "claude" and allow_tools and (claude_resident.enabled() or claude_resident.has_slot()):
             loop = claude_resident.main_loop()
         runtime_events = run_async_stream(factory, event_loop=loop) if loop else run_async_stream(factory)
-        for evt, event_session_key, event_cb_revs, snapshots in runtime_events:
+        for evt, event_session_key, event_cb_revs, snapshots, audit_watermark in runtime_events:
             if cancel_token is not None and cancel_token.is_cancelled:
                 return
             if use_app_mcp and events_path is not None:
-                mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset)
+                mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset, through=audit_watermark)
                 for item in mcp_evts:
                     mcp_tool_count += 1
                     explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body

@@ -561,6 +561,14 @@ def test_c1_dynamic_step_drives_main_chat_boundary_and_audit(
 
     monkeypatch.setattr(runtime, "stream", capture)
     monkeypatch.setattr(cli_chat, "get_adapter", lambda _: runtime)
+    bridge = cli_chat.run_async_stream
+
+    def delayed_consumer(*args, **kwargs):
+        # The producer can finish the tool before chat reads its first queued
+        # progress event. Audit must still follow the tool-start event.
+        return iter(list(bridge(*args, **kwargs)))
+
+    monkeypatch.setattr(cli_chat, "run_async_stream", delayed_consumer)
     out = list(cli_chat.stream(
         "codex", "default", [{"role": "user", "content": "查任务"}], [],
         mcp_turn_ctx={"turn": {"id": mid}}, web_settings=WebSearchConfig(mode="off"),
