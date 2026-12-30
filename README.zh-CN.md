@@ -74,7 +74,7 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 
 ### 多模型协作
 
-- **主流模型生态无感接入**：自动发现本机已登录的 Codex、Claude Code CLI，原生兼容可接入 Gemini 的 AGY CLI；支持 DeepSeek（含可选 DSH）、OpenAI 兼容接口与本机 Ollama，并可通过 `runtime_provider` 插件扩展自定义模型或网关。
+- **主流模型生态无感接入**：自动发现本机已登录的 Codex、Claude Code CLI，原生支持 GitHub Copilot CLI（ACP v1）与可接入 Gemini 的 AGY CLI；支持 DeepSeek（含可选 DSH）、OpenAI 兼容接口与本机 Ollama，并可通过 `runtime_provider` 插件扩展自定义模型或网关。
 - **按任务分工协作**：同一话题或后台流水线的子任务可按个人偏好编排，为方案设计、代码实现、分析调研与独立只读评审分别匹配不同模型与不同推理强度，兼顾效果、响应速度与额度开销；本机 Ollama 向量模型还可用于本地语义检索。
 
 ### 执行权限、联网与用量
@@ -87,7 +87,7 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 
 - **本机免密与外网强鉴权**：默认监听 `0.0.0.0:8000`，首次启动自动在 `$AGENT_HOME/token` 生成 `0600` 权限的 32 字节强主令牌——本机回环浏览器直接免密打开，局域网与外部访问强制令牌鉴权。
 - **扫码配对与 PWA**：前台终端启动自动打印一次性二维码，也可通过网页「设备与连接」或 `.venv/bin/python -m backend.ops.server_ctl pair` 生成二维码与 8 位一次性配对码，供移动端扫码接入并安装为桌面 PWA。
-- **跨网协作**：搭配官方「远程连接（跨网访问）」插件或配置 `NEKO_PUBLIC_URL` 的自有 HTTPS 反向代理，离开桌面后仍可在手机端阅读晨报、查看后台流水线进展并响应交互确认卡。
+- **跨网协作**：搭配官方「远程连接（跨网访问）」插件（macOS / Linux）或配置 `NEKO_PUBLIC_URL` 的自有 HTTPS 反向代理，离开桌面后仍可在手机端阅读晨报、查看后台流水线进展并响应交互确认卡。
 
 ---
 
@@ -101,7 +101,7 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 | --- | --- | --- |
 | **自定义主题** | 无需后台代码的纯外观扩展，支持配色、质感预设与本地图片自定义 | [neko-plugin-custom-theme](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-theme) |
 | **苹果健康** | 同步 Apple Health 睡眠、心率与运动数据，生成健康早报与周趋势回顾 | [neko-plugin-apple-health](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-apple-health) |
-| **远程连接（跨网访问）** | **高危**：通过 HTTPS 公开本机服务，公网访问需手动确认启动 | [neko-plugin-tunnel](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel) |
+| **远程连接（跨网访问）** | **高危**（仅支持 macOS / Linux）：通过 HTTPS 公开本机服务，公网访问需手动确认启动 | [neko-plugin-tunnel](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel) |
 | **Bark 推送** | 将重要提醒、待办与任务完成通知推送至已配对的 iOS Bark 客户端 | [neko-plugin-bark](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-bark) |
 | **研发项目与桌面伴侣** | 受信同源工作台（`trusted_esm`），可选宿主任务会话；桌面扩展与旧执行器默认关闭 | [neko-plugin-dev-projects](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-dev-projects) |
 | **接入自定义 AI 模型** | 通过 `runtime_provider` 接入 OpenAI / Anthropic 兼容服务、本地模型网关或独立 Codex 配置 | [neko-plugin-custom-providers](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-providers) |
@@ -167,7 +167,7 @@ python -m venv .venv
 
 `-Manager nssm` 和 `scripts\install.ps1 -Service nssm` 仅预览命令。同样须用 `-ServiceUser` 指定非 SYSTEM 账户，将源码或安装目录的写权限限制为该账户和管理员，并在本机替换密码占位符。仅在成功设置 `ObjectName` 后启动服务。
 
-### 方式 1：Release 一键安装（推荐，无需 Node.js）
+### 方式 1：Release 一键安装（Linux / macOS，推荐，无需 Node.js）
 
 需要 Python `3.11+`（含带 `pip` 的 `venv`，或已安装 `virtualenv`）、Bash 与 `curl`：
 
@@ -179,7 +179,7 @@ bash install.sh
 
 默认安装至 `${XDG_DATA_HOME:-$HOME/.local/share}/neko-agent`（持久化数据存放在安装目录的 `data/`），按脚本末尾提示运行 `current/start.sh` 即可启动。常用参数：`--version <Release 标签>`、`--install-dir <目录>`、`--dry-run`、`--archive <Release 压缩包路径>`、`--service systemd|launchd|runit`。
 
-### 方式 2：源码启动
+### 方式 2：源码启动（Linux / macOS）
 
 需要 Python `3.11+`、Node.js `22.12+`（含 `npm`，建议使用 LTS）与 Git：
 
@@ -221,6 +221,7 @@ cp .env.example .env
 ### 接入模型
 
 - **本机 CLI**：已登录 `codex` 或 `claude` CLI 时，Neko 启动时自动检测并加入模型选择器。
+- **GitHub Copilot CLI**：安装 `@github/copilot`（或在 `[runtimes.copilot]` 中配置 `bin`）即可通过原生 ACP v1（`copilot --acp`）接入。Neko 使用独立的 `COPILOT_HOME`（默认 `$AGENT_HOME/native/copilot`，不导入本机 `~/.copilot` 凭据）；可在「模型与额度」中通过本机浏览器或设备码登录，无人值守服务可配置 `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`。详见 [运行时模型插件指南](docs/runtime-providers.md#native-github-copilot-cli-acp-v1)。
 - **DeepSeek / OpenAI 兼容接口**：启动后在「模型与额度」中图形化验证并绑定密钥（保存于项目外的 `$AGENT_HOME/secrets.json`），或在 `.env` 中配置 `FAST_PROVIDER=deepseek` 与 `DEEPSEEK_API_KEY`。
 - **本机 Ollama**：启动本地 Ollama 并配置 `OLLAMA_FAST_MODEL`；额外设置 `OLLAMA_EMBED_MODEL=bge-m3` 可开启本地语义检索。
 - **更多模型**：可通过 OpenAI 兼容网关或基于 `runtime_provider` 机制的插件接入；官方「接入自定义 AI 模型」插件可配置兼容服务与自定义执行器。
@@ -234,7 +235,7 @@ cp .env.example .env
 
 ### 远程与移动端访问
 
-Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密直开）。在局域网、VPN 或配置 `NEKO_PUBLIC_URL` 的反代／隧道环境下，可通过前台启动二维码、网页「设备与连接」或命令行 `.venv/bin/python -m backend.ops.server_ctl pair` 生成二维码与一次性配对码供移动端扫码访问，详细配置见 [部署与运维进阶指南](docs/deployment-and-ops.md)。
+Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密直开）。在局域网、VPN、自有 HTTPS 反代（`NEKO_PUBLIC_URL`）或隧道插件（macOS / Linux）环境下，可通过前台启动二维码、网页「设备与连接」或命令行 `.venv/bin/python -m backend.ops.server_ctl pair` 生成二维码与一次性配对码供移动端扫码访问，详细配置见 [部署与运维进阶指南](docs/deployment-and-ops.md)。
 
 ---
 
@@ -247,6 +248,7 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 | Release（`current/start.sh`） | 更新器切换 Release 槽位，持久化数据留在槽位之外，支持回滚。 |
 | Git 源码（`./start.sh`） | 跟踪上游且工作区干净时，可快进至目标 Release 标签。若源码已到目标提交而进程仍为旧版，可重新准备产物和依赖后原地切换（此时无旧源码可供自动回滚）。 |
 | 托管服务与容器 | `systemd` 默认在网页仅允许检查，请在服务外部终端执行更新；容器镜像等外部管理的安装应通过原部署方式升级。 |
+| Windows（`.\start.ps1` / `.\current\start.ps1`） | 仅支持手工升级，仍可检查版本与平滑重启（步骤见上方 Windows 说明）。 |
 
 网页发起更新需从允许本机免密访问的回环地址直连，或使用主令牌；普通配对设备令牌无权操作。也可在当前安装目录执行 CLI 命令：
 
@@ -285,7 +287,8 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 
 ```text
 .
-├── start.sh                    # 推荐启动入口（自动拉起 server_runner，按需构建前端）
+├── start.sh                    # Linux/macOS 推荐启动入口（自动拉起 server_runner，按需构建前端）
+├── start.ps1                   # Windows 启动入口（PowerShell 5.1+，拉起 server_runner）
 ├── requirements.txt            # Python 后端依赖
 ├── pyproject.toml              # 项目元数据、Ruff 与 Pytest 配置（Python 3.11+）
 ├── .env.example                # 环境变量配置模板

@@ -74,7 +74,7 @@ To keep main-chat latency low while preserving continuity across weeks and topic
 
 ### Multi-Model Collaboration
 
-- **Broad model ecosystem out of the box**: Automatically discovers locally logged-in Codex and Claude Code CLIs, natively supports Gemini via AGY CLI, and works with DeepSeek (including optional DSH), OpenAI-compatible endpoints, local Ollama, and custom `runtime_provider` plugins.
+- **Broad model ecosystem out of the box**: Automatically discovers locally logged-in Codex and Claude Code CLIs, natively integrates GitHub Copilot CLI (ACP v1) and Gemini via AGY CLI, and works with DeepSeek (including optional DSH), OpenAI-compatible endpoints, local Ollama, and custom `runtime_provider` plugins.
 - **Right model for each step**: Within a single topic or background pipeline, route architecture design, code implementation, research, and independent read-only review to different models and reasoning levels to balance quality, speed, and quota. Local Ollama embedding models can also power private semantic search.
 
 ### Scheduled Watches, Triggers & Anti-Spam Notifications
@@ -92,7 +92,7 @@ To keep main-chat latency low while preserving continuity across weeks and topic
 
 - **Zero-friction locally, strict auth externally**: Listens on `0.0.0.0:8000` by default and generates a `0600` 32-byte master token at `$AGENT_HOME/token` on first run—loopback browsers open directly without a password, while LAN and external traffic require token authentication.
 - **QR pairing & installable PWA**: Interactive terminal startup prints a one-time QR code; you can also generate QR codes and 8-digit one-time pairing codes from Settings → Devices & Connections or `.venv/bin/python -m backend.ops.server_ctl pair`, then install Neko on mobile as a full-screen PWA.
-- **Remote access**: Pair with the official Tunnel plugin or your own HTTPS reverse proxy (`NEKO_PUBLIC_URL`) to read morning briefings, track background pipelines, and respond to confirmation cards from your phone.
+- **Remote access**: Pair with the official Tunnel plugin (macOS / Linux) or your own HTTPS reverse proxy (`NEKO_PUBLIC_URL`) to read morning briefings, track background pipelines, and respond to confirmation cards from your phone.
 - **Quick search, voice notes & health check**: Press `Cmd/Ctrl + K` for global search and type `@` in the composer to cite results inline; on mobile, dictate voice notes into an editable draft before deciding whether to send; run the built-in one-click system health check from Settings whenever you want a quick diagnostic.
 
 ---
@@ -107,7 +107,7 @@ When an upgrade requests new privileges, the host disables the plugin and shows 
 | --- | --- | --- |
 | **Custom Theme** | Pure static appearance extension with color palettes, surface textures, and local wallpaper/avatar uploads | [neko-plugin-custom-theme](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-theme) |
 | **Apple Health** | Syncs Apple Health sleep, heart rate, and workout data for daily health briefings and weekly trends | [neko-plugin-apple-health](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-apple-health) |
-| **Remote Tunnel** | **High risk**: exposes Neko publicly over HTTPS. Starting public access requires manual confirmation | [neko-plugin-tunnel](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel) |
+| **Remote Tunnel** | **High risk** (macOS / Linux): exposes Neko publicly over HTTPS. Starting public access requires manual confirmation | [neko-plugin-tunnel](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel) |
 | **Bark Push** | Delivers important alerts, to-dos, and task completions to paired iOS Bark clients | [neko-plugin-bark](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-bark) |
 | **Dev Projects & Companion** | Trusted same-origin workbench (`trusted_esm`) with optional host-owned tasks. Desktop extension and legacy runner are off by default | [neko-plugin-dev-projects](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-dev-projects) |
 | **Custom AI Providers** | Connects OpenAI / Anthropic-compatible APIs, local model gateways, or isolated Codex profiles via `runtime_provider` | [neko-plugin-custom-providers](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-providers) |
@@ -173,7 +173,7 @@ Visit `http://127.0.0.1:8000`. Windows supports confined workspace file tools bu
 
 `-Manager nssm` and `scripts\install.ps1 -Service nssm` only preview commands. Supply the same non-System `-ServiceUser`, restrict checkout or installation write access to that account and Administrators, and replace the password placeholder locally. Do not start the service unless `ObjectName` was set successfully.
 
-### Option 1: One-Line Release Install (Recommended, No Node.js Required)
+### Option 1: One-Line Release Install (Linux / macOS, Recommended, No Node.js Required)
 
 Requires Python `3.11+` (`venv` with `pip`, or `virtualenv`), Bash, and `curl`:
 
@@ -185,7 +185,7 @@ bash install.sh
 
 Installs to `${XDG_DATA_HOME:-$HOME/.local/share}/neko-agent` by default (persistent data lives in `data/` inside the install directory). Follow the final prompt to start with `current/start.sh`. Common flags: `--version <release-tag>`, `--install-dir <dir>`, `--dry-run`, `--archive <release-tarball>`, `--service systemd|launchd|runit`.
 
-### Option 2: Run from Source
+### Option 2: Run from Source (Linux / macOS)
 
 Requires Python `3.11+`, Node.js `22.12+` (with `npm`, LTS recommended), and Git:
 
@@ -227,6 +227,7 @@ Please set up and start my self-hosted personal AI assistant Neko in the current
 ### Connecting Models
 
 - **Local CLIs**: If `codex` or `claude` CLI is already logged in, Neko detects it on startup and adds it to the model picker automatically.
+- **GitHub Copilot CLI**: Install `@github/copilot` (or set `bin` in `[runtimes.copilot]`) to connect via native ACP v1 (`copilot --acp`). Neko uses an isolated `COPILOT_HOME` (`$AGENT_HOME/native/copilot` by default, without importing `~/.copilot`); sign in from **Models & Quota** (local browser or device code) or supply `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` for unattended services. See the [Runtime Provider Guide](docs/runtime-providers.md#native-github-copilot-cli-acp-v1).
 - **DeepSeek / OpenAI-compatible APIs**: Verify and bind keys in the web UI under **Models & Quota** (stored outside the repo in `$AGENT_HOME/secrets.json`), or set `FAST_PROVIDER=deepseek` and `DEEPSEEK_API_KEY` in `.env`.
 - **Local Ollama**: Start Ollama locally and configure `OLLAMA_FAST_MODEL`; set `OLLAMA_EMBED_MODEL=bge-m3` to enable local semantic search.
 - **More providers**: Connect OpenAI-compatible gateways or `runtime_provider` plugins; the official **Custom AI Providers** plugin supports compatible APIs and custom runners.
@@ -240,7 +241,7 @@ Install a supported Node.js version (`^24.22.3` or `>=26.13.1`) and `@deepseek-a
 
 ### Remote & Mobile Access
 
-Neko listens on `0.0.0.0:8000` by default with an auto-generated master token (passwordless on localhost). Over LAN, VPN, a reverse proxy with `NEKO_PUBLIC_URL`, or the Tunnel plugin, use the startup QR code, **Devices & Connections** in the web UI, or `.venv/bin/python -m backend.ops.server_ctl pair` to generate a QR code and one-time pairing code for mobile access. See the [Deployment & Operations Guide](docs/deployment-and-ops.md) for details.
+Neko listens on `0.0.0.0:8000` by default with an auto-generated master token (passwordless on localhost). Over LAN, VPN, a reverse proxy with `NEKO_PUBLIC_URL`, or the Tunnel plugin (macOS / Linux), use the startup QR code, **Devices & Connections** in the web UI, or `.venv/bin/python -m backend.ops.server_ctl pair` to generate a QR code and one-time pairing code for mobile access. See the [Deployment & Operations Guide](docs/deployment-and-ops.md) for details.
 
 ---
 
@@ -253,6 +254,7 @@ Click the version number at the bottom of the sidebar or open **Models & Quota �
 | Release (`current/start.sh`) | Switches release slots while keeping persistent data outside the slot; supports rollback. |
 | Git source (`./start.sh`) | Fast-forwards to the target release tag when tracking upstream with a clean working tree. If source is already on the target commit while the process runs an older build, rebuilds artifacts/dependencies and switches in place (no prior source slot for automatic rollback). |
 | Managed services & containers | `systemd` defaults to read-only checks in the web UI—run updates from a terminal outside the service. Container images and externally managed deploys should upgrade through their normal deployment flow. |
+| Windows (`.\start.ps1` / `.\current\start.ps1`) | Manual upgrades only; version checks and graceful restart remain available (see the Windows section above). |
 
 Web-triggered updates require direct localhost access (when loopback passwordless mode is enabled) or the master token; paired device tokens cannot trigger updates. You can also run the CLI from your install directory:
 
@@ -291,7 +293,8 @@ Common settings are listed below. For the full parameter list and precedence rul
 
 ```text
 .
-├── start.sh                    # Recommended launcher (starts server_runner, builds frontend as needed)
+├── start.sh                    # Recommended launcher on Linux/macOS (starts server_runner, builds frontend as needed)
+├── start.ps1                   # Windows launcher (PowerShell 5.1+, starts server_runner)
 ├── requirements.txt            # Python backend dependencies
 ├── pyproject.toml              # Project metadata, Ruff & Pytest config (Python 3.11+)
 ├── .env.example                # Environment variable template
