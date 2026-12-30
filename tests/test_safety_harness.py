@@ -33,7 +33,9 @@ def safety_env(monkeypatch, tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     root = home / ".personal-agent"
-    root.mkdir(mode=0o700)
+    if not fs_security.IS_WINDOWS:
+        root.mkdir(mode=0o700)
+    # On Windows, storage.init() creates the root with a protected NTFS DACL.
     workspace = home / "workspace"
     workspace.mkdir()
 
