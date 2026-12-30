@@ -1,23 +1,38 @@
 .composer-perm-trigger,
 .composer-perm-option {
-  --perm-ink: var(--status-ok);
-  --perm-surface: var(--status-ok-surface);
+  --perm-icon-ink: color-mix(in srgb, var(--status-ok) 88%, var(--text-secondary));
 }
 :is(.composer-perm-trigger, .composer-perm-option)[data-mode="full_access"] {
-  --perm-ink: var(--status-warn);
-  --perm-surface: color-mix(in srgb, var(--status-warn) 14%, var(--bg-surface));
+  --perm-icon-ink: color-mix(in srgb, var(--graph-decision) 60%, var(--reserve));
+}
+.composer-perm-icon {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  color: var(--perm-icon-ink);
+}
+[data-mode="full_access"] > .composer-perm-icon::after {
+  content: "";
+  position: absolute;
+  top: -1.5px;
+  right: -2px;
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 1.8px var(--perm-icon-backdrop, var(--bg-surface));
 }
 .composer .tools > button.composer-perm-trigger {
-  color: var(--perm-ink);
-  background-color: var(--perm-surface);
+  color: var(--perm-icon-ink);
+  background-color: transparent;
   background-clip: padding-box;
   border-radius: var(--radius-md);
   -webkit-tap-highlight-color: transparent;
   flex: none;
 }
-.composer .tools > button.composer-perm-trigger:is(:hover:not(:disabled), [aria-expanded="true"]),
-.composer .tools > button.composer-perm-trigger[data-mode="full_access"] {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--perm-ink) 36%, transparent);
+.composer .tools > button.composer-perm-trigger:is(:hover:not(:disabled), [aria-expanded="true"]) {
+  --perm-icon-backdrop: var(--bg-hover);
+  background-color: var(--bg-hover);
 }
 .composer-perm-popover {
   position: absolute;
@@ -36,6 +51,14 @@
 }
 .composer-perm-popover h2 { margin: 0 0 10px; font-size: 15px; }
 .composer-perm-options { display: grid; gap: 6px; }
+.composer-perm-option {
+  --perm-ink: var(--status-ok);
+  --perm-surface: var(--status-ok-surface);
+}
+.composer-perm-option[data-mode="full_access"] {
+  --perm-ink: var(--status-warn);
+  --perm-surface: color-mix(in srgb, var(--status-warn) 14%, var(--bg-surface));
+}
 .composer-perm-popover .composer-perm-option {
   display: flex;
   align-items: flex-start;
@@ -52,11 +75,12 @@
   border-radius: var(--radius-md);
 }
 .composer-perm-popover .composer-perm-option:is([aria-pressed="true"], :hover:not(:disabled)) {
+  --perm-icon-backdrop: var(--perm-surface);
   background-color: var(--perm-surface);
   border-color: color-mix(in srgb, var(--perm-ink) 38%, var(--border-default));
 }
 .composer-perm-popover .composer-perm-option:disabled { opacity: 1; }
-.composer-perm-option > svg { flex: none; width: 18px; height: 18px; color: var(--perm-ink); }
+.composer-perm-option .composer-perm-icon > svg { width: 18px; height: 18px; }
 .composer-perm-copy { display: grid; flex: 1; gap: 2px; min-width: 0; font-size: 13px; line-height: 1.4; }
 .composer-perm-copy > span, .composer-perm-popover p { color: var(--text-secondary); font-size: 12px; line-height: 1.45; }
 .composer-perm-current { flex: none; color: var(--perm-ink); font-size: 11px; }

@@ -250,10 +250,10 @@ test("permission change sends just the selected mode and updates the shield only
   expect(path).toBe("settings");
   expect(request?.method).toBe("PUT");
   expect(JSON.parse(request?.body as string)).toEqual({ execution_permission_mode: "full_access" });
-  expect(button(el, "执行权限：标准权限")).toBeDefined();
+  expect(button(el, "执行权限：标准权限")?.querySelector(".lucide-shield-check")).toBeTruthy();
   await act(async () => finish(Response.json({ execution_permission_mode: "full_access" })));
   const trigger = button(el, "执行权限：全部权限")!;
-  expect(trigger.querySelector(".lucide-shield-alert")).not.toBeNull();
+  expect(trigger.querySelector(".lucide-shield")).not.toBeNull();
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
   expect(document.activeElement).toBe(trigger);
   expect(notify).toHaveBeenCalledExactlyOnceWith({ message: "已切换为全部权限，从下一条消息和新任务起生效。" });

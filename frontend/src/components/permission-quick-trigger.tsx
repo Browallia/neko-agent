@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent } from "react";
-import { Lock, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Lock, Shield, ShieldCheck } from "lucide-react";
 import { tr } from "../i18n/index.ts";
 import { permissionDescription, permissionLabel, type ExecutionPermissionMode } from "../lib/execution-permissions";
 import type { ComposerPermissions } from "../hooks/use-composer-permissions";
@@ -8,7 +8,9 @@ import "./permission-quick-trigger.css";
 const modes = ["standard", "full_access"] as const;
 
 function PermissionIcon({ mode }: { mode: ExecutionPermissionMode }) {
-  return mode === "full_access" ? <ShieldAlert aria-hidden="true" /> : <ShieldCheck aria-hidden="true" />;
+  return <span className="composer-perm-icon" aria-hidden="true">
+    {mode === "full_access" ? <Shield /> : <ShieldCheck />}
+  </span>;
 }
 
 // Keep the trigger a direct toolbar child and anchor the panel to the composer.
