@@ -55,6 +55,7 @@ from backend.runtime import (
     runners,
     step_summary,
     subtask_fallback,
+    subtask_progress,
     subtask_provenance,
     subtask_workspaces,
 )
@@ -948,22 +949,28 @@ def _attach_card_stats(db, items: list[dict[str, Any]]) -> None:
         return
     placeholders = ",".join("?" for _ in ids)
     rows = db.execute(
-        f"""SELECT subtask_id, attempt, kind, title, detail, files_json FROM subtask_steps
+        f"""SELECT id, subtask_id, attempt, kind, title, detail, files_json FROM subtask_steps
            WHERE subtask_id IN ({placeholders})""",
         tuple(ids),
     ).fetchall()
     attempt_map = {item["id"]: item.get("attempt", 1) for item in items}
     counts: dict[int, int] = {}
     files_map: dict[int, set[str]] = {}
+    latest: dict[int, tuple[int, str | None]] = {}
     for r in rows:
         tid = r["subtask_id"]
         if r["attempt"] != attempt_map.get(tid):
+            continue
+        if r["kind"] == subtask_progress.KIND:
+            if r["id"] > latest.get(tid, (0, None))[0]:
+                latest[tid] = (r["id"], r["title"])
             continue
         counts[tid] = counts.get(tid, 0) + 1
         for fp in _step_files(r):
             files_map.setdefault(tid, set()).add(fp)
     for item in items:
         tid = item["id"]
+        item["latest_milestone"] = safe_detail(latest.get(tid, (0, None))[1], item.get("workdir"))
         item["step_count"] = counts.get(tid, 0)
         item["files_count"] = len(files_map.get(tid, ()))
 
@@ -1663,7 +1670,7 @@ def execution(tid: TaskId):
             sd = dict(sr)
             kind = sd.get("kind") or "message"
             st = sd.get("step_status") or "done"
-            if sd["attempt"] == current_attempt:
+            if sd["attempt"] == current_attempt and kind != subtask_progress.KIND:
                 step_counts["total"] += 1
                 if kind == "command":
                     step_counts["command"] += 1
@@ -1705,7 +1712,7 @@ def execution(tid: TaskId):
             )
 
         # Lifecycle events and progress can share a timestamp down to the second.
-        task["steps"] = sorted(
+        ordered_steps = sorted(
             combined_steps,
             key=lambda x: (
                 x["attempt"],
@@ -1713,6 +1720,9 @@ def execution(tid: TaskId):
                 x["seq"],
             ),
         )
+
+        task.update(subtask_progress.projection(ordered_steps, current_attempt, task["started_at"]))
+        task["steps"] = [step for step in ordered_steps if step["kind"] != subtask_progress.KIND]
 
         # Conversation thread messages (synthesize read-only history for legacy subtasks)
         messages_out: list[dict[str, Any]] = []
@@ -1782,6 +1792,8 @@ def execution(tid: TaskId):
 def record_step(tid: int, attempt: int, step: dict[str, Any]):
     """Persist a structured step with in-place (subtask_id, attempt, item_id) Upsert & thinking coalescing."""
     kind = step.get("kind") or "message"
+    if kind == subtask_progress.KIND:
+        return subtask_progress.record(tid, attempt, step.get("detail"), stamp=now())
     status = step.get("status") or "running"
     title = (step.get("title") or step.get("detail") or "").strip()[:200]
     summary = (step.get("summary") or "").strip()[:160]
@@ -3935,7 +3947,7 @@ async def execute(task: dict):
         try:
             await on_activity()
             await asyncio.to_thread(record_step, tid, attempt, step)
-            if step.get("status") not in ("running", "pending") and step.get("kind") not in ("message", "watchdog"):
+            if step.get("status") not in ("running", "pending") and step.get("kind") not in ("message", "watchdog", subtask_progress.KIND):
                 if budget_guard.classify_billing_tier(task["target_provider"], task["target_model"]) == "cli_subscription":
                     def check_steps():
                         with database() as db:

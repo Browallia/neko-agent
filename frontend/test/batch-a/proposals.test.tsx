@@ -4,7 +4,7 @@ import { expect, test } from "vitest";
 import { ContinuationSources, ScheduledContinuation } from "../../src/chat/ContinuationSources";
 import { setLanguages } from "../../src/i18n/index.ts";
 import { DecisionList, useDecisionList } from "../../src/chat/DecisionList";
-import { PlanChain, aggregatePlans, drawerDeliveries, livePipelines } from "../../src/chat/PlanChain";
+import { PlanChain, aggregatePlans, drawerDeliveries, livePipelineCards, livePipelines } from "../../src/chat/PlanChain";
 import { OpenTask, PreviousConclusion } from "../../src/components/task-lineage";
 import type { Subtask } from "../../src/components/subtasks";
 import type { Turn } from "../../src/lib/chat-types";
@@ -100,6 +100,15 @@ test("fan-in joins plan and callback timelines without duplicating the outer del
   expect(drawerDeliveries(last, timelines.get(3)).map(node => node.id)).toEqual([1, 3, 4]);
 });
 
+
+test("live pipelines mount once at their anchor without moving independent tasks", () => {
+  const first = { id: 1, message_id: 41, pipeline_key: "shared", status: "done" } as Subtask;
+  const next = { id: 2, message_id: 42, pipeline_key: "shared", status: "running", dependency_mode: "pipeline" } as Subtask;
+  const independent = { id: 3, message_id: 41, status: "running" } as Subtask;
+  const cards = livePipelineCards([first, next, independent]);
+  expect(cards(41, [first, independent])).toEqual([independent]);
+  expect(cards(42, [next]).map(task => task.id).sort()).toEqual([1, 2]);
+});
 
 test("live stages distinguish requested and confirmed sessions and open the previous task", () => {
   const tasks = [3, 1, 2].map(id => ({ id, message_id: 42, pipeline_key: "chain:42", dependency_mode: "pipeline",

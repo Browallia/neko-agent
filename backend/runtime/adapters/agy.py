@@ -466,13 +466,25 @@ class AgyAdapter:
                         update = event.get("step_update")
                         if not isinstance(update, dict):
                             continue
+                        kind = update.get("step_type")
+                        if not isinstance(kind, str):
+                            kind = ""
+                        # AGY's unqualified agent_response can be the final reply. Only
+                        # a complete, explicitly public stage is eligible for a milestone.
+                        phase = update.get("phase") or kind.lower()
+                        if (
+                            turn.subtask_id is not None and not turn.auxiliary
+                            and kind.lower() in ("agent_response", "commentary", "intermediate")
+                            and phase in ("commentary", "intermediate")
+                        ):
+                            text = update.get("text") or update.get("summary")
+                            if isinstance(text, str) and update.get("status") in ("completed", "done", "success", "ok"):
+                                yield RuntimeEvent("progress", text, {"phase": phase})
+                            continue
                         delta = update.get("text_delta")
                         if isinstance(delta, str) and delta:
                             chunks.append(delta)
                             yield RuntimeEvent("live_delta", delta)
-                        kind = update.get("step_type")
-                        if not isinstance(kind, str):
-                            kind = ""
                         if kind and kind != "user_input":
                             item_payload = _agy_step_item(update)
                             tool_name = item_payload["name"]

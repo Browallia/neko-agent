@@ -1184,6 +1184,14 @@ class CodexAppServerAdapter:
                                     aphase,
                                     {"message_id": item_id},
                                 )
+                            # Persist only completed public updates, never partial deltas.
+                            if turn.subtask_id is not None and not turn.auxiliary and aphase in ("commentary", "intermediate"):
+                                segment = turn_by_id.get(item_id) if isinstance(item_id, str) else turn_current_seg
+                                text = item.get("text")
+                                if text is None and segment:
+                                    text = "".join(segment["chunks"])
+                                if isinstance(text, str) and text.strip():
+                                    yield RuntimeEvent("progress", text, {"phase": aphase})
                         else:
                             builtin_web = _builtin_web_item(item)
                             kind = "web" if builtin_web else _codex_step_kind(itype)

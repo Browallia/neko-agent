@@ -28,6 +28,7 @@ from backend.runtime import (
     copilot_catalog,
     dsh_catalog,
     mcp_tools,
+    subtask_progress,
     subtask_provenance,
     subtask_workspaces,
 )
@@ -429,6 +430,14 @@ def command_label(command):
     return ""
 
 
+async def _emit_progress(event, task, on_step, on_progress):
+    phase = event.meta.get("phase")
+    if phase is None:
+        await on_progress(event.value)
+    elif on_step is not None and (text := subtask_progress.milestone_text(phase, event.value, task.get("workdir"))):
+        await on_step({"kind": subtask_progress.KIND, "detail": text})
+
+
 async def _emit_step(
     step: dict[str, Any],
     on_step: StepCallback | None,
@@ -612,7 +621,7 @@ async def run_agy(
                 task, adapter, turn, search_settings, round_cancel, run=stream,
             ):
                 if event.kind == "progress" and isinstance(event.value, str):
-                    await on_progress(event.value)
+                    await _emit_progress(event, task, on_step, on_progress)
                 elif event.kind == "step" and isinstance(event.value, dict):
                     await _emit_step(event.value, on_step, on_progress)
                 elif event.kind == "live_delta" and isinstance(event.value, str):
@@ -863,7 +872,7 @@ async def run_codex(
                 if on_session is not None and isinstance(evt.value, str):
                     await on_session(evt.value)
             elif evt.kind == "progress" and isinstance(evt.value, str):
-                await on_progress(evt.value)
+                await _emit_progress(evt, task, on_step, on_progress)
             elif evt.kind == "step" and isinstance(evt.value, dict):
                 kind = str(evt.value.get("kind") or "").lower()
                 if kind not in ("thinking", "reasoning", "plan"):
@@ -1041,7 +1050,7 @@ async def run_claude(
                 if on_session is not None and isinstance(evt.value, str):
                     await on_session(evt.value)
             elif evt.kind == "progress" and isinstance(evt.value, str):
-                await on_progress(evt.value)
+                await _emit_progress(evt, task, on_step, on_progress)
             elif evt.kind == "step" and isinstance(evt.value, dict):
                 await _emit_step(evt.value, on_step, on_progress)
             elif evt.kind == "turn_boundary":
@@ -1372,7 +1381,7 @@ async def run_api_model(
                 async with aclosing(stream) as events:
                     async for event in events:
                         if event.kind == "progress" and isinstance(event.value, str):
-                            await on_progress(event.value)
+                            await _emit_progress(event, task, on_step, on_progress)
                         elif event.kind == "delta":
                             chunks.append(event.value)
                             if on_delta is not None and isinstance(event.value, str):

@@ -72,7 +72,7 @@ for (const width of [390, 1280]) for (const colorScheme of ["light", "dark"]) {
       const checkDone = async () => {
         await origin.locator(".scheduled-continuation").getByText("已完成", { exact: true }).waitFor();
         await origin.locator(".subtask-capsule.done").nth(1).waitFor();
-        assert.equal(await origin.locator(".subtask-report-footer").count(), 2);
+        assert.equal(await origin.getByRole("button", { name: "查看报告", exact: true }).count(), 2);
         assert.doesNotMatch(await origin.textContent(), /pending/);
         await receipt.getByRole("heading", { name: "评审结果" }).waitFor();
         await receipt.getByText("等待独立评审", { exact: true }).waitFor();
@@ -85,10 +85,11 @@ for (const width of [390, 1280]) for (const colorScheme of ["light", "dark"]) {
       await checkDone();
       await receipt.getByRole("button", { name: "查看子任务 #1001" }).click();
       const drawer = page.getByRole("dialog", { name: "后台任务执行记录" });
-      await drawer.getByText("#1001 独立核验", { exact: true }).waitFor();
-      await drawer.getByText("续接自 #999 原会话", { exact: true }).waitFor();
+      await drawer.getByRole("heading", { name: "独立核验", exact: true }).waitFor();
+      await drawer.getByText("子任务 #1001", { exact: true }).waitFor();
       await drawer.locator(".previous-conclusion summary").click();
       await drawer.getByText("原始评审结论", { exact: true }).waitFor();
+      await drawer.getByRole("button", { name: "查看原任务 #999", exact: true }).waitFor();
       await page.reload({ waitUntil: "domcontentloaded" });
       await checkDone();
       assert.deepEqual(errors, []);

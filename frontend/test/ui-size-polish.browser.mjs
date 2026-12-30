@@ -119,35 +119,24 @@ for (const [layout, width, height, mobile] of [["mobile-390", 390, 844, true], [
     const sheet = page.locator("dialog.execution");
     const stop = sheet.getByRole("button", { name: "停止子任务" });
     const stopBox = await size(stop, 32);
-    const status = await box(sheet.locator(".execution-status-pill"));
-    assert.ok(Math.abs(center(stopBox) - center(status)) < 1);
-    const follow = sheet.getByRole("button", { name: "暂停跟随" });
-    const fbox = await box(follow);
-    assert.equal(fbox.height, 32);
     const send = sheet.getByRole("button", { name: "发送给子任务" });
-    const sendBox = await size(send, 34);
-    const steer = sheet.getByRole("radio", { name: /立刻调整方向/ });
-    const steerBox = await box(steer);
-    assert.equal(steerBox.height, 32);
+    const sendBox = await size(send, 32);
+    const steer = sheet.getByRole("radio", { name: "立刻调整" });
     assert.ok(await stop.evaluate(el => getComputedStyle(el).borderTopWidth === "0px"));
     assert.ok(await sheet.evaluate(el => el.scrollWidth === el.clientWidth));
+    assert.ok(await sheet.evaluate(el => el.querySelector(".execution-title-wrap").getBoundingClientRect().bottom
+        <= el.querySelector(".execution-scroll").getBoundingClientRect().top));
     await shot("01-execution");
     if (mobile) {
-      for (const [loc, b] of [[stop, stopBox], [follow, fbox], [send, sendBox], [steer, steerBox]]) {
+      for (const [loc, b] of [[stop, stopBox], [send, sendBox]]) {
         await hits(loc, b.x + b.width / 2, center(b) - 21);
         await hits(loc, b.x + b.width / 2, center(b) + 21);
       }
       await hits(stop, stopBox.x - 5, center(stopBox));
       await hits(send, sendBox.x - 4, center(sendBox));
-      await page.touchscreen.tap(fbox.x + fbox.width / 2, center(fbox) - 21);
-    } else {
-      await page.keyboard.press("Tab");
-      assert.ok(await stop.evaluate(el => el.matches(":focus-visible")));
-      await follow.click();
     }
-    await sheet.getByRole("button", { name: "自动滚底" }).waitFor();
-    await steer.click();
-    assert.equal(await steer.getAttribute("aria-checked"), "true");
+    await steer.check();
+    assert.equal(await steer.isChecked(), true);
     await sheet.locator("textarea").fill("补充一条本地验证说明");
     const sent = page.waitForRequest("**/api/subtasks/373/messages");
     if (mobile) await page.touchscreen.tap(sendBox.x + sendBox.width + 4, center(sendBox));

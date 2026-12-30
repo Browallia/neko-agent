@@ -208,7 +208,7 @@ class RuntimeEvent:
       - "message_phase": late phase classification for meta["message_id"] (str)
       - "replace_text": authoritative final text replacing prior delta chunks
       - "live_delta": draft incremental preview chunk (does not alter final response)
-      - "progress": human-readable background step status (str)
+      - "progress": human-readable background status (str), optionally tagged with a public phase
       - "step": structured redacted step dict (item_id, kind, status, title, summary, output_preview, duration_ms)
       - "turn_boundary": marker when a live multi-turn subtask switches to the next user message
       - "tool_calls": list of OpenAI-format tool calls at round end

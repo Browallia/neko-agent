@@ -1,6 +1,6 @@
 import { DecisionList, useDecisionList } from "./chat/DecisionList";
 import { ContinuationSources, ScheduledContinuation } from "./chat/ContinuationSources";
-import { aggregatePlans, drawerDeliveries, livePipelines, PlanChain } from "./chat/PlanChain";
+import { aggregatePlans, drawerDeliveries, livePipelineCards, PlanChain } from "./chat/PlanChain";
 import { spaceLabel } from "./i18n/format.ts";
 import { SettingsSection, enabledText, revealSetting } from "./components/settings-section";
 import { SystemHealth, useSystemHealth } from "./components/system-health";
@@ -1158,7 +1158,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   });
 
   const tasks = useMemo(() => Object.values(queue.tasks), [queue.tasks]);
-  const runningPipelines = useMemo(() => livePipelines(tasks), [tasks]);
+  const cardsForTurn = useMemo(() => livePipelineCards(tasks), [tasks]);
   const pendingCount = tasks.filter(pending).length;
   const pendingTaskTurnIds = useMemo(() => {
     const ids = new Set<number>();
@@ -3470,7 +3470,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 const live = queue.tasks[row.id];
                 if (live?.owner === row.owner && live.attempt >= row.attempt) return live;
                 return row.execution_status ? { ...row, status: row.execution_status } : row;
-              })} renderTask={taskCard} />, taskMount.element)}
+              })} renderTask={taskCard} json={json} />, taskMount.element)}
             </>
           ) : wiki ? (
             <Suspense fallback={<p role="status">{tr("正在打开 Wiki…")}</p>}>
@@ -3599,28 +3599,29 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   const summarySources = t.continuation_meta?.subtasks;
                   const isSummary = Boolean(summarySources?.length);
                   const turnDecision = decisionForTurn(t, takeovers);
-                  const turnSubtasks: Subtask[] = [];
+                  const mountedSubtasks: Subtask[] = [];
                   const seenSub = new Set<number>();
                   for (const s of t.subtasks || []) {
                     const live = queue.tasks[s.id] || s;
                     if ((live.anchor_message_id || live.message_id) === t.id) {
-                      turnSubtasks.push(live);
+                      mountedSubtasks.push(live);
                       seenSub.add(live.id);
                     }
                   }
                   for (const s of Object.values(queue.tasks)) {
                     if (s.anchor_message_id === t.id && !seenSub.has(s.id)) {
-                      turnSubtasks.push(s);
+                      mountedSubtasks.push(s);
                       seenSub.add(s.id);
                     }
                   }
                   if (t.subtask_id && !seenSub.has(t.subtask_id)) {
                     const live = queue.tasks[t.subtask_id];
                     if (live && (live.anchor_message_id || live.message_id) === t.id) {
-                      turnSubtasks.push(live);
+                      mountedSubtasks.push(live);
                       seenSub.add(live.id);
                     }
                   }
+                  const turnSubtasks = cardsForTurn(t.id, mountedSubtasks);
                   const subtaskRefs = new Map(
                     (t.subtask_refs || [])
                       .filter(ref => (queue.tasks[ref.id]?.anchor_message_id || ref.anchor_message_id) !== t.id)
@@ -3697,7 +3698,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {toolsToShow.length > 0 && <ToolChips items={toolsToShow} openWiki={(id) => openWiki({ kind: "page", id })} />}
                           {isInlineOnlySubtask ? (
                             <>
-                              <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
+                              <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} json={json} />
                               {inlineReply && <ChatMarkdown text={inlineReply} reportPath={inlineReport} />}
                             </>
                           ) : (
@@ -3755,9 +3756,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               />
                             ))}
                           </PlanChain>}
-                          {!isSummary && runningPipelines.get(t.id)?.map(group => (
-                            <PlanChain key={group[0].pipeline_key} nodes={group} />
-                          ))}
                           {turnDecision && (
                             <DecisionList card={turnDecision} id={t.id} turns={turns} states={decisions.states}>
                             {submitting => <DecisionCard
@@ -3795,7 +3793,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             </div>
                           )}
                           {!isInlineOnlySubtask && turnSubtasks.length > 0 && (
-                            <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
+                            <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} json={json} />
                           )}
                           {!isSummary && !isCallback && t.report_path && (
                             <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}

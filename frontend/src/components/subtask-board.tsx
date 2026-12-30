@@ -1,14 +1,12 @@
-import { tr } from "../i18n/index.ts";
-import { ChevronDown, ListFilter, Workflow } from "lucide-react";
+import { getLocale, tr } from "../i18n/index.ts";
+import { ChevronDown, Workflow } from "lucide-react";
 import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
-import { boardGroupProgress, boardGroupView, boardStatusLabels, groupBoardTasks, matchesBoardFilter, type BoardFilter, type BoardGroup, type BoardStatus } from "../lib/subtask-board";
+import { boardGroupProgress, boardGroupView, groupBoardTasks, matchesBoardFilter, type BoardFilter, type BoardGroup } from "../lib/subtask-board";
 import { safeSnapshot } from "../lib/subtask-ui";
 import type { BoardRow, Subtask } from "./subtasks";
-import { taskRole } from "./task-lineage";
 import "./subtask-board.css";
 
 const filters = { get all() { return tr("全部"); }, get active() { return tr("进行中"); }, get done() { return tr("已完成"); }, get error() { return tr("失败/取消"); } } as const;
-
 type RenderTask = (task: Subtask, row: BoardRow) => ReactNode;
 
 function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
@@ -21,51 +19,40 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
   const id = useId();
   const [contextOpen, setContextOpen] = useState(false);
   const { context, contextIndex, rows } = boardGroupView(group, filter, contextOpen);
-  const { counts, completedFraction } = boardGroupProgress(group);
-  const name = safeSnapshot(group.titleTask.title).split(/\r?\n/, 1)[0].trim() || tr("关联任务 #{0}", group.id);
-  const contextLabel = contextOpen ? tr("{0} 项其他相关任务已展开", context.length)
-    : context.length === 1 ? tr("#{0} {1} · 不符合当前筛选", context[0].task.id, boardStatusLabels[context[0].task.status])
-      : tr("{0} 项其他相关任务", context.length);
-
-  const taskRows = rows.map(({ task, dependencies, isRoot, matches }) => {
-    const stage = group.kind === "pipeline" ? tr("阶段 {0}/{1}", group.tasks.findIndex(row => row.task.id === task.id) + 1, group.tasks.length) : "";
-    const start = isRoot ? group.rootCount > 1 ? tr("并行起点") : tr("第一步") : "";
-    const reference = dependencies.length ? tr("依赖 {0}", dependencies.map(dep => `#${dep}`).join(tr("、"))) : "";
-    return <Fragment key={task.id}>
-      {renderTask(task, {
-        matched: filter === "all" ? undefined : matches,
-        relationship: [stage, task.task_mode && taskRole(task.task_mode), start, reference].filter(Boolean).join(" · "),
-      })}
-    </Fragment>;
-  });
-  if (contextIndex >= 0) taskRows.splice(contextIndex, 0, <Fragment key="context">
-    <button type="button" className="board-context" aria-expanded={contextOpen}
-      onClick={() => setContextOpen(!contextOpen)}>
-      <span aria-hidden="true">···</span><span>{contextLabel}</span>
-      <span>{contextOpen ? tr("收起其他任务") : tr("查看完整流程")}</span><ChevronDown aria-hidden="true" />
-    </button>
-  </Fragment>);
+  const { counts } = boardGroupProgress(group);
+  const name = safeSnapshot(group.titleTask.title);
+  const total = group.tasks.length;
+  const taskRows = rows.map(({ task, matches }) => <Fragment key={task.id}>{renderTask(task, {
+    matched: filter === "all" ? undefined : matches,
+  })}</Fragment>);
+  if (context.length) taskRows.splice(contextIndex, 0, <button key="context" type="button" className="board-context"
+    aria-expanded={contextOpen} onClick={() => setContextOpen(!contextOpen)}>
+    {contextOpen ? tr("收起其他任务") : tr("查看完整流程")}<ChevronDown aria-hidden="true" />
+  </button>);
 
   return <div className="board-track">
     <button type="button" className="track-heading board-track-heading" aria-controls={id} aria-expanded={expanded} onClick={onToggle}>
       <Workflow aria-hidden="true" />
-      <span className="board-heading-text">
-        <strong title={name}>{name}</strong>
-        <span className="board-meta">
-          <span>{group.kind === "pipeline" ? tr("{0} 项连续流程", group.tasks.length) : tr("{0} 项关联任务", group.tasks.length)} ·</span>
-          {(Object.keys(counts) as BoardStatus[]).filter(status => counts[status] > 0).map((status, index) => <Fragment key={status}>
-            {index > 0 && <span aria-hidden="true">/</span>}
-            <span data-status={status}>{counts[status]} {boardStatusLabels[status]}</span>
-          </Fragment>)}
+      <span className="track-text">
+        <strong>{name}</strong>
+        <span className="track-meta">
+          <span>{counts.done === total ? tr("全部完成") : counts.cancelled === total ? tr("全部停止") : tr("{0}/{1} 已完成", counts.done, total)}</span>
+          {counts.running > 0 && <span>{tr("进行中")}</span>}
+          {counts.waiting_approval > 0 && <span className="track-waiting">{tr("待确认")}</span>}
+          {counts.failed > 0 && <span className="track-failed">{tr("{0} 项失败", counts.failed)}</span>}
         </span>
       </span>
-      <span className="track-meter" aria-hidden="true"><i style={{ transform: `scaleX(${completedFraction})` }} /></span>
       <ChevronDown aria-hidden="true" />
     </button>
-    <div id={id} hidden={!expanded}>
-      {expanded && taskRows}
-    </div>
+    <div className="task-rail" id={id} hidden={!expanded}>{taskRows}</div>
   </div>;
+}
+
+function boardDate(date: Date, today: Date, yesterday: Date) {
+  if (!+date) return tr("较早");
+  if (date.toDateString() === today.toDateString()) return tr("今天");
+  if (date.toDateString() === yesterday.toDateString()) return tr("昨天");
+  return new Intl.DateTimeFormat(getLocale(), { dateStyle: "medium" }).format(date);
 }
 
 export function SubtaskBoard({ tasks, filter, setFilter, expansion, setExpansion, renderTask }: {
@@ -77,36 +64,44 @@ export function SubtaskBoard({ tasks, filter, setFilter, expansion, setExpansion
   renderTask: RenderTask;
 }) {
   const groups = useMemo(() => groupBoardTasks(tasks), [tasks]);
-  const counts = { all: tasks.length, active: 0, done: 0, error: 0 };
-  for (const { status } of tasks) {
-    if (matchesBoardFilter(status, "active")) counts.active++;
-    else if (status === "done") counts.done++;
-    else counts.error++;
-  }
   const visible = groups.filter(group => group.tasks.some(({ task }) => matchesBoardFilter(task.status, filter)));
-  const multi = visible.filter(group => group.kind !== "single").length;
-
+  const current = filter === "all" || filter === "active"
+    ? visible.filter(group => group.tasks.some(({ task }) => task.status === "waiting_approval" || task.status === "running"))
+    : [];
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const dated = new Map<string, { day: Date; groups: BoardGroup<Subtask>[] }>();
+  for (const group of visible) {
+    if (current.includes(group)) continue;
+    const latest = Math.max(...group.tasks.map(({ task }) => Date.parse(task.created_at) || 0));
+    const day = new Date(latest);
+    const key = latest ? day.toDateString() : "";
+    const entry = dated.get(key) ?? { day, groups: [] };
+    entry.groups.push(group);
+    dated.set(key, entry);
+  }
+  function renderGroup(group: BoardGroup<Subtask>) {
+    if (group.kind === "single") return <Fragment key={group.id}>{renderTask(group.tasks[0].task, {})}</Fragment>;
+    const key = `${filter}:${group.id}`;
+    const expanded = expansion[key] ?? (filter !== "all" || group.tasks.some(({ task }) =>
+      matchesBoardFilter(task.status, "active") || task.status === "failed"));
+    return <GroupTrack key={key} group={group} filter={filter} expanded={expanded}
+      onToggle={() => setExpansion(key, !expanded)} renderTask={renderTask} />;
+  }
   return <div className="subtask-board">
     <div className="board-filters" role="group" aria-label={tr("子任务状态筛选")}>
       {(Object.keys(filters) as BoardFilter[]).map(key => <button type="button" key={key}
-        aria-pressed={filter === key} onClick={() => setFilter(key)}>{filters[key]} {counts[key]}</button>)}
-    </div>
-    <div className="board-counts" role="status">
-      {filter === "all" ? <span>{tr("{0} 组关联流程 · {1} 项独立任务", multi, visible.length - multi)}</span>
-        : <><span><ListFilter aria-hidden="true" />{tr("筛选出 {0} 项", counts[filter])}</span>{multi > 0 && <span>{tr("已保留前后相关任务，方便查看")}</span>}</>}
+        aria-pressed={filter === key} onClick={() => setFilter(key)}>{filters[key]}</button>)}
     </div>
     <div className="board-list">
       {!visible.length && <p>{tasks.length ? tr("没有符合筛选条件的任务") : tr("这里还没有后台任务")}</p>}
-      {visible.map(group => {
-        if (group.kind === "single") return <Fragment key={group.id}>
-          {renderTask(group.tasks[0].task, { matched: filter === "all" ? undefined : true })}
-        </Fragment>;
-        const key = `${filter}:${group.id}`;
-        const expanded = expansion[key] ?? (filter !== "all" || group.tasks.some(({ task }) =>
-          matchesBoardFilter(task.status, "active") || task.status === "failed"));
-        return <GroupTrack key={key} group={group} filter={filter} expanded={expanded}
-          onToggle={() => setExpansion(key, !expanded)} renderTask={renderTask} />;
-      })}
+      {current.length > 0 && <section className="board-current">
+        <h3>{tr("当前任务")}</h3>
+        <div className="board-current-grid">{current.map(renderGroup)}</div>
+      </section>}
+      {[...dated].sort(([, a], [, b]) => +b.day - +a.day).map(([key, { day, groups }]) =>
+        <section key={key}><h3>{boardDate(day, today, yesterday)}</h3>{groups.map(renderGroup)}</section>)}
     </div>
   </div>;
 }

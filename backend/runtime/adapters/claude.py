@@ -381,6 +381,9 @@ class ClaudeBareAdapter:
                         yield RuntimeEvent("meta", None, {"runtime_ready": (ready_ms, mode)})
                     streamed = False
                     message_id = 0
+                    message_start = None
+                    milestone_emitted = False
+                    public_updates = turn.subtask_id is not None and not turn.auxiliary
                     turn_chunks: list[str] = []
                     blocks: dict[int, dict[str, Any]] = {}
                     pending_tools: dict[str, dict[str, Any]] = {}
@@ -441,11 +444,20 @@ class ClaudeBareAdapter:
                             idx = event.get("index", 0)
                             if etype == "message_start":
                                 message_id += 1
+                                message_start = len(turn_chunks)
+                                milestone_emitted = False
                                 streamed = False
                             elif etype == "content_block_start":
                                 block = event.get("content_block") or {}
                                 btype = block.get("type")
                                 if btype in ("tool_use", "server_tool_use"):
+                                    # A tool in the current native message classifies its preceding
+                                    # public text as intermediate. A plain delta is never enough.
+                                    if public_updates and message_start is not None and not milestone_emitted:
+                                        text = "".join(turn_chunks[message_start:])
+                                        if text.strip():
+                                            milestone_emitted = True
+                                            yield RuntimeEvent("progress", text, {"phase": "intermediate"})
                                     tname = str(block.get("name") or "")
                                     tid = str(block.get("id") or f"claude-tool-{turn_num}-{idx}")
                                     skind = _claude_tool_kind(tname)
@@ -548,6 +560,21 @@ class ClaudeBareAdapter:
                                     )
                                 )
                             msg_content = message.get("content")
+                            # A tool-bearing assistant frame is an intermediate turn, not the final answer.
+                            # Complete frames also cover runners that omit partial stream events.
+                            if public_updates and not milestone_emitted and isinstance(msg_content, list) and (
+                                message.get("stop_reason") == "tool_use" or any(
+                                    isinstance(block, dict) and block.get("type") in ("tool_use", "server_tool_use")
+                                    for block in msg_content
+                                )
+                            ):
+                                public_text = "\n".join(
+                                    block["text"] for block in msg_content if isinstance(block, dict)
+                                    and block.get("type") == "text" and isinstance(block.get("text"), str)
+                                )
+                                if public_text.strip():
+                                    milestone_emitted = True
+                                    yield RuntimeEvent("progress", public_text, {"phase": "intermediate"})
                             if isinstance(msg_content, list):
                                 for b_idx, blk in enumerate(msg_content):
                                     if not isinstance(blk, dict):
@@ -675,6 +702,8 @@ class ClaudeBareAdapter:
                                     current_msg_id = next_msg.id
                                     streamed = False
                                     turn_chunks = []
+                                    message_start = None
+                                    milestone_emitted = False
                                     blocks.clear()
                                     pending_tools.clear()
                                     if control.on_message_started:
