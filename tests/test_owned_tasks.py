@@ -15,6 +15,7 @@ from backend.runtime import (
     continuations,
     owned_tasks,
     runners,
+    step_summary,
     subtask_workspaces,
     subtasks,
 )
@@ -198,7 +199,10 @@ def test_task_card_keeps_only_forge_workspace_coordinates(tmp_path):
     (Path(binding["path"]) / "private.txt").write_text("任务材料")
     subtasks.finish(tid, 1, "done", "完成", workspace_snapshot=subtask_workspaces.capture(binding))
     card, = owned_tasks.list_tasks(A)
-    assert card["workspace"] == {k: binding[k] for k in ("repo", "path", "branch")}
+    # Pytest's temp root can itself be inside a redacted user directory.
+    assert card["workspace"] == {
+        k: step_summary.redact_sensitive(binding[k]) for k in ("repo", "path", "branch")
+    }
     assert card["owner"] == A and binding["owner"] not in json.dumps(card)
     assert "private.txt" not in json.dumps(card)
 

@@ -19,6 +19,15 @@ class WorkspaceFailure(RuntimeFailure):
     """Switching model cannot repair an invalid checkout."""
 
 
+def delivery_guidance(task_mode: str | None, *, full_access: bool) -> str:
+    """Describe checkout defaults without granting or overriding permissions."""
+    if task_mode not in (None, "execute"):
+        return "本轮只读核验交接工作树，不修改仓库文件、分支或共享 Git 配置。"
+    if full_access:
+        return ""
+    return "默认在分配的工作树内修改和验证；任务明确授权其他交付步骤时，按授权和实际沙箱范围执行。"
+
+
 def request(workdir, base_ref, mode, kind):
     if workdir is not None and (
         not isinstance(workdir, str) or not workdir.strip() or "\0" in workdir

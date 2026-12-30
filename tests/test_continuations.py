@@ -1391,7 +1391,7 @@ def test_restart_signal_cannot_override_material_gap_blocker_or_failed_check(sou
         assert not subtasks.callback_metadata(row, meta, "partial")["pending_wrapup"]
         assert db.execute("SELECT status FROM subtasks WHERE id=?", (downstream,)).fetchone()[0] == "failed"
         stored = db.execute("SELECT * FROM continuation_plans WHERE id=?", (plan["id"],)).fetchone()
-        assert (stored["status"], stored["no_progress_streak"]) == ("failed", 1)
+        assert (stored["status"], stored["no_progress_streak"]) == ("triggered", 1)
         assert json.loads(stored["progress_snapshot"])["cause_fingerprints"]
 
 
@@ -1410,7 +1410,7 @@ def test_finish_ignores_unrelated_or_invalid_restart_state(source, tmp_path, inv
     with storage.database() as db:
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         assert "async_wrapup" not in json.loads(row["runner_meta"])
-    assert get_plan(plan["id"])["status"] == "failed"
+    assert get_plan(plan["id"])["status"] == "triggered"
 
 
 def test_dependency_abort_collapses_to_root_without_repeating_reason(source, monkeypatch):

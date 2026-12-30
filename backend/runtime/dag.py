@@ -125,22 +125,33 @@ def current_base(task):
         return False
 
 
-def wake_base_current(plan):
+def wake_base_drift(plan):
+    """Observe bound prerequisite refs, independent of the plan's lock label."""
     from backend.core import storage
+    from backend.safety.secret_detector import redact_secrets
 
-    if not plan["desired_base_sha"]:
-        return True
     with storage.database() as db:
-        tasks = db.execute(
-            """SELECT id,base_sha FROM subtasks WHERE id IN
-            (SELECT value FROM json_each(?)) AND base_sha IS NOT NULL
-            AND (? IS NULL OR resource_key=?)""",
-            (plan["wait_for_subtask_ids"], plan["resource_key"], plan["resource_key"]),
+        specs = db.execute(
+            """SELECT w.repo,w.base_ref,w.base_sha,MIN(w.subtask_id) AS task_id
+               FROM subtask_workspaces w JOIN subtasks t ON t.id=w.subtask_id
+               WHERE t.base_sha IS NOT NULL AND t.id IN (SELECT value FROM json_each(?))
+               GROUP BY w.repo,w.base_ref,w.base_sha ORDER BY task_id""",
+            (plan["wait_for_subtask_ids"],),
         ).fetchall()
-    return bool(tasks) and all(
-        t["base_sha"] == plan["desired_base_sha"] and current_base(dict(t))
-        for t in tasks
-    )
+    drift = []
+    desired = plan["desired_base_sha"]
+    for spec in specs:
+        try:
+            _, _, current = task_workspace.resolve_base(Path(spec["repo"]), spec["base_ref"])
+        except (OSError, ValueError, RuntimeError):
+            current = None  # A deleted or unreadable ref is not a wake failure.
+        if current != spec["base_sha"] or (desired and current != desired):
+            item = {"subtask_id": spec["task_id"], "base_ref": redact_secrets(spec["base_ref"]),
+                    "old_sha": spec["base_sha"], "current_sha": current}
+            if desired and desired != spec["base_sha"]:
+                item["desired_sha"] = desired
+            drift.append(item)
+    return drift
 
 
 def replan_card(key):

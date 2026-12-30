@@ -74,8 +74,8 @@ def test_blocked_dependency_obeys_policy_and_preserves_reason(source, policy, ex
             ).fetchone()[0] == 1
 
 
-@pytest.mark.parametrize("outcome", ["blocked", "partial", "failed", "waiting_auth"])
-def test_all_succeeded_rejects_non_done_delivery(source, outcome):
+@pytest.mark.parametrize("outcome", ["blocked", "failed", "waiting_auth"])
+def test_all_succeeded_rejects_failed_or_blocked_delivery(source, outcome):
     upstream = add_task(source)
     plan = continuations.schedule(
         source, continuations.Schedule(wait_for_subtask_ids=[upstream], instruction="继续", trigger_mode="all_succeeded")

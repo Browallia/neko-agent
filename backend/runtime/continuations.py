@@ -628,7 +628,6 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
         delivery_status,
         dependency_delivery_rows,
         dependency_digest,
-        is_async_wrapup_delivery,
     )
 
     # An earlier evaluation in this transaction may have cancelled this plan.
@@ -665,11 +664,11 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
         return "tripped" if _trip_circuit_breaker(
             db, plan, rows, snapshot, progress, terminal_task_id=terminal_task_id,
         ) else None
-    # A terminal execution may still have a partial, blocked, or auth-gated delivery.
+    # A partial delivery is evidence for main chat, not a failed wake prerequisite.
     bad = []
     for row in rows:
         outcome = delivery_status(row)
-        if outcome != "done" and not (outcome == "partial" and is_async_wrapup_delivery(row, db=db)):
+        if outcome not in ("done", "partial"):
             label = "cancelled" if row["status"] == "cancelled" else outcome
             bad.append(f"#{row['id']}（{label}）")
     if plan["trigger_mode"] == "all_succeeded" and bad:
@@ -813,15 +812,14 @@ def next_turn(*, source_enabled=None):
             turn["_budget_pipeline"] = pipeline
             turn["_budget_execution"] = execution
             turn["_budget_plan"] = plan["id"]
-            if plan["desired_base_sha"]:
-                turn["_wake_base"] = {key: plan[key] for key in
-                                      ("desired_base_sha", "resource_key", "wait_for_subtask_ids")}
             if plan["budget_checkpoint"]:
                 turn["_budget_checkpoint"] = json.loads(plan["budget_checkpoint"])
             if event:
                 turn["_continuation_context"] = json.loads(plan["dependency_context"])
                 storage.mark_turn_tainted(mid, "plugin:" + event.split(":")[0], db=db)
                 return plan["id"], turn
+            turn["_wake_base"] = {key: plan[key] for key in
+                                  ("desired_base_sha", "wait_for_subtask_ids")}
             attempts = subtasks.continuation_delivery_attempts(db, plan_task_ids(plan))
             images = media.continuation_images(db, attempts)
             turn["_continuation_context"] = (

@@ -206,12 +206,12 @@ class OrchestrationHarness:
         assert ok, payload
         return payload["subtask_id"]
 
-    def plan(self, *ids, source=None, mode="all_done"):
+    def plan(self, *ids, source=None, mode="all_done", **options):
         mid = source or self.source
         with storage.database() as db:
             turn = storage.fetch_turn(db, mid)
         ok, payload, _, _ = tools.execute_tool("schedule_continuation", {
-            "wait_for_subtask_ids": list(ids), "instruction": "汇总前置工作", "trigger_mode": mode,
+            "wait_for_subtask_ids": list(ids), "instruction": "汇总前置工作", "trigger_mode": mode, **options,
         }, turn)
         assert ok, payload
         return payload["plan"]["id"]

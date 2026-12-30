@@ -398,7 +398,7 @@ def test_different_resources_allow_identical_text(batch_a_home):
     assert schedule("repo:b:main", "汇报") != schedule("repo:a:main", "汇报")
 
 
-def test_unverifiable_wake_base_stops_before_model(batch_a_home, monkeypatch):
+def test_unbound_wake_base_runs_model_and_releases_resources(batch_a_home, monkeypatch):
     with storage.database() as db:
         mid = message(db)
         tid = task(db, mid)
@@ -414,12 +414,16 @@ def test_unverifiable_wake_base_stops_before_model(batch_a_home, monkeypatch):
         ),
     )
     pid, turn = continuations.next_turn()
-    monkeypatch.setattr(
-        web, "generate_events", lambda *args: pytest.fail("unexpected model run")
-    )
-    [event] = list(web.continuation_reply(turn))
-    assert event["decision"]["intent"] == "replan"
-    continuations.finish_delivery(pid, turn["id"], turn["_continuation_error"])
+    monkeypatch.setattr(web, "available_chat_model", lambda *_: False)
+
+    def generate(current, *_):
+        assert current is turn and isinstance(current["_continuation_context"], str)
+        yield {"delta": "检查完成"}
+
+    monkeypatch.setattr(web, "generate_events", generate)
+    assert list(web.continuation_reply(turn)) == [{"delta": "检查完成"}]
+    assert not turn.get("_continuation_error")
+    continuations.finish_delivery(pid, turn["id"], None)
     with storage.database() as db:
         assert not db.execute("SELECT * FROM resource_locks").fetchall()
 
