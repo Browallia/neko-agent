@@ -14,7 +14,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from backend.core import file_lock, storage
+from backend.core import file_lock, fs_security, storage
 from backend.core.storage import database, labels, propose_memory, redirect, write
 from backend.knowledge import space_discovery
 from backend.knowledge.router import SECRET
@@ -744,7 +744,7 @@ def publish_mirror(db, entries, *, deleted=()):
     # Publish the archive copy before removing the matching live file.
     for archived in db.execute("SELECT * FROM wiki_archives ORDER BY space_slug,slug"):
         target = root / wiki_archive.archive_path(archived["space_slug"], archived["slug"])
-        if any(p.is_symlink() for p in (root, root / "archive", target.parent, target)):
+        if any(fs_security.is_symlink_or_reparse(p) for p in (root, root / "archive", target.parent, target)):
             raise ValueError("Wiki archive path contains a symlink")
         target.parent.mkdir(parents=True, exist_ok=True)
         write(target, archived["markdown"])

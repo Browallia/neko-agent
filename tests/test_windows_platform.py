@@ -1356,3 +1356,70 @@ def test_service_supervisor_windows_start_stop_and_abrupt_host_exit(tmp_path):
         asyncio.run(run_abrupt_exit())
     finally:
         _reap_recorded(pids2)
+
+
+def test_storage_upload_health_and_briefing_work_without_posix_open_flags(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from backend.core import config, storage
+    from backend.knowledge import dreaming, dreaming_briefing, dreaming_health
+    from backend.runtime import step_summary
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    storage.init()
+
+    # 1. Confined upload read + exact newline preservation in storage.write
+    saved = storage.save_upload_file(1, "sample.bin", b"PNGDATA", attachment_id=1)
+    assert storage.upload_path(saved) == Path(saved)
+    with storage.open_upload(saved) as fh:
+        assert fh.read() == b"PNGDATA"
+
+    md_path = tmp_path / "note.md"
+    storage.write(md_path, "---\ntitle: test\n---\n")
+    assert md_path.read_bytes() == b"---\ntitle: test\n---\n"
+    storage.write(md_path, "---\r\ntitle: crlf\r\n")
+    assert md_path.read_bytes() == b"---\r\ntitle: crlf\r\n"
+
+    # 2. dreaming_health works cleanly and ignores symlink/junction targets
+    now = datetime(2026, 12, 20, 9, 0, tzinfo=UTC)
+    assert dreaming_health.check(now) == []
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "current").write_text("CRITICAL should be ignored\n", encoding="utf-8")
+    if fs_security.IS_WINDOWS:
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(tmp_path / "logs"))
+        _winapi.CreateJunction(str(outside), str(tmp_path / "uploads" / "linked"))
+        assert dreaming_health.check(now) == []
+        assert storage.upload_path(str(tmp_path / "uploads" / "linked" / "current")) is None
+        with pytest.raises(OSError):
+            with storage.open_upload(str(tmp_path / "uploads" / "linked" / "current")):
+                pass
+
+    # 3. dreaming_briefing loads on-disk report_day JSON without POSIX O_NOFOLLOW/O_NONBLOCK
+    day = now.date().isoformat()
+    report_path = storage.MEM / "dreams" / f"{day}.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps({
+            "day": day,
+            "headline": "Windows briefing loaded",
+            "language": "en",
+            "topics": [],
+            "stats": {"active_topics": 0, "open_todos": 0},
+        }),
+        encoding="utf-8",
+    )
+    with storage.database() as db:
+        dreaming.queue_summary(db, day, "", {"report_day": day}, [], [])
+        cards = dreaming_briefing.hub_cards(db, now, ready=True)
+    dream_cards = [card for card in cards if card["kind"] == "dreaming"]
+    assert len(dream_cards) == 1 and dream_cards[0]["headline"] == "Windows briefing loaded"
+
+    # 4. POSIX workdir normalization still works on Windows
+    assert step_summary.normalize_path("/workspace/demo/private", "/workspace/demo") == "private"
+

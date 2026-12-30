@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
-from backend.core import config, storage
+from backend.core import config, fs_security, storage
 
 LOG_TAIL_BYTES = 256 * 1024
 MAX_TMP_BYTES = 512 * 1024 * 1024
@@ -23,7 +23,7 @@ _LOG_LEVEL = re.compile(
 
 @contextmanager
 def _regular(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = fs_security.open_regular_nofollow(path, os.O_RDONLY)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError("Expected a regular file")
@@ -33,7 +33,7 @@ def _regular(path):
 def _readonly_local_db(path):
     wal = path.with_name(path.name + "-wal")
     shm = path.with_name(path.name + "-shm")
-    if any(candidate.is_symlink() for candidate in (path, wal, shm)):
+    if any(fs_security.is_symlink_or_reparse(candidate) for candidate in (path, wal, shm)):
         raise OSError("SQLite path contains a symlink")
     # Missing sidecars are normal immediately after a checkpoint. This is a
     # live database: even a read-only quick_check needs SQLite's WAL locks.
@@ -111,13 +111,13 @@ def _logs(path, now):
 
 
 def _tmp_size(path):
-    if path.is_symlink() or not path.is_dir():
+    if fs_security.is_symlink_or_reparse(path) or not path.is_dir():
         return 0, False
     total, checked = 0, 0
     directories = [path]
     while directories:
         folder = directories.pop()
-        if folder.is_symlink():
+        if fs_security.is_symlink_or_reparse(folder):
             continue
         try:
             with os.scandir(folder) as entries:
@@ -125,8 +125,11 @@ def _tmp_size(path):
                     checked += 1
                     if checked > MAX_SCAN_ENTRIES:
                         return total, True
+                    child = folder / entry.name
+                    if fs_security.is_symlink_or_reparse(child):
+                        continue
                     if entry.is_dir(follow_symlinks=False):
-                        directories.append(folder / entry.name)
+                        directories.append(child)
                     elif entry.is_file(follow_symlinks=False):
                         total += entry.stat(follow_symlinks=False).st_size
                     if total > MAX_TMP_BYTES:
@@ -137,7 +140,7 @@ def _tmp_size(path):
 
 
 def _orphan_count(scratch, admin, now):
-    if any(p.is_symlink() for p in (scratch, admin, admin.parent, admin.parent.parent)):
+    if any(fs_security.is_symlink_or_reparse(p) for p in (scratch, admin, admin.parent, admin.parent.parent)):
         return 0
     count = 0
     try:
@@ -155,7 +158,7 @@ def _orphan_count(scratch, admin, now):
                 ):
                     continue
                 expected = scratch / entry.name / ".git"
-                if expected.parent.is_symlink() or expected.is_symlink():
+                if fs_security.is_symlink_or_reparse(expected.parent) or fs_security.is_symlink_or_reparse(expected):
                     continue
                 try:
                     with _regular(admin / entry.name / "gitdir") as pointer:
@@ -171,7 +174,7 @@ def _orphan_count(scratch, admin, now):
 
 def _orphan_task_worktrees(root, now):
     folder = root / "task_workspaces"
-    if folder.is_symlink() or not folder.is_dir():
+    if fs_security.is_symlink_or_reparse(folder) or not folder.is_dir():
         return 0
     try:
         with (
@@ -190,7 +193,7 @@ def _orphan_task_worktrees(root, now):
                 ):
                     continue
                 dotgit = folder / entry.name / ".git"
-                if dotgit.is_symlink() or not dotgit.is_file():
+                if fs_security.is_symlink_or_reparse(dotgit) or not dotgit.is_file():
                     continue
                 tid = int(entry.name.removeprefix("neko-task-"))
                 if not db.execute(
@@ -206,21 +209,21 @@ def check(now=None):
     now = now or datetime.now().astimezone()
     root = config.ROOT
     log = root / "logs" / "current"
-    logs = None if log.parent.is_symlink() else _logs(log, now)
+    logs = None if fs_security.is_symlink_or_reparse(log.parent) else _logs(log, now)
     if logs is None:
         logs = _logs(root / "server.log", now)
     attention = _sqlite(root / "agent.sqlite3") + (logs or [])
     if count := _orphan_task_worktrees(root, now):
         attention.append({"code": "orphan_task_worktrees", "count": count})
     scratch = storage.MEM / ".wiki-worktrees"
-    if not storage.MEM.is_symlink():
+    if not fs_security.is_symlink_or_reparse(storage.MEM):
         count = _orphan_count(
             scratch, storage.MEM / "wiki" / ".git" / "worktrees", now.astimezone(UTC)
         )
         if count:
             attention.append({"code": "orphan_worktrees", "count": count})
     for area, path in (("tmp", root / "tmp"), ("wiki_worktrees", scratch)):
-        if area == "wiki_worktrees" and storage.MEM.is_symlink():
+        if area == "wiki_worktrees" and fs_security.is_symlink_or_reparse(storage.MEM):
             continue
         size, scan_limited = _tmp_size(path)
         if size > MAX_TMP_BYTES:

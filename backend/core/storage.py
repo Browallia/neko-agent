@@ -286,7 +286,7 @@ def save_upload_file(message_id: int, name: str, data: bytes, *, attachment_id: 
     base = (name or "upload.bin").replace("\\", "/").split("/")[-1].strip() or "upload.bin"
     safe = _SAFE_UPLOAD_RE.sub("_", base).strip("._")[:80] or "upload.bin"
     day_dir = ROOT / "uploads" / date.today().strftime("%Y%m%d")
-    if day_dir.parent.is_symlink() or day_dir.is_symlink():
+    if fs_security.is_symlink_or_reparse(day_dir.parent) or fs_security.is_symlink_or_reparse(day_dir):
         raise OSError("Invalid upload directory")
     day_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if attachment_id is None:
@@ -314,8 +314,11 @@ def upload_path(path):
     if not path:
         return None
     candidate = Path(path)
+    uploads_root = ROOT / "uploads"
+    if fs_security.is_symlink_or_reparse(uploads_root) or fs_security.is_symlink_or_reparse(candidate):
+        return None
     try:
-        relative = candidate.relative_to(ROOT / "uploads")
+        relative = candidate.relative_to(uploads_root.resolve())
         if ".." in relative.parts or candidate.resolve(strict=True) != candidate:
             return None
         return candidate if candidate.is_file() else None
@@ -326,23 +329,16 @@ def upload_path(path):
 @contextmanager
 def open_upload(path):
     """Pin every path component before reading. Never follow a replaced directory."""
-    parts = Path(path).relative_to(ROOT / "uploads").parts
+    uploads_root = ROOT / "uploads"
+    if fs_security.is_symlink_or_reparse(uploads_root):
+        raise OSError("Invalid upload directory")
+    parts = Path(path).relative_to(uploads_root.resolve()).parts
     if not parts or ".." in parts:
         raise ValueError("Invalid upload path")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(ROOT / "uploads", flags)
-    try:
-        for part in parts[:-1]:
-            child = os.open(part, flags, dir_fd=parent)
-            os.close(parent)
-            parent = child
-        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                raise OSError("Not a regular upload")
-            yield fh
-    finally:
-        os.close(parent)
+    with fs_security.open_confined_regular(uploads_root, Path(*parts), writing=False) as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError("Not a regular upload")
+        yield fh
 
 
 def read_attachment(row):
@@ -1553,12 +1549,12 @@ def filename(domain):
 
 def write(path, text):
     try:
-        if path.read_text(encoding="utf8") == text:
+        if path.read_bytes() == text.encode("utf8"):
             return
     except FileNotFoundError:
         pass
     with tempfile.NamedTemporaryFile(
-        dir=path.parent, mode="w", encoding="utf8", delete=False
+        dir=path.parent, mode="w", encoding="utf8", newline="", delete=False
     ) as tmp:
         temp = Path(tmp.name)
         try:

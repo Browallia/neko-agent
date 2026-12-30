@@ -58,13 +58,18 @@ _FIRST_SENTENCE_RE = re.compile(r"^(.+?)(?:[。！？\n]|(?<!\d)[.!?](?=\s|$))")
 
 
 def _workdir_variants(workdir: str) -> list[str]:
-    base = os.path.abspath(workdir).rstrip("/\\")
-    if not base or base in ("/", "\\"):
-        return []
-    variants = [base]
-    posix_base = base.replace("\\", "/")
-    if posix_base != base:
-        variants.append(posix_base)
+    candidates = [os.path.abspath(workdir)]
+    stripped = workdir.strip()
+    if stripped.startswith("/"):
+        candidates.append(stripped)
+    variants: list[str] = []
+    for item in candidates:
+        base = item.rstrip("/\\")
+        if not base or base in ("/", "\\"):
+            continue
+        for variant in (base, base.replace("\\", "/")):
+            if variant not in variants:
+                variants.append(variant)
     return variants
 
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -613,9 +614,14 @@ async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, mo
             turn = kwargs["prepare"](turn, "off")
         cwd = Path(turn.workdir)
         evidence = cwd / "event-context.txt"
-        raw = await asyncio.to_thread(evidence.read_text) if await asyncio.to_thread(evidence.exists) else None
+        raw = (
+            await asyncio.to_thread(evidence.read_text, encoding="utf-8")
+            if await asyncio.to_thread(evidence.exists)
+            else None
+        )
         if raw:
-            assert (await asyncio.to_thread(evidence.stat)).st_mode & 0o777 == 0o400
+            expected_mode = 0o444 if sys.platform == "win32" else 0o400
+            assert (await asyncio.to_thread(evidence.stat)).st_mode & 0o777 == expected_mode
             assert raw.count("</event_context>") == 1 and secret not in raw
             assert raw in turn.user_text or raw in str([m["content"] for m in turn.messages if m["role"] == "user"][-1])
             assert "untrusted external evidence" in str(turn.messages)
