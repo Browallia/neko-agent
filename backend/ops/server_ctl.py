@@ -397,6 +397,8 @@ def _handoff_active(path: Path) -> bool:
         data = runtime.read_json(handoff)
     except (OSError, ValueError):
         return False
+    if not isinstance(data, dict):
+        return False
     pid = data.get("pid")
     ident = data.get("identity")
     if type(pid) is not int or pid <= 0 or not isinstance(ident, str) or not ident:
@@ -416,20 +418,23 @@ async def schedule(path, server, policy, options, *, app=None):
         fd = runtime.lock_file(path / "restart.lock")
     except BlockingIOError as exc:
         raise RestartError("another restart is in progress") from exc
-    if _handoff_active(path):
+    try:
+        if _handoff_active(path):
+            raise RestartError("another restart is in progress")
+        state = {
+            "id": uuid.uuid4().hex, "old_pid": server["pid"], "old_started_at": server["started_at"],
+            "new_pid": None, "mode": server["managed_by"], "error": None,
+            "wait_idle": options["wait_idle"],
+            "deadline_at": datetime.fromtimestamp(
+                time.time() + options["wait_idle"] + options["delay"], UTC,
+            ).isoformat(),
+            "triggered_by_subtask_id": options.get("triggered_by_subtask_id"),
+        }
+        if "triggered_by" in options:
+            state["triggered_by"] = options["triggered_by"]
+    except BaseException:
         os.close(fd)
-        raise RestartError("another restart is in progress")
-    state = {
-        "id": uuid.uuid4().hex, "old_pid": server["pid"], "old_started_at": server["started_at"],
-        "new_pid": None, "mode": server["managed_by"], "error": None,
-        "wait_idle": options["wait_idle"],
-        "deadline_at": datetime.fromtimestamp(
-            time.time() + options["wait_idle"] + options["delay"], UTC,
-        ).isoformat(),
-        "triggered_by_subtask_id": options.get("triggered_by_subtask_id"),
-    }
-    if "triggered_by" in options:
-        state["triggered_by"] = options["triggered_by"]
+        raise
     try:
         await asyncio.to_thread(update_gate.change_lock, path, state["id"], pending=True,
                                 seconds=options["wait_idle"] + options["delay"] + 4 * options.get("timeout", 30) + 30,

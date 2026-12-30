@@ -16,7 +16,8 @@ load_dotenv(PROJECT_ROOT / ".env", override=False, interpolate=False)
 
 ROOT = Path(
     os.getenv("PERSONAL_AGENT_HOME") or os.getenv("AGENT_HOME") or "~/.myagent"
-).expanduser().resolve()
+).expanduser()
+ROOT = Path(os.path.abspath(ROOT)) if os.name == "nt" else ROOT.resolve()
 DEEPSEEK_BASE_URL = (
     os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").strip().rstrip("/")
 )

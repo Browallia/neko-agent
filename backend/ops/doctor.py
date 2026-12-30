@@ -215,9 +215,8 @@ async def _claude():
 
 
 async def _copilot():
-    if not adapters.get_adapter("copilot").is_configured():
-        return "not_installed"
-    return (await adapters.get_adapter("copilot").probe_health()).status
+    result = await providers.probe_copilot_async(budget_sec=CHECK_TIMEOUT * 0.9)
+    return "not_logged_in" if result["status"] == "logged_out" else result["status"]
 
 
 def _deepseek(offline):
@@ -439,7 +438,7 @@ def _report(root, view, data, *, mode, duration):
     }
     provider, override = selected or ("unknown", "")
     if provider == "auto":
-        provider = _auto_provider(builtin, data.get("preferred_runtime"))
+        provider = adapters.resolve_auto_provider()
     active = builtin.get(provider, "unknown")
     if provider not in builtin and provider in provider_status:
         active = (
@@ -569,45 +568,10 @@ def _report(root, view, data, *, mode, duration):
     }
 
 
-def _preferred_runtime():
-    section = config.read_toml_config().get("server")
-    return section.get("runtime") if isinstance(section, dict) else None
-
-
 def _ollama_main_configured():
     return bool(
         os.getenv("OLLAMA_FAST_MODEL", "").strip()
         or os.getenv("OLLAMA_STRONG_MODEL", "").strip()
-    )
-
-
-def _auto_provider(statuses, preferred):
-    # Apply the same priority without invoking a second DSH CLI health probe.
-    if config.USE_DEEPSEEK and config.DEEPSEEK_API_KEY:
-        return "deepseek"
-    if _ollama_main_configured():
-        return "ollama"
-    if (
-        preferred == "codex"
-        and config.CODEX_BIN
-        or preferred == "copilot"
-        and statuses.get("copilot") == "ready"
-        or preferred == "claude"
-        and statuses["claude"] == "ready"
-        or preferred == "dsh"
-        and statuses["dsh"] == "ready"
-    ):
-        return preferred
-    return (
-        "codex"
-        if config.CODEX_BIN
-        else "copilot"
-        if statuses.get("copilot") == "ready"
-        else "claude"
-        if statuses["claude"] == "ready"
-        else "agy"
-        if config.AGY_BIN
-        else "local"
     )
 
 
@@ -692,7 +656,6 @@ class Doctor:
             "disk": partial(_disk, root),
             "permissions": partial(_permissions, root),
             "selection": _selection,
-            "preferred_runtime": _preferred_runtime,
             "agy": lambda: providers.probe("agy", timeout=1.1, check_app_server=False)[
                 "status"
             ],

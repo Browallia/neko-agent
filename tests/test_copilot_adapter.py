@@ -189,6 +189,22 @@ while True:
         if mode == "reject_prompt":
             reject(rid)
             continue
+        if mode in ("rpc_internal", "rpc_internal_after_tool", "rpc_invalid_after_tool"):
+            if mode.endswith("_after_tool"):
+                update(sessionUpdate="tool_call_update", toolCallId="side-effect", title="Write", status="completed")
+            if mode == "rpc_invalid_after_tool":
+                reject(rid)
+            else:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}})
+            continue
+        if mode == "usage_snapshots":
+            if turn_count == 1:
+                update(sessionUpdate="usage_update", used=800, usage={"inputTokens": 30, "outputTokens": 10})
+                update(sessionUpdate="usage_update", used=500, usage={"outputTokens": 20, "cachedReadTokens": 5})
+            else:
+                update(sessionUpdate="usage_update", usage={"outputTokens": 3})
+            result(rid, stopReason="end_turn")
+            continue
         if mode == "exit_before_text":
             sys.exit(8)
         if mode.startswith("deferred_"):
@@ -1269,6 +1285,7 @@ def test_rpc_rejection_is_localized_without_provider_details(memory_trust_home, 
                 workdir=str(memory_trust_home), _ui_locale=language)
     result = asyncio.run(runners.run_subtask(task, [], progress, asyncio.Event()))
     assert result.error == i18n.t("chat.invalid_request", language, provider="GitHub Copilot")
+    assert not (result.meta or {}).get("indeterminate_turn")
     assert any(getattr(row, "rpc_code", None) == -32602 for row in caplog.records)
     for detail in ("session/prompt", "session/new", "-32602", "internal validation details", "server trace"):
         assert detail not in str(failure.value) and detail not in result.error
@@ -1742,3 +1759,112 @@ def test_copilot_redacts_peer_metadata_before_truncation_or_persistence(tmp_path
     )
     cache_text = (config.resolve_copilot_home() / "catalog_cache.json").read_text(encoding="utf-8")
     assert secret not in cache_text and "[已隐藏]" in cache_text
+
+@pytest.mark.parametrize("mode", ["rpc_internal", "rpc_internal_after_tool", "rpc_invalid_after_tool", "reject_prompt"])
+def test_prompt_rpc_error_cannot_replay_side_effects(memory_trust_home, monkeypatch, mode):
+    record = _fake(memory_trust_home, monkeypatch, mode)
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("copilot", "auto", None))
+    # Configure a backup that really will be queued for a pre-execution rejection.
+    storage.write_behavior("- auto -> claude-backup")
+    monkeypatch.setattr(subtasks, "routes", lambda: {"copilot": ["auto"], "claude": ["claude-backup"]})
+    monkeypatch.setattr("backend.knowledge.organizer.submit", lambda message: None)
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES ('work','test','',?,0)",
+            (subtasks.now(),),
+        ).lastrowid
+        task = db.execute(
+            """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,
+                                    status,attempt,workdir)
+               VALUES (?, 'test','Initial task','copilot','auto',?,'running',1,?) RETURNING *""",
+            (mid, subtasks.now(), str(memory_trust_home)),
+        ).fetchone()
+    asyncio.run(subtasks.execute(dict(task)))
+    with storage.database() as db:
+        row = db.execute("SELECT status,target_provider,attempt,runner_meta FROM subtasks WHERE id=?",
+                         (task["id"],)).fetchone()
+    prompts = _prompts(record)
+    assert len(prompts) == 1 and "Initial task" in prompts[0]
+    if mode == "reject_prompt":
+        assert (row["status"], row["target_provider"], row["attempt"]) == ("queued", "claude", 2)
+    else:
+        assert (row["status"], row["target_provider"], row["attempt"]) == ("failed", "copilot", 1)
+        assert json.loads(row["runner_meta"])["indeterminate_turn"]
+
+
+def test_usage_snapshots_are_emitted_once_per_prompt(tmp_path, monkeypatch):
+    _fake(tmp_path, monkeypatch, "usage_snapshots")
+    control, _ = _control(PendingMessage(2, "Follow-up", "queue"))
+    events = asyncio.run(_collect(adapters.get_adapter("copilot").stream(_turn(tmp_path, control=control))))
+    usage = [event for event in events if event.kind == "usage"]
+    assert [event.meta for event in usage] == [
+        {"input_tokens": 30, "output_tokens": 20, "cached_input_tokens": 5, "context_tokens": 500},
+        {"output_tokens": 3},
+    ]
+    meta = {}
+    for event in usage:
+        runners._record_cli_usage(meta, event)
+    assert meta == {"input_tokens": 30, "output_tokens": 23, "cached_input_tokens": 5}
+
+
+@pytest.mark.parametrize("reconnect", [False, True], ids=["reused", "reloaded"])
+def test_reused_copilot_session_can_reset_to_default_tier(tmp_path, monkeypatch, reconnect):
+    record = _fake(tmp_path, monkeypatch, "normal")
+    monkeypatch.setenv("COPILOT_CONTEXT_TIER", "long_context")
+    adapter = adapters.get_adapter("copilot")
+
+    async def run():
+        async with copilot_mod.resident_scope():
+            first = await _collect(adapter.stream(_turn(tmp_path, main_session=True)))
+            sid = next(event.value for event in first if event.kind == "session")
+            monkeypatch.setenv("COPILOT_CONTEXT_TIER", "default")
+            if reconnect:
+                await copilot_mod._main_connection.close()
+            second = await _collect(adapter.stream(_turn(tmp_path, main_session=True, session_id=sid)))
+            assert next(event.value for event in second if event.kind == "session") == sid
+
+    asyncio.run(run())
+    wire = _wire(record)
+    assert [p["method"] for p in wire].count("session/new") == 1
+    assert [p["method"] for p in wire].count("session/load") == int(reconnect)
+    changes = [p["params"] for p in wire if p["method"] == "session/set_config_option"]
+    assert [p["value"] for p in changes] == ["long_context", "default"]
+    assert len({p["sessionId"] for p in changes}) == 1
+
+
+@pytest.mark.parametrize("fallback", ["claude", "agy"])
+def test_auto_and_doctor_share_copilot_login_readiness(tmp_path, monkeypatch, fallback):
+    from backend.ops import doctor
+
+    _fake(tmp_path, monkeypatch, "normal")
+    monkeypatch.setattr(config, "read_toml_config", lambda: {"server": {"runtime": "copilot"}})
+    monkeypatch.setattr(config, "CLAUDE_BIN", "claude" if fallback == "claude" else "")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(config, "AGY_BIN", "agy")
+    monkeypatch.delenv("OLLAMA_FAST_MODEL", raising=False)
+    monkeypatch.delenv("OLLAMA_STRONG_MODEL", raising=False)
+    checks = []
+
+    async def probe(**kwargs):
+        checks.append(1)
+        return RuntimeHealth(len(checks) > 1, "ready" if len(checks) > 1 else "not_logged_in")
+
+    monkeypatch.setattr(copilot_mod, "probe_isolated_health", probe)
+
+    async def run():
+        try:
+            assert adapters.get_adapter("copilot").is_configured()  # Explicit selection is still supported.
+            for _ in range(5):
+                assert adapters.resolve_auto_provider() == fallback  # Cold or pending is not ready.
+            assert await doctor._copilot() == "not_logged_in"
+            assert adapters.resolve_auto_provider() == fallback and len(checks) == 1
+            # A different isolated account cannot inherit the previous account's result.
+            monkeypatch.setenv("PERSONAL_AGENT_COPILOT_HOME", str(tmp_path / "account-two"))
+            assert await doctor._copilot() == "ready"
+            assert adapters.resolve_auto_provider() == "copilot" and len(checks) == 2
+            monkeypatch.setenv("PERSONAL_AGENT_COPILOT_HOME", str(tmp_path / "account-three"))
+            assert adapters.resolve_auto_provider() == fallback
+        finally:
+            await providers.shutdown()
+
+    asyncio.run(run())

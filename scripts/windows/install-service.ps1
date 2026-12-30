@@ -46,6 +46,21 @@ if ($Manager -in @('winsw', 'nssm')) {
     if ($sid -eq 'S-1-5-18') { throw 'LocalSystem is not a supported service account.' }
 }
 
+function Initialize-DataHome([string]$AccountSid) {
+    if ($AccountSid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+        Push-Location -LiteralPath $RepoRoot
+        try {
+            & $pythonExe -c 'from pathlib import Path; import sys; from backend.core.fs_security import ensure_private_data_root; ensure_private_data_root(Path(sys.argv[1]))' $AgentHome
+            if ($LASTEXITCODE) { throw 'Cannot use the Windows data directory; see the permissions error above.' }
+        } finally {
+            Pop-Location
+        }
+    } elseif (-not (Test-Path -LiteralPath $AgentHome -PathType Container) -or
+              -not (Get-Acl -LiteralPath $AgentHome).AreAccessRulesProtected) {
+        throw 'Prepare a private data directory owned by the service account before applying this configuration.'
+    }
+}
+
 if ($Manager -eq 'winsw') {
     $xml = New-Object System.Xml.XmlDocument
     $xml.XmlResolver = $null
@@ -62,6 +77,7 @@ if ($Manager -eq 'winsw') {
     $service.SelectSingleNode('securityDescriptor').InnerText = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWRPWPLORC;;;$sid)"
     if ($Apply) {
         if (-not $OutputPath) { throw 'WinSW -Apply requires a persistent -OutputPath.' }
+        Initialize-DataHome $sid
         # WinSW opens the wrapper log first as the installer, then as the service account.
         [IO.Directory]::CreateDirectory($logPath) | Out-Null
         # WinSW 3 prompts only when the password element is absent, not empty.
@@ -158,7 +174,8 @@ while (`$true) {
             Export-ScheduledTask -InputObject $definition
             return
         }
-        New-Item -ItemType Directory -Force -Path $AgentHome | Out-Null
+        $taskSid = ([Security.Principal.NTAccount]$ServiceUser).Translate([Security.Principal.SecurityIdentifier]).Value
+        Initialize-DataHome $taskSid
         # The task runs Windows PowerShell 5.1, which needs a BOM for non-ASCII paths.
         [IO.File]::WriteAllText($launcher, $launcherBody, [Text.UTF8Encoding]::new($true))
         if ($logon -eq 'ServiceAccount') {

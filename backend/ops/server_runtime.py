@@ -25,9 +25,10 @@ def timestamp():
 
 
 def agent_home():
-    return Path(
+    root = Path(
         os.getenv("PERSONAL_AGENT_HOME") or os.getenv("AGENT_HOME") or "~/.myagent"
-    ).expanduser().resolve()
+    ).expanduser()
+    return Path(os.path.abspath(root)) if fs_security.IS_WINDOWS else root.resolve()
 
 
 def load_environment():
@@ -60,7 +61,9 @@ def private_config(path, *, secret=True):
 
 
 def runtime_dir(root):
-    path = Path(root) / "runtime"
+    root = Path(root)
+    fs_security.ensure_private_data_root(root)
+    path = root / "runtime"
     try:
         return fs_security.ensure_private_dir(path)
     except ValueError as exc:

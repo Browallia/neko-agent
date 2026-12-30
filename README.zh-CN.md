@@ -154,6 +154,8 @@ python -m venv .venv
 
 **仅支持手工升级**：仍可检查版本、平滑重启。先停止 Neko 并备份数据目录。Release 安装在安装根目录执行 `.\current\scripts\install.ps1 -InstallDir .`；源码安装依次执行 `git pull --ff-only`、`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`、`npm --prefix frontend ci`、`npm --prefix frontend run build`。各步成功后，用原数据目录或原服务管理器重新启动。
 
+Windows 资料目录须位于 NTFS 的可信父目录下。目录不存在时，Neko 会为当前运行账户创建私有目录。已有目录须由运行账户拥有，关闭从父目录继承，并授予该账户可由文件和子目录继承的完全控制权限；可同时允许 SYSTEM 与管理员访问。资料根目录、SQLite 文件或上传文件权限过宽时，Neko 会拒绝启动。请先停服再检查受影响文件，或用服务账户迁移至新的私有目录；不要盲目递归重置权限。
+
 **可选的后台服务**：将 WinSW **3** 加入 `PATH`。在管理员 PowerShell 中显式指定拥有数据目录和 CLI 凭据的 Windows 账户，**不要使用 LocalSystem**。Release 安装先按上文设置 `$root`，再运行：
 
 ```powershell

@@ -160,6 +160,8 @@ Visit `http://127.0.0.1:8000`. Windows supports confined workspace file tools bu
 
 **Manual upgrades only** — version checks and graceful restart remain available. Stop Neko first and back up the data directory. From the Release installation root run `.\current\scripts\install.ps1 -InstallDir .`; for source, run `git pull --ff-only`, `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`, `npm --prefix frontend ci` and `npm --prefix frontend run build` in order. Restart with the same data directory or service manager after all steps succeed.
 
+Windows requires a private NTFS data directory. Neko creates a missing data directory with access for the running account. An existing directory must be owned by that account, block inheritance from its parent, and grant the account full control inherited by files and folders. SYSTEM and Administrators may also have access. Neko refuses to start if it finds broad access on the data root or managed data such as SQLite files and uploads. Keep the parent directory trusted; do not recursively reset ACLs. With Neko stopped, review the affected files or migrate to a new private directory under the service account.
+
 **Optional service** — install WinSW **3** on `PATH`. In an elevated PowerShell window, explicitly select the Windows account that owns the data and CLI credentials, **not LocalSystem**. For a Release, set `$root` as above and run:
 
 ```powershell

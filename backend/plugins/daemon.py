@@ -63,8 +63,17 @@ class ServiceProcess:
         return await self._process.wait()
 
     async def stop(self):
-        self._process.stdin.close()
-        await self.wait()
+        if not process_control.IS_WINDOWS:
+            self._process.stdin.close()
+            await self.wait()
+            return
+        try:
+            self._process.stdin.close()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.wait(), SERVICE_CLOSE_TIMEOUT)
+        finally:
+            # Captured pipes can stay paused after the watchdog exits.
+            self._process._transport.close()
 
 
 class ServiceSupervisor:
@@ -287,40 +296,45 @@ class ServiceSupervisor:
                 probe.cancel()
             await asyncio.gather(*probes, return_exceptions=True)
             processes = tuple(self.processes.items())
-            for process, _ in processes:
-                try:
-                    process._process.stdin.close()
-                except OSError:
-                    logger.warning("关闭服务看门狗输入管道失败")
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(
-                        *(watch for _, watch in processes), return_exceptions=True
-                    ),
-                    timeout=SERVICE_CLOSE_TIMEOUT,
-                )
-            except TimeoutError:
-                logger.warning("等待服务看门狗退出超时")
-
-            remaining = [
-                process for process, _ in processes if process.returncode is None
-            ]
-            for process in remaining:
-                try:
-                    process._process.kill()
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    logger.warning("强制终止服务看门狗失败")
-            if remaining:
+                for process, _ in processes:
+                    try:
+                        process._process.stdin.close()
+                    except OSError:
+                        logger.warning("关闭服务看门狗输入管道失败")
                 try:
                     await asyncio.wait_for(
                         asyncio.gather(
-                            *(process.wait() for process in remaining),
-                            return_exceptions=True,
+                            *(watch for _, watch in processes), return_exceptions=True
                         ),
-                        timeout=WATCHDOG_REAP_TIMEOUT,
+                        timeout=SERVICE_CLOSE_TIMEOUT,
                     )
                 except TimeoutError:
-                    logger.warning("等待强制终止的服务看门狗超时")
-            self.processes.clear()
+                    logger.warning("等待服务看门狗退出超时")
+
+                remaining = [
+                    process for process, _ in processes if process.returncode is None
+                ]
+                for process in remaining:
+                    try:
+                        process._process.kill()
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        logger.warning("强制终止服务看门狗失败")
+                if remaining:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(
+                                *(process.wait() for process in remaining),
+                                return_exceptions=True,
+                            ),
+                            timeout=WATCHDOG_REAP_TIMEOUT,
+                        )
+                    except TimeoutError:
+                        logger.warning("等待强制终止的服务看门狗超时")
+            finally:
+                if process_control.IS_WINDOWS:
+                    for process, _ in processes:
+                        process._process._transport.close()
+                self.processes.clear()

@@ -8,7 +8,7 @@ Supports:
 - Bidirectional `elicitation/create` (mode="form") -> Neko `present_options` card mapping
 - `session/request_permission` gated fail-closed through Neko L0-L3 safety policy & ApprovalBroker
 - `session/set_config_option` for `contextTier` (`default` / `long_context`), `model`, `reasoning_effort`
-- `--additional-mcp-config`, `--disable-builtin-mcps`, `--secret-env-vars`, live usage events
+- `--additional-mcp-config`, `--disable-builtin-mcps`, `--secret-env-vars`, per-prompt usage events
 """
 
 from __future__ import annotations
@@ -61,6 +61,7 @@ logger = logging.getLogger(__name__)
 
 IDLE_SECONDS = 90
 CANCEL_SECONDS = 5
+_PRE_EXECUTION_REJECTIONS = frozenset({-32600, -32601, -32602})
 _AUTH_ENV_KEYS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 _SECRET_ENV_REDACT_NAMES = (
     "COPILOT_GITHUB_TOKEN",
@@ -618,6 +619,16 @@ class _Projection:
         self.session_idle = False
         self._tool_titles: dict[str, str] = {}
 
+    def usage_event(self) -> RuntimeEvent | None:
+        sample = self.usage_totals.copy()
+        context = self.context_tokens if self.context_tokens is not None else sample.get("input_tokens")
+        if not sample and context is None:
+            return None
+        tokens = sample.get("total_tokens", sample.get("input_tokens", 0) + sample.get("output_tokens", 0))
+        if context is not None:
+            sample["context_tokens"] = context
+        return RuntimeEvent("usage", tokens if self.usage_totals else None, sample)
+
     def delta(self, text: str, message_id: str | None = None) -> RuntimeEvent | None:
         if not text:
             return None
@@ -781,6 +792,8 @@ class Connection:
         self.home = home
         self.stack = AsyncExitStack()
         self.session = ""
+        self.context_tier: str | None = "default"
+        self.prompt_has_permission_request = False
         self.channel: _CopilotRpcChannel | None = None
         self.images = False
         self.load_session_supported = False
@@ -954,6 +967,8 @@ class Connection:
         if method == "elicitation/create":
             return await self._handle_elicitation(params)
         if method == "session/request_permission":
+            if params.get("sessionId") == self.session:
+                self.prompt_has_permission_request = True
             return await self._handle_permission(params)
         return None
 
@@ -1151,13 +1166,12 @@ class Connection:
     async def select_session(
         self,
         sid: str,
-        turn: RuntimeTurn,
         cancel: asyncio.Event | None,
     ) -> str:
         assert self.channel is not None
         if self.session:
             if sid and sid == self.session:
-                await self._apply_config_options(turn, cancel)
+                await self._apply_context_tier(cancel)
                 return sid
             with suppress(JsonRpcError):
                 await self.channel.request(
@@ -1187,28 +1201,27 @@ class Connection:
             self.session = _new_session_id(res)
 
         copilot_catalog.update_from_session(res, prompt_images=self.images)
-        await self._apply_config_options(turn, cancel)
+        self.context_tier = next((
+            value for item in res.get("configOptions") or ()
+            if _record(item).get("id") == "contextTier"
+            and (value := _text(item.get("currentValue")))
+        ), None if sid else "default")
+        # A loaded session without a reported tier may still remember long_context.
+        await self._apply_context_tier(cancel)
         self.channel.drain_notifications()
         return self.session
 
-    async def _apply_config_options(
-        self, turn: RuntimeTurn, cancel: asyncio.Event | None
-    ) -> None:
-        assert self.channel is not None
-        if not self.session:
-            return
+    async def _apply_context_tier(self, cancel: asyncio.Event | None) -> None:
         tier = copilot_catalog.default_context_tier()
-        if tier and tier != "default":
-            with suppress(JsonRpcError):
-                await self.channel.request(
-                    "session/set_config_option",
-                    {
-                        "sessionId": self.session,
-                        "configId": "contextTier",
-                        "value": tier,
-                    },
-                    cancel_event=cancel,
-                )
+        if tier == self.context_tier:
+            return
+        try:
+            await self.set_config_option("contextTier", tier, cancel)
+        except JsonRpcError:
+            if tier == "default":
+                # Do not run a default-tier turn in a session that could not be reset.
+                raise CopilotResumeRejected("copilot.resume") from None
+            # Older ACP builds may not expose the optional long-context setting.
 
     async def set_config_option(
         self, config_id: str, value: str, cancel: asyncio.Event | None = None
@@ -1216,11 +1229,14 @@ class Connection:
         """Explicitly update an ACP session configuration option (e.g., contextTier)."""
         if self.channel is None or not self.session:
             raise RuntimeFailure("Copilot 会话未就绪")
-        return await self.channel.request(
+        result = await self.channel.request(
             "session/set_config_option",
             {"sessionId": self.session, "configId": config_id, "value": value},
             cancel_event=cancel,
         )
+        if config_id == "contextTier":
+            self.context_tier = value
+        return result
 
     async def steer_in_place(
         self,
@@ -1530,21 +1546,8 @@ def _translate_notification(
         used = update.get("used")
         if type(used) is int and used >= 0:
             projection.context_tokens = used
-        if sample or projection.context_tokens is not None:
-            projection.usage_totals.update(sample)
-            if projection.context_tokens is not None:
-                sample["context_tokens"] = projection.context_tokens
-            elif "input_tokens" in sample:
-                sample["context_tokens"] = sample["input_tokens"]
-            tokens = sample.get(
-                "total_tokens",
-                sample.get("input_tokens", 0) + sample.get("output_tokens", 0),
-            )
-            return RuntimeEvent(
-                "usage",
-                tokens if (sample.keys() - {"context_tokens"}) else None,
-                sample,
-            )
+        # ACP reports partial cumulative snapshots; runner and telemetry sum events.
+        projection.usage_totals.update(sample)
     return None
 
 
@@ -1667,15 +1670,24 @@ async def _run_prompt_with_steering(
     frames: deque[tuple[str, Any]] = deque()
     last_activity = loop.time()
     interrupted = False
+    execution_observed = False
+    current.prompt_has_permission_request = False
 
     def receive(packet: dict[str, Any]) -> None:
-        nonlocal last_activity, delivery
+        nonlocal last_activity, delivery, execution_observed
         if packet.get("method") not in ("session/update", "github.com/copilot/sessionEvent"):
             return
         params = _record(packet.get("params"))
         if params.get("sessionId", current.session) != current.session:
             return
         last_activity = loop.time()
+        if (packet["method"] == "session/update"
+                and _record(params.get("update")).get("sessionUpdate") not in
+                (None, "config_option_update", "available_commands_update", "current_mode_update")) or (
+                    packet["method"] == "github.com/copilot/sessionEvent" and not params.get("agentId")
+                    and (params.get("type") or _record(params.get("event")).get("type")) == "assistant.turn_start"
+                ):
+            execution_observed = True
         if len(frames) >= 2000:
             raise RuntimeFailure("Copilot ACP 流事件积压")
         # Account/config changes and late subagent traffic are not prompt acknowledgements.
@@ -1734,7 +1746,8 @@ async def _run_prompt_with_steering(
             try:
                 result = await current.steer_in_place(item.blocks, on_sent=item.sent)
             except JsonRpcError as exc:
-                item.unconfirmed = False
+                if exc.code in _PRE_EXECUTION_REJECTIONS:
+                    item.unconfirmed = False
                 if exc.code != -32601:
                     raise
                 current.steering_supported = False
@@ -1779,10 +1792,12 @@ async def _run_prompt_with_steering(
             if task.done():
                 try:
                     result = task.result()
-                except JsonRpcError:
-                    inbox.prompt_transmitted = False
-                    if delivery is not None:
-                        delivery.unconfirmed = False
+                except JsonRpcError as exc:
+                    if (exc.code in _PRE_EXECUTION_REJECTIONS and not execution_observed
+                            and not current.prompt_has_permission_request):
+                        inbox.prompt_transmitted = False
+                        if delivery is not None:
+                            delivery.unconfirmed = False
                     raise
                 reason = _stop_reason(result)
                 if not _text(result.get("stopReason")):
@@ -1941,6 +1956,8 @@ async def _stream_prompts(
             turn_text = "".join(projection.chunks)
             cancelled = (cancel and cancel.is_set()) or reason == "cancelled" and not interrupted
             failed = reason in ("refusal", "max_turn_requests", "max_tokens", "error")
+            if usage := projection.usage_event():
+                yield usage
             await inbox.complete(turn_text, "cancelled" if cancelled else "failed" if failed else "done")
             if projection.usage_totals:
                 copilot_catalog.record_usage_sample({**projection.usage_totals, "model": turn.model})
@@ -2012,7 +2029,7 @@ class CopilotAcpAdapter:
                     resumed = False
                     try:
                         sid = await wait_or_cancel(
-                            current.select_session(turn.session_id, turn, cancel_event),
+                            current.select_session(turn.session_id, cancel_event),
                             cancel_event,
                         )
                         resumed = bool(turn.session_id)
@@ -2020,7 +2037,7 @@ class CopilotAcpAdapter:
                         if turn.require_session:
                             raise
                         sid = await wait_or_cancel(
-                            current.select_session("", turn, cancel_event),
+                            current.select_session("", cancel_event),
                             cancel_event,
                         )
                         resumed = False

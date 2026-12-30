@@ -34,53 +34,38 @@ def list_adapters() -> dict[str, RuntimeAdapter]:
     return _ADAPTERS | {pid: r.adapter for pid, r in registry.snapshot().items()}
 
 
+def _preferred_runtime() -> str | None:
+    section = config.read_toml_config().get("server")
+    return section.get("runtime") if isinstance(section, dict) else None
+
+
 def resolve_auto_provider(
     *,
     fast_ollama: str | None = None,
     strong_ollama: str | None = None,
 ) -> str:
-    """Choose the best live provider for 'auto' ('智能自动') routing.
+    """Route to configured APIs or a local runtime; Copilot needs an attested login."""
+    # Import lazily: provider diagnostics also depend on the adapter package.
+    from backend.runtime import providers
 
-    Priority:
-      1. DeepSeek when explicitly enabled via FAST_PROVIDER=deepseek + API key
-      2. Local Ollama when OLLAMA_FAST_MODEL or OLLAMA_STRONG_MODEL is configured
-      3. Configured default runtime from ROOT/config.toml [server].runtime (e.g. 'codex')
-      4. Local Codex CLI if installed
-      5. Local Claude Code (--bare) if installed & ANTHROPIC_API_KEY configured
-      6. Local AGY CLI if installed
-      7. Rule-only 'local' fallback
-    """
     if config.USE_DEEPSEEK and config.DEEPSEEK_API_KEY:
         return "deepseek"
-    has_ollama = bool(
-        (fast_ollama if fast_ollama is not None else os.getenv("OLLAMA_FAST_MODEL", ""))
-        or (
-            strong_ollama
-            if strong_ollama is not None
-            else os.getenv("OLLAMA_STRONG_MODEL", "")
-        )
-    )
-    if has_ollama:
+    if (
+        (fast_ollama if fast_ollama is not None else os.getenv("OLLAMA_FAST_MODEL", "")).strip()
+        or (strong_ollama if strong_ollama is not None else os.getenv("OLLAMA_STRONG_MODEL", "")).strip()
+    ):
         return "ollama"
-    toml_runtime = (
-        (config.read_toml_config().get("server") or {}).get("runtime", "")
-        if isinstance(config.read_toml_config().get("server"), dict)
-        else ""
-    )
-    if toml_runtime == "codex" and config.CODEX_BIN:
-        return "codex"
-    if toml_runtime == "copilot" and _ADAPTERS["copilot"].is_configured():
-        return "copilot"
-    if toml_runtime == "claude" and _ADAPTERS["claude"].is_configured():
-        return "claude"
-    if toml_runtime == "dsh" and _ADAPTERS["dsh"].is_configured():
-        return "dsh"
-    if config.CODEX_BIN:
-        return "codex"
-    if _ADAPTERS["copilot"].is_configured():
-        return "copilot"
-    if _ADAPTERS["claude"].is_configured():
-        return "claude"
-    if config.AGY_BIN:
-        return "agy"
+    preferred = _preferred_runtime()
+    ready = {
+        "codex": lambda: bool(config.CODEX_BIN),
+        "copilot": providers.copilot_ready,
+        "claude": _ADAPTERS["claude"].is_configured,
+        "dsh": _ADAPTERS["dsh"].is_configured,
+        "agy": lambda: bool(config.AGY_BIN),
+    }
+    if preferred in ("codex", "copilot", "claude", "dsh") and ready[preferred]():
+        return preferred
+    for name in ("codex", "copilot", "claude", "agy"):
+        if name != preferred and ready[name]():
+            return name
     return "local"

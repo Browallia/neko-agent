@@ -5,11 +5,13 @@ import sys
 
 import pytest
 
-from backend.core import config
+from backend.core import config, fs_security
 
 
 @pytest.fixture(autouse=True)
 def isolate_local_runtimes(monkeypatch, tmp_path):
+    if fs_security.IS_WINDOWS:
+        fs_security.protect_private_path(tmp_path, is_dir=True)
     for name in ("CODEX_BIN", "CLAUDE_BIN", "COPILOT_BIN", "AGY_BIN", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.setattr(config, name, "")
         monkeypatch.setenv(name, "")

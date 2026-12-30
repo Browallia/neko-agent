@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import secrets
 import shlex
@@ -38,6 +39,7 @@ _COPILOT_PROBE_TTL = 30.0
 _copilot_probe_task: asyncio.Task[dict] | None = None
 _copilot_probe_key: tuple | None = None
 _copilot_probe_until = 0.0
+_copilot_last_check: tuple[tuple, str, float] | None = None
 _PROBE_ERRORS = (
     OSError,
     httpx.HTTPError,
@@ -173,11 +175,14 @@ def _copilot_account_key(exe: str, home: Path) -> tuple:
         modified = (home / "config.json").stat().st_mtime_ns
     except OSError:
         modified = None
-    return exe, home, modified
+    # Environment authentication can change without touching config.json. Do not cache the tokens.
+    auth_environment = hash(tuple(os.getenv(name) for name in copilot_adapter._AUTH_ENV_KEYS))
+    return exe, home, modified, auth_environment
 
 
 async def _invalidate_copilot_probe() -> None:
-    global _copilot_probe_task, _copilot_probe_key
+    global _copilot_probe_task, _copilot_probe_key, _copilot_last_check
+    _copilot_last_check = None
     task, _copilot_probe_task = _copilot_probe_task, None
     _copilot_probe_key = None
     if task and not task.done() and task.get_loop() is asyncio.get_running_loop():
@@ -186,7 +191,7 @@ async def _invalidate_copilot_probe() -> None:
 
 
 async def _probe_copilot(exe: str, home: Path, budget_sec: float = 25.0) -> dict:
-    global _copilot_probe_until, _copilot_probe_key
+    global _copilot_probe_until, _copilot_last_check
     status = {"command": _copilot_login_command(exe, home)}
     try:
         health = await copilot_adapter.probe_isolated_health(timeout=budget_sec)
@@ -199,29 +204,58 @@ async def _probe_copilot(exe: str, home: Path, budget_sec: float = 25.0) -> dict
     except (OSError, ValueError, RuntimeError, TypeError):
         status.update(status="unavailable", notice="未能完成检测，请稍后重试")
     if _copilot_probe_task is asyncio.current_task():
-        _copilot_probe_key = _copilot_account_key(exe, home)
+        key = _copilot_account_key(exe, home)
+        if _copilot_probe_key != key:
+            # Account changed during the probe; do not attest the new identity.
+            return {**status, "status": "unavailable"}
         _copilot_probe_until = time.monotonic() + _COPILOT_PROBE_TTL
+        _copilot_last_check = (key, status["status"], _copilot_probe_until + _COPILOT_PROBE_TTL)
     return status
+
+
+def _start_copilot_probe(exe, home, key) -> asyncio.Task[dict]:
+    global _copilot_probe_task, _copilot_probe_key
+    task = _copilot_probe_task
+    loop = asyncio.get_running_loop()
+    if (
+        task is None or task.cancelled() or _copilot_probe_key != key
+        or task.done() and time.monotonic() >= _copilot_probe_until
+        or not task.done() and task.get_loop() is not loop
+    ):
+        if task is not None and not task.done() and task.get_loop() is loop:
+            task.cancel()
+        _copilot_probe_key = key
+        task = _copilot_probe_task = loop.create_task(_probe_copilot(exe, home), context=Context())
+    return task
+
+
+def copilot_ready() -> bool:
+    """Use account-scoped readiness without waiting for a subprocess on the hot path."""
+    exe = binary("copilot")
+    if not exe or "copilot" in _sessions:
+        return False
+    home = config.resolve_copilot_home()
+    key = _copilot_account_key(exe, home)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass  # A synchronous worker can read readiness, not launch an async probe.
+    else:
+        _start_copilot_probe(exe, home, key)
+    # Keep a fresh attestation for the same account during the bounded refresh.
+    last = _copilot_last_check
+    return bool(last and last[0] == key and last[1] == "ready" and time.monotonic() < last[2])
 
 
 async def probe_copilot_async(*, budget_sec: float = 25.0) -> dict:
     """Share one probe; a short panel wait must not cancel it for other callers."""
-    global _copilot_probe_task, _copilot_probe_key
     exe = binary("copilot")
     if not exe:
         return {"status": "not_installed"}
     home = config.resolve_copilot_home()
     if "copilot" in _sessions:
         return {"command": _copilot_login_command(exe, home), "status": "logged_out"}
-    key = _copilot_account_key(exe, home)
-    task = _copilot_probe_task
-    if (
-        task is None or task.cancelled() or _copilot_probe_key != key
-        or task.done() and time.monotonic() >= _copilot_probe_until
-        or not task.done() and task.get_loop() is not asyncio.get_running_loop()
-    ):
-        _copilot_probe_key = key
-        task = _copilot_probe_task = asyncio.create_task(_probe_copilot(exe, home), context=Context())
+    task = _start_copilot_probe(exe, home, _copilot_account_key(exe, home))
     if not task.done():
         await asyncio.wait((task,), timeout=budget_sec)
     if not task.done() or task.cancelled() or task is not _copilot_probe_task:

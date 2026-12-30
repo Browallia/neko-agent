@@ -784,16 +784,12 @@ async def _serve_resident_http(server, reloader, fd: int | None):
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from starlette.responses import Response
 
-    if fd is None:
-        listener = socket.socket()
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(64)
-        sys.stdout.write(json.dumps({"port": listener.getsockname()[1]}) + "\n")
-        sys.stdout.flush()
-    else:
-        listener = socket.socket(fileno=fd)
-
-    with listener:
+    with socket.socket(fileno=fd) as listener:
+        if fd is None:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(64)
+            sys.stdout.write(json.dumps({"port": listener.getsockname()[1]}) + "\n")
+            sys.stdout.flush()
         host = f"127.0.0.1:{listener.getsockname()[1]}".encode()
         manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
         post_only = os.getenv("NEKO_APP_HTTP_POST_ONLY") == "1"

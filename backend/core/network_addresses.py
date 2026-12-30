@@ -42,8 +42,8 @@ IfAddrs._fields_ = [
 ]
 
 
-def _windows_interface_addresses():
-    """Enumerate up Windows network adapters via Win32 GetAdaptersAddresses."""
+_get_adapters_addresses = None
+if sys.platform == "win32":
     from ctypes import wintypes
 
     class _SOCKET_ADDRESS(ctypes.Structure):
@@ -82,20 +82,27 @@ def _windows_interface_addresses():
         ("OperStatus", ctypes.c_int),
     ]
 
+    # Load once: dropping a ctypes.WinDLL object does not balance LoadLibrary.
     try:
-        iphlpapi = ctypes.WinDLL("iphlpapi")
-        get_adapters = iphlpapi.GetAdaptersAddresses
+        _get_adapters_addresses = ctypes.WinDLL("iphlpapi").GetAdaptersAddresses
     except (OSError, AttributeError):
-        return []
-    get_adapters.argtypes = [
-        wintypes.ULONG,
-        wintypes.ULONG,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.ULONG),
-    ]
-    get_adapters.restype = wintypes.ULONG
+        pass
+    else:
+        _get_adapters_addresses.argtypes = [
+            wintypes.ULONG,
+            wintypes.ULONG,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        _get_adapters_addresses.restype = wintypes.ULONG
 
+
+def _windows_interface_addresses():
+    """Enumerate up Windows network adapters via Win32 GetAdaptersAddresses."""
+    get_adapters = _get_adapters_addresses
+    if get_adapters is None:
+        return []
     flags = 0x0002 | 0x0004 | 0x0010  # SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER
     size = wintypes.ULONG(32768)
     buf = ctypes.create_string_buffer(size.value)

@@ -275,13 +275,50 @@ def _switch_junction_safely(link: Path, target: Path) -> None:
             os.rmdir(candidate)
 
 
-def prepare_venv(path: Path, requirements: Path) -> None:
+def _ordinary_directory(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _venv_is_referenced(root: Path, target: Path) -> bool:
+    releases = root / "releases"
+    if os.path.lexists(releases) and not _ordinary_directory(releases):
+        raise ValueError(f"Refusing to inspect a non-directory or reparse point: {releases}")
+    slots = [slot for slot in releases.glob("v*") if TAG.fullmatch(slot.name)]
+    slots += [root / "current", root / ".current.prev", *root.glob(".current.prev.*"),
+              *root.glob(".current.next.*")]
+    for slot in slots:
+        if not (slot / "start.ps1").is_file():
+            continue
+        for link in (slot / ".venv", *slot.glob("..venv.prev*"), *slot.glob("..venv.next.*")):
+            if os.path.lexists(link) and link.resolve() == target:
+                return True
+    return False
+
+
+def prepare_venv(path: Path, requirements: Path, *, quarantine: Path) -> None:
+    """Under the install lock, retire an unreferenced partial venv and rebuild in place."""
     ready = path / ".neko-ready"
     python = path / "Scripts" / "python.exe"
-    if path.exists():
-        if not ready.is_file() or not python.is_file():
-            raise ValueError(f"unusable dependency environment: {path}")
-        return
+    if not _ordinary_directory(path.parent):
+        raise ValueError(f"Invalid dependency cache directory: {path.parent}")
+    if os.path.lexists(path):
+        if not _ordinary_directory(path):
+            raise ValueError(f"Refusing to replace a non-directory or reparse point: {path}")
+        if os.path.lexists(ready):
+            if ready.is_symlink() or not ready.is_file() or not python.is_file():
+                raise ValueError(f"unusable dependency environment: {path}")
+            return
+        if _venv_is_referenced(path.parent.parent, path.resolve(strict=True)):
+            raise ValueError(f"An installed Release still references this dependency environment: {path}")
+        # Rename only the discarded tree. Windows venv scripts embed their
+        # install path, so the replacement must be built at its final path.
+        path.rename(quarantine / "interrupted-venv")
     try:
         subprocess.run([sys.executable, "-m", "venv", str(path)], check=True)
         subprocess.run([str(python), "-I", "-m", "pip", "--version"], check=True)
@@ -408,7 +445,7 @@ def main() -> None:
             raise ValueError("Release dependency hash mismatch")
         venv = root / "venvs" / manifest["deps_sha256"]
         venv.parent.mkdir(parents=True, exist_ok=True)
-        prepare_venv(venv, requirements)
+        prepare_venv(venv, requirements, quarantine=stage)
         if not slot.exists():
             staged.rename(slot)
         slot_venv = slot / ".venv"

@@ -141,24 +141,25 @@ async def terminate_process_group(
             proc.stdin.close()
     if process_control.IS_WINDOWS:
         try:
-            if job and job.contains(proc.pid) and proc.returncode is None and grace > 0:
-                # Let a cooperative child exit on stdin EOF first.
-                with suppress(TimeoutError, OSError):
-                    await asyncio.wait_for(proc.wait(), timeout=min(grace, 0.8))
-        finally:
             try:
-                # The leader may be gone while its descendants still own pipes.
-                process_control.terminate_process_tree(proc.pid, job=job, force=True)
+                if job and job.contains(proc.pid) and proc.returncode is None and grace > 0:
+                    # Let a cooperative child exit on stdin EOF first.
+                    with suppress(TimeoutError, OSError):
+                        await asyncio.wait_for(proc.wait(), timeout=min(grace, 0.8))
             finally:
-                if job is not None:
-                    job.close()
-                    proc._neko_job = None
-        with suppress(TimeoutError):
-            async with asyncio.timeout(1.5):
-                await _drain_process(proc)
-        # wait() can return immediately for a reaped leader even if a captured
-        # stderr writer is still held outside the Job.
-        proc._transport.close()
+                try:
+                    # The leader may be gone while its descendants still own pipes.
+                    process_control.terminate_process_tree(proc.pid, job=job, force=True)
+                finally:
+                    if job is not None:
+                        job.close()
+                        proc._neko_job = None
+            with suppress(TimeoutError):
+                async with asyncio.timeout(1.5):
+                    await _drain_process(proc)
+        finally:
+            # Even cancellation or a failed wait must release captured pipes.
+            proc._transport.close()
         return
     if proc.returncode is None:
         try:
@@ -246,15 +247,17 @@ async def managed_process(
         try:
             await asyncio.shield(reap)
         finally:
-            await reap
-            if stderr_task is not None:
-                stderr_task.cancel()
-                drained = asyncio.gather(stderr_task, return_exceptions=True)
-                if process_control.IS_WINDOWS:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(drained, 0.25)
-                else:
-                    await drained
+            try:
+                await reap
+            finally:
+                if stderr_task is not None:
+                    stderr_task.cancel()
+                    drained = asyncio.gather(stderr_task, return_exceptions=True)
+                    if process_control.IS_WINDOWS:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(drained, 0.25)
+                    else:
+                        await drained
 
 
 def _stderr_suffix(proc: asyncio.subprocess.Process, workdir: str | None = None) -> str:

@@ -27,6 +27,11 @@ from backend.core import (
 )
 from backend.core.config import ROOT, STT_DEFAULTS
 from backend.core.context_budget import complete_lines
+from backend.core.storage_acl import (
+    prepare_data_root,
+    verify_database,
+    verify_upload_directory,
+)
 from backend.knowledge import topics
 from backend.knowledge.router import LABELS
 from backend.runtime import budget_guard
@@ -200,7 +205,9 @@ def check_stage_deadline():
 @contextmanager
 def database():
     check_stage_deadline()
-    with closing(sqlite3.connect(ROOT / "agent.sqlite3", timeout=15, factory=Connection)) as db:
+    path = ROOT / "agent.sqlite3"
+    verify_database(path)
+    with closing(sqlite3.connect(path, timeout=15, factory=Connection)) as db:
         db.notifications = set()
         db.decision_notifications = {}
         db.domain_notifications = []
@@ -291,10 +298,11 @@ def save_upload_file(message_id: int, name: str, data: bytes, *, attachment_id: 
     day_dir = ROOT / "uploads" / date.today().strftime("%Y%m%d")
     if fs_security.is_symlink_or_reparse(day_dir.parent) or fs_security.is_symlink_or_reparse(day_dir):
         raise OSError("Invalid upload directory")
+    verify_upload_directory(ROOT, day_dir)
     day_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if attachment_id is None:
         target = day_dir / f"{message_id}-{safe}"
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = fs_security.open_regular_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     else:
         fd, path = tempfile.mkstemp(prefix=f"{message_id}-{attachment_id}-", suffix=f"-{safe}", dir=day_dir)
         target = Path(path)
@@ -700,7 +708,7 @@ def _init_dag(db):
 
 
 def init():
-    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    prepare_data_root(ROOT)
     for folder in ("topics", "archive", "dreams", "raw", "wiki"):
         (MEM / folder).mkdir(exist_ok=True, parents=True)
     if not (MEM / "profile.md").exists():

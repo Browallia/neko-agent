@@ -70,7 +70,6 @@ jobs:
         run: |
           $env:PYTHONPATH = $PWD.Path
           $testHome = Join-Path $env:RUNNER_TEMP "neko-win-tests-$(Get-Random)"
-          New-Item -ItemType Directory -Force -Path $testHome | Out-Null
           $env:PERSONAL_AGENT_HOME = $testHome
           .\.venv\Scripts\python.exe -m pytest -p no:asyncio -q -rs `
             tests\test_windows_platform.py tests\test_app_mcp_routes.py tests\test_guardrails.py `

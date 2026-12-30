@@ -97,6 +97,7 @@ def _fsync_dir(directory: Path) -> None:
 
 def _create_private_token_file(path: Path) -> str:
     parent = path.parent
+    fs_security.ensure_private_data_root(parent)
     if fs_security.is_symlink_or_reparse(parent):
         raise ValueError(f"{parent} must not be a symbolic link")
     parent_existed = parent.exists()

@@ -38,6 +38,8 @@ if IS_WINDOWS:
     _SE_DACL_PROTECTED = 0x1000
     _OBJECT_INHERIT_ACE = 0x01
     _CONTAINER_INHERIT_ACE = 0x02
+    _NO_PROPAGATE_INHERIT_ACE = 0x04
+    _INHERIT_ONLY_ACE = 0x08
     _FILE_ALL_ACCESS = 0x001F01FF
     _WRITE_ACCESS_MASK = (
         0x00000002  # FILE_WRITE_DATA / FILE_ADD_FILE
@@ -203,6 +205,8 @@ if IS_WINDOWS:
         wintypes.HANDLE,
     ]
     _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SECURITY_ATTRIBUTES)]
+    _kernel32.CreateDirectoryW.restype = wintypes.BOOL
 
     _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         wintypes.LPCWSTR,
@@ -361,8 +365,9 @@ if IS_WINDOWS:
         return acl_buf
 
     def _inspect_windows_acl(
-        path: Path | None, fd: int | None, *, secret: bool = False
-    ) -> tuple[str, list[tuple[str, int]] | None]:
+        path: Path | None, fd: int | None, *, secret: bool = False, data: bool = False,
+        protected: bool = False,
+    ) -> tuple[str, list[tuple[str, int, int]] | None]:
         """Return (owner_sid, allow_aces) where allow_aces is None if DACL is NULL."""
         owner_ptr = ctypes.c_void_p()
         dacl_ptr = ctypes.c_void_p()
@@ -405,7 +410,7 @@ if IS_WINDOWS:
                 raise ctypes.WinError(ctypes.get_last_error())
             if not control.value & _SE_DACL_PRESENT or not dacl_ptr.value:
                 return owner_sid, None
-            if secret and not control.value & _SE_DACL_PROTECTED:
+            if (secret or protected) and not control.value & _SE_DACL_PROTECTED:
                 raise ValueError(f"{path} has overly permissive permissions (unprotected DACL)")
             acl_info = _ACL_SIZE_INFORMATION()
             if not _advapi32.GetAclInformation(
@@ -415,23 +420,23 @@ if IS_WINDOWS:
                 2,  # AclSizeInformation
             ):
                 raise ctypes.WinError(ctypes.get_last_error())
-            allow_aces: list[tuple[str, int]] = []
+            allow_aces: list[tuple[str, int, int]] = []
             for idx in range(acl_info.AceCount):
                 ace_ptr = ctypes.c_void_p()
                 if not _advapi32.GetAce(dacl_ptr.value, idx, ctypes.byref(ace_ptr)):
                     raise ctypes.WinError(ctypes.get_last_error())
                 header = ctypes.cast(ace_ptr.value, ctypes.POINTER(_ACE_HEADER)).contents
-                if secret:
+                if secret or data:
                     if header.AceType not in (_ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE):
                         raise ValueError(f"{path} has unsupported DACL ACE type {header.AceType}")
-                    if header.AceFlags & _INHERITED_ACE:
+                    if secret and header.AceFlags & _INHERITED_ACE:
                         raise ValueError(f"{path} has overly permissive permissions (inherited ACE)")
                 if header.AceType == _ACCESS_ALLOWED_ACE_TYPE:
                     ace = ctypes.cast(
                         ace_ptr.value, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
                     ).contents
                     sid_addr = ace_ptr.value + _ACCESS_ALLOWED_ACE.SidStart.offset
-                    allow_aces.append((_sid_to_string(sid_addr), int(ace.Mask)))
+                    allow_aces.append((_sid_to_string(sid_addr), int(ace.Mask), int(header.AceFlags)))
             return owner_sid, allow_aces
         finally:
             if sd_ptr.value:
@@ -483,11 +488,12 @@ if IS_WINDOWS:
             raise
 
     @contextmanager
-    def _private_attributes():
+    def _private_attributes(*, is_dir=False):
         _, user_sid, _ = _current_token_sids()
         descriptor = ctypes.c_void_p()
+        inheritance = "OICI" if is_dir else ""
         if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            f"D:P(A;;FA;;;{user_sid})", _SDDL_REVISION_1, ctypes.byref(descriptor), None
+            f"D:P(A;{inheritance};FA;;;{user_sid})", _SDDL_REVISION_1, ctypes.byref(descriptor), None
         ):
             raise ctypes.WinError(ctypes.get_last_error())
         try:
@@ -696,6 +702,8 @@ def verify_private_path(
     fd: int | None = None,
     secret: bool = True,
     is_dir: bool = False,
+    data: bool = False,
+    protected: bool = False,
 ) -> None:
     """Fail-closed check that `path` is not a link, has expected type, owner, and strict permissions."""
     if is_symlink_or_reparse(path):
@@ -722,20 +730,36 @@ def verify_private_path(
         return
 
     try:
-        owner_sid, allow_aces = _inspect_windows_acl(path, fd, secret=secret)
+        owner_sid, allow_aces = _inspect_windows_acl(path, fd, secret=secret, data=data, protected=protected)
+    except FileNotFoundError:
+        raise
     except OSError as exc:
         raise ValueError(f"{path} NTFS ACL could not be verified") from exc
     _, user_sid, token_owner_sid = _current_token_sids()
-    if owner_sid not in {user_sid, token_owner_sid}:
-        raise ValueError(f"{path} must be owned by the current user ({user_sid})")
+    allowed_owners = {user_sid, token_owner_sid}
+    if data and not protected:
+        # Administrators and SYSTEM can provision files for a non-admin service.
+        allowed_owners |= {_SYSTEM_SID, _ADMINS_SID}
+    if owner_sid not in allowed_owners:
+        raise ValueError(f"{path} is not owned by the running account or a permitted administrator ({user_sid})")
     if allow_aces is None:
         raise ValueError(
             f"{path} has overly permissive permissions (NULL DACL); "
             f'run `icacls "{path}" /inheritance:r /grant:r "*{user_sid}:F"`'
         )
-    if secret:
+    if data:
+        allowed_sids = {user_sid, _SYSTEM_SID, _ADMINS_SID}
+        if any(mask and sid not in allowed_sids for sid, mask, _ in allow_aces):
+            raise ValueError(f"{path} grants access outside the service account, SYSTEM, and Administrators")
+        if is_dir:
+            inherit = _OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE
+            flags_mask = inherit | _NO_PROPAGATE_INHERIT_ACE | _INHERIT_ONLY_ACE
+            if not any(sid == user_sid and mask & _FILE_ALL_ACCESS == _FILE_ALL_ACCESS
+                       and flags & flags_mask == inherit for sid, mask, flags in allow_aces):
+                raise ValueError(f"{path} needs a full-control ACE for {user_sid} inherited by files and folders")
+    elif secret:
         allowed_sids = {user_sid}
-        for trustee_sid, mask in allow_aces:
+        for trustee_sid, mask, _ in allow_aces:
             if mask and trustee_sid not in allowed_sids:
                 raise ValueError(
                     f"{path} has overly permissive permissions (ACE for {trustee_sid}); "
@@ -743,7 +767,7 @@ def verify_private_path(
                 )
     else:
         privileged_sids = {user_sid, token_owner_sid, _SYSTEM_SID, _ADMINS_SID}
-        for trustee_sid, mask in allow_aces:
+        for trustee_sid, mask, _ in allow_aces:
             if trustee_sid not in privileged_sids and (mask & _WRITE_ACCESS_MASK):
                 raise ValueError(
                     f"{path} has overly permissive permissions (writable by {trustee_sid}); "
@@ -755,29 +779,52 @@ def ensure_private_dir(path: Path) -> Path:
     """Create `path` if missing with private owner-only permissions and verify it."""
     if is_symlink_or_reparse(path):
         raise ValueError(f"{path} must not be a symbolic link")
-    existed = path.exists()
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not existed:
-        protect_private_path(path, is_dir=True)
+    _make_private_dir(path)
     verify_private_path(path, secret=True, is_dir=True)
     return path
 
 
+def _make_private_dir(path: Path) -> None:
+    if not IS_WINDOWS:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _private_attributes(is_dir=True) as attributes:
+        if not _kernel32.CreateDirectoryW(str(path), attributes):
+            error = ctypes.get_last_error()
+            if error != _ERROR_ALREADY_EXISTS:
+                raise ctypes.WinError(error)
+
+
+def ensure_private_data_root(path: Path) -> None:
+    """Check the Windows service account's protected, inheritable data boundary."""
+    if not IS_WINDOWS:
+        return
+    try:
+        if is_symlink_or_reparse(path):
+            raise ValueError(f"{path} must not be a symbolic link or junction")
+        _make_private_dir(path)
+        verify_private_path(path, secret=False, is_dir=True, data=True, protected=True)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Windows data directory is not private: {exc}. "
+            "Use a new data directory under a trusted parent, or correct its NTFS ACL as the service account. "
+            "Check existing data separately before migrating it."
+        ) from exc
+
+
 def fsync_dir(directory: Path) -> None:
-    """Flush directory entry metadata where supported by the OS."""
+    """Flush directory entry metadata; propagate real I/O failures."""
     if IS_WINDOWS:
         return
-    flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
-    try:
-        dir_fd = os.open(directory, flags)
-    except OSError:
-        return
+    dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(dir_fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS, errno.ENOTSUP):
+            raise
     finally:
         os.close(dir_fd)
 

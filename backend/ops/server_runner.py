@@ -136,7 +136,18 @@ class Server(uvicorn.Server):
 
     async def serve(self, sockets=None):
         self.loop = asyncio.get_running_loop()
-        await super().serve(sockets)
+        try:
+            await super().serve(sockets)
+        finally:
+            await self.close_control()
+            self.loop = None
+
+    async def close_control(self):
+        control = getattr(self, "control", None)
+        if control is not None:
+            self.control = None
+            control.close()
+            await control.wait_closed()
 
     @contextmanager
     def capture_signals(self):
@@ -176,14 +187,10 @@ class Server(uvicorn.Server):
             try:
                 await super().startup(sockets)
             except BaseException:
-                self.control.close()
-                await self.control.wait_closed()
-                self.control = None
+                await self.close_control()
                 raise
             if not self.started:
-                self.control.close()
-                await self.control.wait_closed()
-                self.control = None
+                await self.close_control()
                 return
         else:
             await super().startup(sockets)
@@ -201,10 +208,7 @@ class Server(uvicorn.Server):
 
     async def shutdown(self, sockets=None):
         events.begin_shutdown()
-        control = getattr(self, "control", None)
-        if control is not None:
-            control.close()
-            await control.wait_closed()
+        await self.close_control()
         await super().shutdown(sockets)
 
     async def handle_control(self, reader, writer):
@@ -240,10 +244,11 @@ def main():
                 if not update_gate.transaction(path).get("boot_blocked"):
                     raise
                 continue
-            if not update_gate.transaction(path).get("boot_blocked"):
-                break
-            os.close(fd)
-        stack.callback(os.close, fd)
+            with ExitStack() as attempt:
+                attempt.callback(os.close, fd)
+                if not update_gate.transaction(path).get("boot_blocked"):
+                    stack.enter_context(attempt.pop_all())
+                    break
         control_secret: str | None = None
         control_launch: dict[str, object]
         if fs_security.IS_WINDOWS:

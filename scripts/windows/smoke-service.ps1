@@ -30,8 +30,17 @@ foreach ($path in $repo, $folder, $pythonHome) {
     & icacls.exe $path /grant '*S-1-5-19:(OI)(CI)RX' | Out-Null
     if ($LASTEXITCODE) { throw "Cannot grant LocalService read/execute access to '$path' (icacls: $LASTEXITCODE)." }
 }
-& icacls.exe $data /grant '*S-1-5-19:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE) { throw "Cannot grant LocalService full control of '$data' (icacls: $LASTEXITCODE)." }
+# Discard inherited access without copying it. Keep the service SID and the
+# administrators who install WinSW and read its startup logs.
+$acl = Get-Acl -LiteralPath $data
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($sid in 'S-1-5-19', 'S-1-5-18', 'S-1-5-32-544') {
+    $identity = [Security.Principal.SecurityIdentifier]::new($sid)
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+        $identity, 'FullControl', 'ObjectInherit,ContainerInherit', 'None', 'Allow')
+    $acl.SetAccessRule($rule)
+}
+Set-Acl -LiteralPath $data -AclObject $acl
 & icacls.exe $data /setowner '*S-1-5-19' | Out-Null
 if ($LASTEXITCODE) { throw "Cannot set LocalService as owner of '$data' (icacls: $LASTEXITCODE)." }
 
@@ -93,6 +102,12 @@ try {
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     & $installer -Manager winsw @options -OutputPath $config -Apply
     $old = Wait-Healthy
+    $dbAcl = Get-Acl -LiteralPath (Join-Path $data 'agent.sqlite3')
+    $dbOwner = $dbAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $dbGrants = $dbAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    if ($dbOwner -ne 'S-1-5-19' -or ($dbGrants | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin @('S-1-5-19', 'S-1-5-18', 'S-1-5-32-544')
+    })) { throw 'SQLite ACL is not private to the service account and administrators.' }
     $restart = Invoke-RestMethod "$api/system/restart" -Method Post -NoProxy -TimeoutSec 10
     if ($restart.status -ne 'scheduled') { throw 'Could not schedule a graceful restart.' }
     $new = Wait-Healthy $old

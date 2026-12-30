@@ -1230,3 +1230,53 @@ def test_cli_status_missing_runtime_is_read_only(tmp_path):
     )
     assert json.loads(output) == {"status": "idle"}
     assert not (tmp_path / "runtime").exists()
+
+
+@pytest.mark.skipif(fs_security.IS_WINDOWS, reason="POSIX directory durability")
+@pytest.mark.parametrize("operation", ["backup", "cutover"])
+def test_publish_reports_directory_fsync_failure(tmp_path, monkeypatch, operation):
+    import errno
+    import stat
+
+    from backend.ops import update_deploy
+
+    real_fsync = os.fsync
+
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "directory I/O failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory)
+    if operation == "backup":
+        monkeypatch.setattr(storage, "ROOT", tmp_path)
+        db_path = tmp_path / "agent.sqlite3"
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute("CREATE TABLE proof (value TEXT)")
+        output = tmp_path / "snapshot.sqlite3"
+        with pytest.raises(OSError, match="directory I/O failed") as exc:
+            storage.backup_database(output)
+        assert output.is_file()  # Rename succeeded; only directory fsync failed.
+    else:
+        before, after = (tmp_path / name for name in ("before", "after"))
+        before.mkdir()
+        after.mkdir()
+        output = tmp_path / "current"
+        output.symlink_to(before)
+        with pytest.raises(OSError, match="directory I/O failed") as exc:
+            update_deploy.replace_link(output, after)
+        assert output.resolve() == after
+    assert exc.value.errno == errno.EIO
+
+
+@pytest.mark.skipif(fs_security.IS_WINDOWS, reason="POSIX directory durability")
+def test_directory_fsync_only_tolerates_unsupported_filesystems(tmp_path, monkeypatch):
+    import errno
+
+    def unsupported(fd):
+        raise OSError(errno.ENOTSUP, "not supported")
+
+    monkeypatch.setattr(os, "fsync", unsupported)
+    fs_security.fsync_dir(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        fs_security.fsync_dir(tmp_path / "missing")

@@ -51,8 +51,8 @@ def test_private_dir_and_file_fail_closed_verification(tmp_path):
     fs_security.verify_private_path(secret_file, secret=True, is_dir=False)
 
     if fs_security.IS_WINDOWS:
-        # Newly created file in pytest tmp_path inherits broader ACLs (SYSTEM/Admins/etc.)
-        # and must be rejected fail-closed before protect_private_path is applied.
+        # A regular file inherits even a private parent ACL, but secrets must have
+        # their own protected DACL.
         unprotected = tmp_path / "inherited.txt"
         unprotected.write_text("value\n", encoding="utf-8")
         with pytest.raises(ValueError, match="overly permissive"):
@@ -977,6 +977,22 @@ def test_powershell_offline_install_lock_and_interrupted_swap_recovery(tmp_path,
     assert (current / "start.ps1").is_file()
     assert not list(root.glob(".current.prev.*"))
 
+    # A venv may already contain python.exe when the installer is interrupted.
+    # Referenced environments are left alone; once unused, rebuild at the same path.
+    venv = (slot / ".venv").resolve()
+    ready = venv / ".neko-ready"
+    ready.unlink()
+    sentinel = venv / "interrupted"
+    sentinel.touch()
+    failure = _powershell(*install, check=False)
+    assert failure.returncode and "still references" in failure.stderr
+    assert sentinel.exists() and python.is_file() and not ready.exists()
+    os.rmdir(current)
+    os.rmdir(slot / ".venv")
+    _powershell(*install)
+    assert ready.is_file() and not sentinel.exists()
+    subprocess.run([python, "-I", "-c", "import sys; assert sys.prefix != sys.base_prefix"], check=True, timeout=10)
+
 
 @windows
 def test_slot_switch_validates_before_and_after_publish_and_rolls_back(tmp_path, monkeypatch):
@@ -1423,3 +1439,200 @@ def test_storage_upload_health_and_briefing_work_without_posix_open_flags(tmp_pa
     # 4. POSIX workdir normalization still works on Windows
     assert step_summary.normalize_path("/workspace/demo/private", "/workspace/demo") == "private"
 
+
+
+@windows
+@pytest.mark.parametrize("unsafe_entry", ["root", "db", "wal", "upload_dir", "attachment"])
+def test_windows_data_paths_fail_closed_before_startup(tmp_path, monkeypatch, unsafe_entry):
+    from backend.core import storage
+
+    root = tmp_path / "data"
+    fs_security.ensure_private_data_root(root)
+    monkeypatch.setattr(storage, "ROOT", root)
+    monkeypatch.setattr(storage, "MEM", root / "memory")
+    db = root / "agent.sqlite3"
+    day = root / "uploads" / "day"
+    day.mkdir(parents=True)
+    attachment = day / "attachment.bin"
+    sidecar = root / "agent.sqlite3-wal"
+    for file in (db, sidecar, attachment):
+        file.touch()
+    target = {"root": root, "db": db, "wal": sidecar, "upload_dir": day, "attachment": attachment}[unsafe_entry]
+    grant = "*S-1-5-32-545:(OI)(CI)R" if target.is_dir() else "*S-1-5-32-545:R"
+    subprocess.run(["icacls.exe", str(target), "/grant", grant], check=True, capture_output=True)
+    if unsafe_entry == "root":
+        with pytest.raises(ValueError, match="not private"):
+            runtime.runtime_dir(root)
+        assert not (root / "runtime").exists()
+    with pytest.raises(ValueError, match="not private"):
+        storage.init()
+    assert not storage.MEM.exists()
+
+
+@windows
+def test_windows_database_wal_and_attachments_inherit_private_dacl(tmp_path, monkeypatch):
+    from backend.core import storage
+
+    root = tmp_path / "data"
+    # The parent's inheritable Users ACE must not reach the service data tree.
+    subprocess.run(["icacls.exe", str(tmp_path), "/grant", "*S-1-5-32-545:(OI)(CI)R"],
+                   check=True, capture_output=True)
+    runtime.runtime_dir(root)
+    monkeypatch.setattr(storage, "ROOT", root)
+    monkeypatch.setattr(storage, "MEM", root / "memory")
+    storage.init()
+    with storage.database() as db:
+        db.execute("CREATE TABLE test_acl (value TEXT)")
+        db.execute("INSERT INTO test_acl VALUES ('private')")
+        db.commit()
+        upload = Path(storage.save_upload_file(1, "attachment.bin", b"private", attachment_id=1))
+        _, user, _ = fs_security._current_token_sids()
+        for path in (root / "agent.sqlite3", root / "agent.sqlite3-wal", root / "agent.sqlite3-shm", upload):
+            owner, aces = fs_security._inspect_windows_acl(path, None, data=True)
+            assert owner and {sid for sid, mask, _ in aces if mask} == {user}
+
+
+def test_windows_reaper_closes_job_and_transport_when_wait_is_cancelled(monkeypatch):
+    from backend.runtime.adapters import process
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    calls = []
+    monkeypatch.setattr(process_control, "terminate_process_tree", lambda *a, **kw: calls.append("kill"))
+
+    async def run():
+        waiting = asyncio.Event()
+
+        async def wait():
+            waiting.set()
+            await asyncio.Future()
+
+        proc = SimpleNamespace(
+            pid=1, returncode=None, wait=wait, stdin=None,
+            _neko_job=SimpleNamespace(contains=lambda pid: True, close=lambda: calls.append("job")),
+            _transport=SimpleNamespace(close=lambda: calls.append("transport")),
+        )
+        task = asyncio.create_task(process.terminate_process_group(proc))
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert calls == ["kill", "job", "transport"] and proc._neko_job is None
+
+    asyncio.run(run())
+
+
+def test_rejected_restart_handoff_releases_the_restart_lock(tmp_path, monkeypatch):
+    path = runtime.runtime_dir(tmp_path)
+
+    def failed_to_read_handoff(_path):
+        raise PermissionError("handoff unavailable")
+
+    monkeypatch.setattr(server_ctl, "_handoff_active", failed_to_read_handoff)
+    with pytest.raises(PermissionError, match="handoff unavailable"):
+        asyncio.run(server_ctl.schedule(path, {}, ("standalone", []), {}))
+    os.close(runtime.lock_file(path / "restart.lock"))
+
+
+def test_runner_closes_control_socket_if_serve_fails(tmp_path, monkeypatch):
+    async def fail(self, sockets):
+        self.control = await asyncio.start_server(self.handle_control, "127.0.0.1", 0)
+        raise RuntimeError("resume check failed")
+
+    monkeypatch.setattr(server_runner.uvicorn.Server, "serve", fail)
+    server = server_runner.Server(server_runner.uvicorn.Config(lambda: None), None, tmp_path, ("standalone", []))
+    with pytest.raises(RuntimeError, match="resume check failed"):
+        asyncio.run(server.serve())
+    assert server.control is None and server.loop is None
+
+
+def test_install_quarantines_partial_venv_and_rebuilds_in_place(tmp_path, monkeypatch):
+    installer = _windows_installer()
+    target = tmp_path / "venvs" / "dependency-hash"
+    python = target / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    (target / "stale").touch()
+    quarantine = tmp_path / "staging"
+    quarantine.mkdir()
+    calls = []
+
+    def fake_run(argv, *, check):
+        assert check
+        calls.append(argv)
+        if len(calls) == 1:
+            assert (quarantine / "interrupted-venv" / "stale").is_file()
+            assert not target.exists()
+            python.parent.mkdir(parents=True)
+            python.touch()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    installer["prepare_venv"](target, tmp_path / "requirements.txt", quarantine=quarantine)
+    assert calls[0][-1] == str(target) and all(call[0] == str(python) for call in calls[1:])
+    assert (target / ".neko-ready").is_file()
+
+
+@windows
+def test_windows_network_poll_loads_ip_helper_only_once():
+    script = """
+import ctypes
+loads = []
+original = ctypes.WinDLL
+
+def load(name, *args, **kwargs):
+    if name == 'iphlpapi':
+        loads.append(name)
+    return original(name, *args, **kwargs)
+
+ctypes.WinDLL = load
+from backend.core import network_addresses
+for _ in range(5):
+    network_addresses.interface_addresses()
+assert loads == ['iphlpapi'], loads
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=runtime.PROJECT_ROOT, check=True, timeout=15)
+
+
+def test_win_service_stop_releases_output_transport_after_timeout(monkeypatch):
+    from backend.plugins import daemon
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(daemon, "SERVICE_CLOSE_TIMEOUT", 0.01)
+    closed = []
+
+    async def wait():
+        await asyncio.Future()
+
+    proc = SimpleNamespace(
+        stdin=SimpleNamespace(close=lambda: closed.append("stdin")),
+        wait=wait,
+        _transport=SimpleNamespace(close=lambda: closed.append("transport")),
+    )
+    asyncio.run(daemon.ServiceProcess(proc).stop())
+    assert closed == ["stdin", "transport"]
+
+
+def test_self_bound_mcp_listener_closes_when_bind_fails(monkeypatch):
+    from backend.runtime import app_mcp
+
+    class Listener:
+        def __enter__(self):
+            return self
+
+        def bind(self, addr):
+            raise OSError("cannot bind")
+
+        def __exit__(self, *exc):
+            closed.append(True)
+
+    closed = []
+    with monkeypatch.context() as patch:
+        async def run():
+            patch.setattr(app_mcp.socket, "socket", lambda **kw: Listener())
+            try:
+                await app_mcp._serve_resident_http(None, None, None)
+            finally:
+                patch.undo()
+
+        with pytest.raises(OSError, match="cannot bind"):
+            asyncio.run(run())
+    assert closed == [True]
