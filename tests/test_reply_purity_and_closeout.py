@@ -819,8 +819,17 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
     repo_a.mkdir()
     repo_b.mkdir()
 
-    # Seed 2 relevant finished tasks in repo_a and 1 unrelated task in repo_b
-    t1 = _seed_subtask(str(repo_a), "优化 SQLite 分页", "修复 SQLite 分页锁超时")
+    def seed(workdir, title, prompt, *, sources=(), mode="execute", legacy=False):
+        tid = _seed_subtask(str(workdir), title, prompt)
+        if not legacy:
+            with storage.database() as db:
+                db.execute("UPDATE subtasks SET task_mode=?, runner_meta=? WHERE id=?", (
+                    mode, json.dumps({"taint_sources": list(sources)}), tid,
+                ))
+        return tid
+
+    # Seed observed local tasks in both repositories.
+    t1 = seed(str(repo_a), "优化 SQLite 分页", "修复 SQLite 分页锁超时")
     subtasks.finish(
         t1,
         1,
@@ -833,9 +842,10 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
             "pitfalls: SQLite 写事务必须使用 BEGIN IMMEDIATE 防止 database is locked\n"
             "</closeout>"
         ),
+        provenance_observed=True,
     )
 
-    t2 = _seed_subtask(str(repo_a), "前端列表构建", "修复 Vite 打包分页组件告警")
+    t2 = seed(str(repo_a), "前端列表构建", "修复 Vite 打包分页组件告警")
     subtasks.finish(
         t2,
         1,
@@ -848,9 +858,10 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
             "pitfalls: 打包前需同步更新 chat-types.ts 类型定义\n"
             "</closeout>"
         ),
+        provenance_observed=True,
     )
 
-    t_other = _seed_subtask(str(repo_b), "园艺浇水计划", "整理阳台多肉植物养护日程")
+    t_other = seed(str(repo_b), "园艺浇水计划", "整理阳台多肉植物养护日程")
     subtasks.finish(
         t_other,
         1,
@@ -863,7 +874,16 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
             "pitfalls: 低温低于 5 度需断水\n"
             "</closeout>"
         ),
+        provenance_observed=True,
     )
+
+    # Matching workdir and keywords must not recall external or unverified experience.
+    for opts in ({"sources": ("native:web",)}, {"mode": "research"}, {"legacy": True}):
+        tid = seed(repo_a, "SQLite 分页外部笔记", "SQLite 分页查询写事务", **opts)
+        subtasks.finish(tid, 1, "done", result=(
+            "<closeout>\nstatus: done\nverified: SQLite 分页查询核对完毕\n"
+            "pitfalls: UNVERIFIED-EXTERNAL-NOTE\n</closeout>"
+        ), provenance_observed=not opts.get("legacy"))
 
     # Recall for a new SQLite pagination task in repo_a
     with storage.database() as db:
@@ -876,6 +896,7 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
     assert "BEGIN IMMEDIATE" in digest
     assert "test_db.py" in digest
     assert "多肉" not in digest
+    assert "UNVERIFIED-EXTERNAL-NOTE" not in digest
     assert len(digest) <= 520
 
     # Verify silent injection in create_for_message() & build_cli_prompt()
@@ -899,6 +920,7 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
             db.execute("SELECT messages FROM subtask_context WHERE subtask_id=?", (created["id"],)).fetchone()[0]
         )
     assert "BEGIN IMMEDIATE" in ctx[0]["content"]
+    assert "UNVERIFIED-EXTERNAL-NOTE" not in ctx[0]["content"]
 
     # CLI prompt includes both <closeout> contract and silent experience digest
     cli_prompt = runners.build_cli_prompt(

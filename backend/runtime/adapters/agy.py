@@ -115,19 +115,43 @@ def _agy_step_kind(step_type: str, tool_name: str) -> str | None:
     if st in ("plan", "planning"):
         return "plan"
     raw_tool = tool_name.lower()
-    if any(k in raw_tool for k in ("run", "cmd", "command", "bash", "shell", "exec")):
-        return "command"
-    if any(k in raw_tool for k in ("write", "edit", "patch", "create")):
-        return "file_edit"
-    if any(k in raw_tool for k in ("web", "fetch", "browse", "url", "http")):
-        return "web"
-    if any(k in raw_tool for k in ("read", "view", "cat")):
-        return "file_read"
-    if any(k in raw_tool for k in ("grep", "find", "list", "glob", "search")):
+    if raw_tool.startswith(("mcp__", "mcp_")):
+        return "mcp"
+    if raw_tool in ("grep", "grep_search", "find", "find_by_name", "list_dir", "glob", "search_files"):
         return "search"
+    if any(k in raw_tool for k in ("web", "search", "fetch", "browse", "url", "http")):
+        return "web"
+    if raw_tool in ("run_command", "command", "bash", "shell", "exec"):
+        return "command"
+    if raw_tool in ("write_file", "edit_file", "patch", "apply_patch", "create_file", "replace_file_content",
+                    "multi_replace_file_content"):
+        return "file_edit"
+    if raw_tool in ("read_file", "view_file", "read", "view", "cat", "view_file_outline", "view_code_item"):
+        return "file_read"
     if "tool" in st or "function" in st or "call" in st or raw_tool:
         return "mcp"
     return "message"
+
+
+def _agy_acp_tool_step(update: dict, tool_kinds: dict[str, str], workdir: str) -> RuntimeEvent:
+    tid = update.get("toolCallId")
+    tid = tid if isinstance(tid, str) and tid else None
+    name = update.get("name")
+    if update.get("kind") == "fetch":
+        kind = "web"
+    elif isinstance(name, str) and name:
+        kind = _agy_step_kind("tool", name) or "mcp"
+    elif tid is not None and update.get("sessionUpdate") == "tool_call_update":
+        kind = tool_kinds.get(tid, "mcp")
+    else:
+        kind = "mcp"
+    if tid is not None:
+        tool_kinds[tid] = kind
+    state = update.get("status")
+    status = "done" if state == "completed" else "failed" if state == "failed" else "running"
+    return RuntimeEvent("step", summarize_step(
+        kind, {"id": tid, "title": update.get("title")}, workdir=workdir, status=status,
+    ))
 
 
 def _agy_error_message(error: object) -> str:
@@ -208,7 +232,7 @@ def _permission_args(turn: RuntimeTurn, *, acp: bool = False) -> list[str]:
 
 class AgyAdapter:
     name = "agy"
-    observes_native_web = True
+    # A subset of tool notifications is observable, not a guarantee of all native web use.
     native_web_search = True
     supports_mcp = False
     supports_auxiliary_cli = True
@@ -288,16 +312,24 @@ class AgyAdapter:
             }, cancel_event=cancel_event)
             emitted_text = False
             usage_meta: dict[str, int] = {}
+            tool_kinds: dict[str, str] = {}
             for packet in rpc.drain_notifications():
-                if packet.get("method") != "session/update":
+                params = packet.get("params")
+                if (packet.get("method") != "session/update" or not isinstance(params, dict)
+                        or params.get("sessionId") != session_id):
                     continue
-                update = (packet.get("params") or {}).get("update") or {}
-                if update.get("sessionUpdate") == "agent_message_chunk":
+                update = params.get("update")
+                if not isinstance(update, dict):
+                    continue
+                kind = update.get("sessionUpdate")
+                if kind in ("tool_call", "tool_call_update"):
+                    yield _agy_acp_tool_step(update, tool_kinds, turn.workdir)
+                if kind == "agent_message_chunk":
                     content = update.get("content") or {}
                     if content.get("type") == "text" and isinstance(content.get("text"), str) and content["text"]:
                         emitted_text = True
                         yield RuntimeEvent("delta", content["text"])
-                if update.get("sessionUpdate") == "usage_update" and type(update.get("used")) is int:
+                if kind == "usage_update" and type(update.get("used")) is int:
                     usage_meta["context_tokens"] = update["used"]
                 if isinstance(update.get("usage"), dict):
                     usage_meta.update(

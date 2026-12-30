@@ -1280,7 +1280,7 @@ def send_message(
                 "SELECT 1 FROM messages WHERE id=?", (new_anchor,)
             ).fetchone():
                 new_anchor = None
-            subtask_provenance.record_parent(db, resumed_meta, new_anchor)
+            subtask_provenance.record_parent(db, resumed_meta, anchor_message_id, new_anchor)
             updated = db.execute(
                 """UPDATE subtasks SET status='queued', attempt=attempt+1,
                      started_at=NULL, finished_at=NULL, error=NULL,

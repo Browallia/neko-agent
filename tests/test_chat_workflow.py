@@ -1601,6 +1601,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, tmp_path, auxiliar
                 {
                     "method": "session/update",
                     "params": {
+                        "sessionId": "acp-sess-123",
                         "update": {
                             "sessionUpdate": "agent_message_chunk",
                             "content": {"type": "text", "text": "这是一张截图。"},
@@ -1626,6 +1627,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, tmp_path, auxiliar
                 ]
                 if not usage_data:
                     self.notifs.append({"method": "session/update", "params": {
+                        "sessionId": "acp-sess-123",
                         "update": {"sessionUpdate": "usage_update", "used": 210},
                     }})
                 return {"usage": usage_data}

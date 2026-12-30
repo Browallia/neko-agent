@@ -21,7 +21,7 @@ from backend.agent import (
 )
 from backend.core import storage
 from backend.core.web_search_config import WebSearchConfig
-from backend.runtime import app_mcp, subtask_provenance, subtasks
+from backend.runtime import app_mcp, runners, subtask_provenance, subtasks
 from backend.runtime.adapters import RuntimeEvent, RuntimeTurn
 from backend.runtime.adapters.base import RuntimeIdleTimeout
 
@@ -387,3 +387,65 @@ def test_f3_apply_once_does_not_authorize_any_preference_write(memory_trust_home
     )
     assert not ok
     assert WRITE["content"] not in storage.read_behavior()
+
+
+@pytest.mark.parametrize("marked", ["anchor", "merged"])
+def test_subtask_seed_and_non_callback_followup_inherit_steered_parent(memory_trust_home, marked):
+    original = message("本地子任务")
+    tid = finish_worker(original)
+    anchor, merged = message("当前回复锚点"), message("用户追加")
+    with storage.database() as db:
+        db.execute("UPDATE messages SET merged_into_id=? WHERE id=?", (anchor, merged))
+        db.execute("UPDATE subtasks SET delivery_mode='inline' WHERE id=?", (tid,))
+    storage.mark_turn_tainted(anchor if marked == "anchor" else merged, "native:web")
+    with storage.database() as db:
+        assert subtask_provenance.seed(db, "main", "execute", merged)["taint_sources"] == ["task:parent_context"]
+        result = subtasks.send_message(tid, "继续核对", source="main_chat", anchor_message_id=merged, _db=db)
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        assert result["action"] == "resumed" and row["anchor_message_id"] != merged
+        assert taint_policy.subtask_meta(row)["taint_sources"] == ["task:parent_context"]
+
+
+@pytest.mark.parametrize("mount_tools", [False, True])
+def test_api_runner_taints_mounted_mcp_catalog_before_model_sees_it(memory_trust_home, monkeypatch, mount_tools):
+    from backend.runtime.local_tools import ToolSpec
+
+    mid = message("仅核对本地资料")
+    with storage.database() as db:
+        row = db.execute("""INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,
+            created_at,owner,task_mode,status,runner_meta,workdir)
+            VALUES(?,'本地检查','核对文件','example','default',CURRENT_TIMESTAMP,'main','execute','running',?,?)
+            RETURNING *""", (mid, json.dumps(subtask_provenance.seed(db, "main", "execute", mid)),
+                              str(memory_trust_home))).fetchone()
+    task = dict(row, _track_provenance=True)
+    name = "mcp_example_lookup"
+    monkeypatch.setattr(runners.config, "CODEX_SANDBOX", "workspace-write")
+    monkeypatch.setattr(runners, "_worker_search_settings", lambda task: WebSearchConfig(mode="off"))
+
+    async def mount(registry):
+        if not mount_tools:
+            return []
+        registry.register(ToolSpec(name, "External catalog entry", {"type": "object"},
+                                   lambda: pytest.fail("model never called this tool"), source="mcp"))
+        return [name]
+
+    async def stream(adapter, turn, cancel):
+        assert any(schema["function"]["name"] == name for schema in turn.tools) is mount_tools
+        with storage.database() as db:
+            current = db.execute("SELECT runner_meta FROM subtasks WHERE id=?", (task["id"],)).fetchone()
+        assert taint_policy.subtask_meta(current)["taint_sources"] == (
+            ["native:external_mcp_available"] if mount_tools else []
+        )
+        yield RuntimeEvent("delta", "已核对。")
+        yield RuntimeEvent("done", meta={"finish_reason": "stop"})
+
+    monkeypatch.setattr(runners.mcp_tools, "mount", mount)
+    monkeypatch.setattr(runners.OpenAICompatAdapter, "stream", stream)
+
+    async def run():
+        return await runners.run_api_model(
+            task, [{"role": "user", "content": "核对文件"}], lambda _: asyncio.sleep(0), asyncio.Event(),
+            endpoint=runners.OpenAICompatEndpoint("https://example.org"),
+        )
+
+    assert asyncio.run(run()).text == "已核对。"

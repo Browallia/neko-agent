@@ -48,6 +48,10 @@ def _builtin_web_tool(name: str) -> bool:
     )
 
 
+def _tool_step_meta(name: str) -> dict:
+    return {"builtin_web": _builtin_web_tool(name), "tool_name": name}
+
+
 def _claude_tool_kind(name: str) -> str:
     low = (name or "").strip().lower()
     if low in ("bash", "shell", "execute", "run_command", "terminal"):
@@ -463,7 +467,7 @@ class ClaudeBareAdapter:
                                         status="running",
                                     )
                                     yield RuntimeEvent(
-                                        "step", step, {"builtin_web": _builtin_web_tool(tname), "tool_name": tname}
+                                        "step", step, _tool_step_meta(tname)
                                     )
                                 elif btype == "thinking":
                                     tid = f"claude-thinking-{turn_num}-{idx}"
@@ -532,7 +536,7 @@ class ClaudeBareAdapter:
                                         status="running",
                                     )
                                     yield RuntimeEvent(
-                                        "step", step, {"builtin_web": _builtin_web_tool(info["name"])}
+                                        "step", step, _tool_step_meta(info["name"])
                                     )
                         elif kind == "assistant":
                             message = frame.get("message") or {}
@@ -570,7 +574,7 @@ class ClaudeBareAdapter:
                                             status="running",
                                         )
                                         yield RuntimeEvent(
-                                            "step", step, {"builtin_web": _builtin_web_tool(tname), "tool_name": tname}
+                                            "step", step, _tool_step_meta(tname)
                                         )
                         elif kind in ("user", "tool_result"):
                             items = (
@@ -606,8 +610,7 @@ class ClaudeBareAdapter:
                                         status="failed" if is_err else "done",
                                         duration_ms=dur_ms,
                                     )
-                                    builtin_web = _builtin_web_tool(info["name"])
-                                    meta = {"builtin_web": builtin_web}
+                                    meta = _tool_step_meta(info["name"])
                                     if is_decision_card_tool(info["name"], arguments=info.get("input")):
                                         meta["decision_card_tool"] = True
                                     yield RuntimeEvent("step", step, meta)
@@ -615,7 +618,7 @@ class ClaudeBareAdapter:
                                     # use the built-in tools in this turn. Turn-level rejection
                                     # is handled by the result frame.
                                     if (
-                                        is_err and info["kind"] == "web" and not builtin_web
+                                        is_err and info["kind"] == "web" and not meta["builtin_web"]
                                         and turn.web_backend == "native"
                                     ):
                                         raise NativeSearchFailure("Claude 原生搜索失败")

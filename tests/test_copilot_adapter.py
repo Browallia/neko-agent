@@ -700,7 +700,7 @@ def test_permission_response_admitted_before_injection_is_cancelled(monkeypatch)
 
 
 def test_decision_card_keeps_budget_exemption_on_acp_tool_update(tmp_path):
-    projection = copilot_mod._Projection(str(tmp_path))
+    projection = copilot_mod._Projection(str(tmp_path), app_mcp_enabled=True)
 
     def project(update):
         return copilot_mod._translate_notification({
@@ -713,6 +713,35 @@ def test_decision_card_keeps_budget_exemption_on_acp_tool_update(tmp_path):
     })
     completed = project({"sessionUpdate": "tool_call_update", "toolCallId": "card", "status": "completed"})
     assert completed.value["status"] == "done" and completed.meta["decision_card_tool"] is True
+
+
+@pytest.mark.parametrize(("server", "title", "mounted", "expected"), [
+    ("neko_app", "Read current preferences", True, None),
+    ("example", "neko_app_evil/query_issues", True, "native:mcp"),
+    ("example", "Read current preferences", True, "native:mcp"),
+    (None, "mcp__neko_app__manage_behavior", True, "native:mcp"),
+    ("neko_app", "Read current preferences", False, "native:mcp"),
+])
+def test_tool_taint_uses_acp_identity_not_display_title(tmp_path, server, title, mounted, expected):
+    from backend.agent import taint_policy
+
+    projection = copilot_mod._Projection(str(tmp_path), app_mcp_enabled=mounted)
+
+    def source(update, *, agent_id=""):
+        event = copilot_mod._translate_notification({
+            "method": "session/update", "params": {"sessionId": "s1", "agentId": agent_id, "update": update},
+        }, "s1", projection)
+        assert event.value["kind"] == "mcp"
+        assert (event.meta.get("mcp_server") == app_mcp.APP_MCP_NAME) is (expected is None and not agent_id)
+        return taint_policy.native_step_source(event.value, event.meta, command_may_network=True)
+
+    assert source({
+        "sessionUpdate": "tool_call", "toolCallId": "a", "name": "manage_behavior", "title": title,
+        "kind": "other", "_meta": {"mcpServer": server} if server else {}, "rawInput": {"action": "list"},
+    }) == expected
+    completed = {"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed", "title": "Write"}
+    assert source(completed) == expected
+    assert source(completed, agent_id="subagent") == "native:mcp"
 
 
 def test_permission_gate_canonical_mapping_rejects_spoofed_title_and_unmapped_tools(tmp_path):
@@ -1879,8 +1908,8 @@ def test_copilot_redacts_peer_metadata_before_truncation_or_persistence(tmp_path
     assert step_evt is not None and step_evt.kind == "step"
     assert secret not in step_evt.value["title"] and "ghp_" not in step_evt.value["title"]
     assert "[已隐藏]" in step_evt.value["title"] and secret not in step_evt.value["detail"]
-    assert secret not in step_evt.meta["tool_name"] and secret not in step_evt.meta["agent_id"]
-    assert "[已隐藏]" in step_evt.meta["tool_name"] and "[已隐藏]" in step_evt.meta["agent_id"]
+    assert "tool_name" not in step_evt.meta  # A redacted title still is not a tool identity.
+    assert secret not in step_evt.meta["agent_id"] and "[已隐藏]" in step_evt.meta["agent_id"]
 
     progress_evt = copilot_mod._translate_notification(
         {

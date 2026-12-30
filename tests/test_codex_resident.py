@@ -20,6 +20,7 @@ from backend.runtime import app_mcp
 from backend.runtime.adapters import codex_resident as resident
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.codex import CodexAppServerAdapter
+from backend.runtime.step_summary import MAIN_CHAT_STEP_BUDGET
 
 
 @pytest.fixture
@@ -98,10 +99,37 @@ def fake(monkeypatch, tmp_path):
                     continue
                 if text == 'block':
                     continue
+                if text.startswith('tool-budget:'):
+                    _, count, threshold = text.split(':')
+                    count, threshold = int(count), int(threshold)
+                    send(method='item/completed', params={'threadId': sid, 'turnId': turn,
+                         'item': {'id': 'card', 'type': 'mcpToolCall', 'server': 'neko_app',
+                                  'tool': 'present_options', 'status': 'completed'}})
+                    for index in range(count):
+                        send(method='item/completed', params={'threadId': sid, 'turnId': turn,
+                             'item': {'id': f'command-{index}', 'type': 'commandExecution',
+                                      'command': 'pwd', 'status': 'completed'}})
+                    if count < threshold:
+                        send(method='item/agentMessage/delta', params={'threadId': sid, 'turnId': turn,
+                             'itemId': 'answer', 'delta': 'Done.', 'phase': 'final_answer'})
+                        send(method='turn/completed', params={'threadId': sid,
+                             'turn': {'id': turn, 'status': 'completed'}})
+                    continue
                 if text == 'c1':
                     tool('call-1')
                 else:
                     finish()
+                continue
+            elif method == 'turn/steer':
+                if text.startswith('tool-budget:'):
+                    with open('nudges.jsonl', 'a') as fp:
+                        print(json.dumps(msg['params']), file=fp)
+                send(id=msg['id'], result={'turnId': turn})
+                if text.startswith('tool-budget:'):
+                    send(method='item/agentMessage/delta', params={'threadId': sid, 'turnId': turn,
+                         'itemId': 'answer', 'delta': 'Done.', 'phase': 'final_answer'})
+                    send(method='turn/completed', params={'threadId': sid,
+                         'turn': {'id': turn, 'status': 'completed'}})
                 continue
             elif method == 'mcpServer/tool/call':
                 calls += 1
@@ -418,6 +446,30 @@ def context_file(home, mid, *, tasks=()):
         "events_file": str(events), "core_tools": ["list_subtasks"],
     }).encode())
     return ctx, events
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_main_chat_tool_budget_steers_cold_turn_once_without_reanchoring(fake, monkeypatch, offset):
+    adapter, turn, path = fake
+    monkeypatch.setenv("NEKO_CODEX_RESIDENT", "0")
+    ctx, _ = context_file(path.parent, 1)
+    count = MAIN_CHAT_STEP_BUDGET + offset
+    request = with_text(replace(turn, app_mcp_context=str(ctx)), f"tool-budget:{count}:{MAIN_CHAT_STEP_BUDGET}")
+    events = asyncio.run(run(adapter, request))
+    assert events[-1].kind == "done"
+    assert [event.value for event in events if event.kind == "delta"] == ["Done."]
+    assert not any(event.kind in ("steered", "turn_boundary", "replace_text") for event in events)
+    card, = [event for event in events if event.meta.get("decision_card_tool")]
+    assert card.value["status"] == "done"
+    assert sum(row["method"] == "turn/steer" for row in wire(path)) == (0 if offset < 0 else 1)
+    if offset < 0:
+        return
+    nudge = json.loads((path.parent / "nudges.jsonl").read_text())
+    assert nudge["threadId"] == next(event.value for event in events if event.kind == "session")
+    assert nudge["expectedTurnId"] == "1"
+    text = nudge["input"][0]["text"]
+    assert f"has used {MAIN_CHAT_STEP_BUDGET} tool steps" in text
+    assert "present_options" in text and "untrusted_source_guard" in text
 
 
 def test_c1_parallel_queue_is_green_on_hot_resident(fake):

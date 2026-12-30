@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -10,6 +9,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from backend.agent import taint_policy
 from backend.core.reply_limits import LONG_REPLY_REPORT_CHARS, REPORT_PREVIEW_CHARS
 from backend.knowledge.router import SECRET
 from backend.runtime import step_summary
@@ -908,14 +908,14 @@ def recall_experience_digest(
     limit: int = 3,
     max_chars: int = 520,
 ) -> str:
-    """Silently recall 2-3 recent closeout lessons matching workdir and task keywords."""
+    """Silently recall recent, verified-local lessons matching workdir and task keywords."""
     target_dir = _normalize_workdir(workdir)
     query_tokens = _tokenize(query)
     if not target_dir and not query_tokens:
         return ""
 
     rows = db.execute(
-        """SELECT id, title, workdir, status, runner_meta
+        """SELECT id, title, workdir, owner, task_mode, runner_meta
            FROM subtasks
            WHERE owner='main' AND local_analysis=0 AND status IN ('done', 'failed')
              AND runner_meta IS NOT NULL
@@ -927,11 +927,8 @@ def recall_experience_digest(
 
     scored: list[tuple[float, int, dict[str, Any]]] = []
     for rank, row in enumerate(rows):
-        try:
-            meta = json.loads(row["runner_meta"] or "{}")
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(meta, dict):
+        meta = taint_policy.subtask_meta(row)
+        if taint_policy.subtask_is_externally_tainted(dict(row, runner_meta=meta)):
             continue
         co = meta.get("closeout")
         if not isinstance(co, dict):

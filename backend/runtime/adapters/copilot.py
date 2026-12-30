@@ -646,16 +646,17 @@ def _build_acp_argv(
 class _Projection:
     """Projects ACP `session/update` and `github.com/copilot/sessionEvent` frames into RuntimeEvents."""
 
-    def __init__(self, workdir: str) -> None:
+    def __init__(self, workdir: str, *, app_mcp_enabled: bool = False) -> None:
         self.workdir = workdir
+        self.app_mcp_enabled = app_mcp_enabled
         self.chunks: list[str] = []
         self.message_id: str | None = None
         self.context_tokens: int | None = None
         self.usage_totals: dict[str, Any] = {}
         self.assistant_idle = False
         self.session_idle = False
-        self._decision_tools: set[str] = set()
-        self._tool_titles: dict[str, str] = {}
+        self._tool_titles: dict[tuple[str, str], str] = {}
+        self._tool_identity: dict[tuple[str, str], tuple[str, bool, bool]] = {}
 
     def usage_event(self) -> RuntimeEvent | None:
         sample = self.usage_totals.copy()
@@ -684,15 +685,21 @@ class _Projection:
         status: str,
         detail: dict[str, Any] | str = "",
         agent_id: str = "",
-        decision_card_tool: bool = False,
+        identity: tuple[str, bool, bool] | None = None,
     ) -> RuntimeEvent:
-        tid = str(tool_id or "copilot-tool")
+        call_id = _text(tool_id)
+        tid = call_id or "copilot-tool"
+        key = (agent_id, call_id)
         safe_title = redact_sensitive(title, self.workdir) if title else ""
         if safe_title:
-            self._tool_titles[tid] = safe_title
-        resolved_title = self._tool_titles.get(tid) or safe_title or "工具调用"
+            self._tool_titles[key] = safe_title
+        resolved_title = self._tool_titles.get(key) or safe_title or "工具调用"
         safe_agent_id = redact_sensitive(agent_id, self.workdir) if agent_id else ""
-        kind = _classify_tool_kind(resolved_title)
+        # Updates often omit structured identity. Cache it by call and agent,
+        # but never let a display title classify a step or exempt it from taint.
+        if identity is not None and call_id:
+            self._tool_identity[key] = identity
+        kind, is_app_mcp, decision_card_tool = self._tool_identity.get(key, ("mcp", False, False))
         payload: dict[str, Any] = {
             "id": tid,
             "name": resolved_title,
@@ -708,14 +715,12 @@ class _Projection:
         if safe_agent_id:
             payload["subagent_id"] = safe_agent_id
         step = summarize_step(kind, payload, workdir=self.workdir, status=status)
-        meta: dict[str, Any] = {"tool_name": resolved_title}
+        meta: dict[str, Any] = {}
         if decision_card_tool:
-            self._decision_tools.add(tid)
-        if tid in self._decision_tools:
             meta["decision_card_tool"] = True
         if safe_agent_id:
             meta["agent_id"] = safe_agent_id
-        if resolved_title.startswith(f"{app_mcp.APP_MCP_NAME}"):
+        if is_app_mcp:
             meta["mcp_server"] = app_mcp.APP_MCP_NAME
         return RuntimeEvent("step", step, meta)
 
@@ -807,21 +812,9 @@ def _valid_native_input(tool: str, args: dict[str, Any], cwd: str) -> bool:
     return bool(targets) and all(valid_path(p) and (not path or p == path) for p in targets)
 
 
-def _classify_tool_kind(title: str) -> str:
-    low = title.lower()
-    if any(k in low for k in ("bash", "shell", "powershell", "command", "terminal")):
-        return "command"
-    if any(k in low for k in ("edit", "write", "create", "patch")):
-        return "file_edit"
-    if any(k in low for k in ("read", "view", "open")):
-        return "file_read"
-    if any(k in low for k in ("grep", "glob", "search", "find")):
-        return "search"
-    if any(k in low for k in ("web", "fetch", "url")):
-        return "web"
-    if any(k in low for k in ("plan", "todo")):
-        return "plan"
-    return "mcp"
+_ACP_NATIVE_STEP_KINDS = {
+    "run_command": "command", "write_file": "file_edit", "read_file": "file_read",
+}
 
 
 class Connection:
@@ -1557,7 +1550,7 @@ def _translate_notification(
     if method != "session/update":
         return None
 
-    agent_id = redact_sensitive(_text(params.get("agentId")), projection.workdir)
+    agent_id = _text(params.get("agentId"))
     update = _record(params.get("update"))
     kind = update.get("sessionUpdate")
 
@@ -1568,7 +1561,8 @@ def _translate_notification(
     if kind == "agent_message_chunk":
         if agent_id:
             # Keep subagent text separate from the main foreground reply stream.
-            return RuntimeEvent("progress", f"子代理 {agent_id} 输出中…", {"agent_id": agent_id})
+            safe_agent_id = redact_sensitive(agent_id, projection.workdir)
+            return RuntimeEvent("progress", f"子代理 {safe_agent_id} 输出中…", {"agent_id": safe_agent_id})
         content = _record(update.get("content"))
         if content.get("type") == "text" and isinstance(content.get("text"), str):
             return projection.delta(content["text"], _text(update.get("messageId")) or None)
@@ -1588,18 +1582,25 @@ def _translate_notification(
         )
         raw_input = update.get("rawInput") if kind == "tool_call" else None
         detail: dict[str, Any] | str = raw_input if isinstance(raw_input, dict) else ""
-        tool_name, arguments, is_app_mcp = _canonicalize_acp_tool_call(
-            update, app_mcp_enabled=True, request_meta=params.get("_meta"),
-        ) if kind == "tool_call" else (None, None, False)
+        identity = None
+        if kind == "tool_call":
+            tool_name, arguments, is_app_mcp = _canonicalize_acp_tool_call(
+                update, app_mcp_enabled=projection.app_mcp_enabled, request_meta=params.get("_meta"),
+            )
+            step_kind = "mcp" if is_app_mcp else _ACP_NATIVE_STEP_KINDS.get(tool_name, "mcp")
+            if not is_app_mcp and update.get("kind") == "fetch":
+                step_kind = "web"
+            decision_card_tool = is_app_mcp and is_decision_card_tool(
+                tool_name, server=app_mcp.APP_MCP_NAME, arguments=arguments,
+            )
+            identity = (step_kind, is_app_mcp, decision_card_tool)
         return projection.tool(
             update.get("toolCallId"),
             _text(update.get("title")),
             status=status,
             detail=detail,
             agent_id=agent_id,
-            decision_card_tool=is_app_mcp and is_decision_card_tool(
-                tool_name, server=app_mcp.APP_MCP_NAME, arguments=arguments,
-            ),
+            identity=identity,
         )
 
     if kind == "usage_update":
@@ -2017,7 +2018,7 @@ async def _stream_prompts(
     content = _prompt_blocks(text, turn.encoded_images, "" if resumed else turn.system_prompt)
     try:
         while True:
-            projection = _Projection(turn.workdir)
+            projection = _Projection(turn.workdir, app_mcp_enabled=current.mcp_config_path is not None)
             if cancel and cancel.is_set():
                 raise asyncio.CancelledError
             interrupted = False

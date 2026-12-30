@@ -11,13 +11,20 @@ from backend.runtime.web_routing import prepare_turn, stream_with_web
 _FIELDS = ("taint_checked", "taint_sources")
 
 
+def _parent_is_tainted(db, parents):
+    # Steered child messages can have their own sources, while the active turn
+    # records most sources on the merged reply anchor. Check both.
+    ids = {mid for mid in parents if type(mid) is int and mid > 0}
+    return bool(storage.turn_taint_sources(db, *ids, *(storage.reply_anchor(db, mid) for mid in ids)))
+
+
 def seed(db, owner, mode, *parents):
     meta = {"taint_checked": False, "taint_sources": []}
     if owner != "main":
         taint_policy.record_subtask_taint(meta, "task:external_owner")
     if mode == "research":
         taint_policy.record_subtask_taint(meta, "task:research")
-    if storage.turn_taint_sources(db, *parents):
+    if _parent_is_tainted(db, parents):
         taint_policy.record_subtask_taint(meta, "task:parent_context")
     return meta
 
@@ -60,7 +67,7 @@ def record(task, source):
 
 
 def record_parent(db, meta, *parents):
-    if storage.turn_taint_sources(db, *parents):
+    if _parent_is_tainted(db, parents):
         if "taint_sources" not in meta:
             taint_policy.record_subtask_taint(meta, "task:unknown_history")
         taint_policy.record_subtask_taint(meta, "task:parent_context")

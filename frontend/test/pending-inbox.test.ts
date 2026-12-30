@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mergeMessageUpdate } from "../src/lib/message-update.ts";
-import { COLLAPSE_MS, RECEIPT_MS, canCollapseReceipt, receiptText } from "../src/lib/pending-inbox.ts";
+import { COLLAPSE_MS, RECEIPT_MS, canCollapseReceipt, receiptText, sortInbox, type PendingItem } from "../src/lib/pending-inbox.ts";
 import type { Turn } from "../src/lib/chat-types.ts";
 
 test("live plugin cards enter the message feed and stale SSE updates cannot reopen them", () => {
@@ -24,4 +24,16 @@ test("receipts label remote confirmations and reserve time before collapse", () 
   assert.equal(canCollapseReceipt(true, true, false), false);
   assert.equal(canCollapseReceipt(true, false, true), false);
   assert.equal(canCollapseReceipt(true, false, false), true);
+});
+
+
+test("preference confirmations sort before ordinary choices even when older", () => {
+  const decision = (id: number, preference_confirm?: boolean): PendingItem => ({
+    kind: "decision", item_uid: `decision:${id}`, message_id: id, state_version: 1,
+    created_at: "2026-01-01T00:00:00Z",
+    decision: { title: "Confirm", status: "pending", questions: [], preference_confirm },
+  });
+  const pending = [decision(42), decision(41, true)];
+  assert.deepEqual(sortInbox(pending).map(item => item.message_id), [41, 42]);
+  assert.deepEqual(pending.map(item => item.message_id), [42, 41]);
 });

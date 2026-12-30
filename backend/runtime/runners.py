@@ -1274,8 +1274,8 @@ async def run_api_model(
 
     async def complete():
         nonlocal reported
-        if attach_mcp and not read_only and not analysis:
-            await mcp_tools.mount(registry)
+        if attach_mcp and not read_only and not analysis and await mcp_tools.mount(registry):
+            await subtask_provenance.note(task, "native:external_mcp_available")
         if use_plugin_tools:
             mount_plugin_tools(registry)
         local_schemas = registry.schemas() if registry and (use_local_tools or use_plugin_tools) else []

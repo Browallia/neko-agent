@@ -6,6 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend.agent import cli_chat, taint_policy
+from backend.core import storage
+from backend.core.web_search_config import WebSearchConfig
 from backend.runtime.adapters import agy
 from backend.runtime.adapters.base import (
     RuntimeFailure,
@@ -357,3 +360,74 @@ def test_read_only_cli_and_prompt(run_agy, sandbox, allow_native_tools, read_onl
     assert json.loads(cmd[cmd.index("--settings") + 1]) == {
         "permissions": {"deny": ["read_url(*)", "execute_url(*)"]},
     }
+
+
+@pytest.mark.parametrize(("name", "step_kind", "source"), [
+    ("google_search", "web", "native:web"),
+    ("grep_search", "search", None),
+])
+def test_print_stream_distinguishes_external_search_from_local_grep(run_agy, name, step_kind, source):
+    events, _ = run_agy([{"event": "step_update", "step_update": {
+        "step_type": "tool", "tool_name": name, "step_id": "a", "state": "done",
+    }}, _result(response="已核对。")])
+    step, = [event for event in events if event.kind == "step"]
+    assert step.value["kind"] == step_kind
+    assert taint_policy.native_step_source(step.value, step.meta, command_may_network=True) == source
+
+
+@pytest.mark.parametrize(("tool", "mode", "expected"), [
+    ({}, "native", ("native:web_opaque",)),
+    ({"name": "google_search", "kind": "search"}, "off", ("native:web",)),
+    ({"kind": "fetch"}, "native", ("native:web", "native:web_opaque")),
+    ({"title": "mcp__neko_app__search_tools"}, "off", ("native:mcp",)),
+])
+def test_image_acp_native_web_uses_opaque_guard_and_projects_known_calls(
+    memory_trust_home, monkeypatch, tool, mode, expected,
+):
+    monkeypatch.setattr(agy.config, "AGY_BIN", "agy-test")
+    adapter = agy.AgyAdapter()
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: adapter)
+    with storage.database() as db:
+        mid = db.execute("INSERT INTO messages(content, reply, created_at, archived) VALUES('image', '', CURRENT_TIMESTAMP, 0)").lastrowid
+
+    @asynccontextmanager
+    async def process(*args, **kwargs):
+        yield object()
+
+    class Rpc:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def request(self, method, params, **kwargs):
+            if method == "initialize":
+                return {"agentCapabilities": {"promptCapabilities": {"image": True}}}
+            if method == "session/new":
+                return {"sessionId": "img", "modes": {"currentModeId": "plan"}}
+            if method == "session/prompt":
+                assert any(block["type"] == "image" for block in params["prompt"])
+                with storage.database() as db:
+                    assert storage.turn_taint_sources(db, mid) == ((taint_policy.OPAQUE_WEB,) if mode == "native" else ())
+                return {"text": "已查看。"}
+            return {}
+
+        def drain_notifications(self):
+            if tool:
+                for update in [
+                    {"sessionUpdate": "tool_call", "toolCallId": "a", "status": "in_progress", **tool},
+                    {"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed"},
+                ]:
+                    yield {"method": "session/update", "params": {"sessionId": "img", "update": update}}
+
+    monkeypatch.setattr(agy, "managed_process", process)
+    monkeypatch.setattr(agy, "JsonRpcChannel", Rpc)
+    events = list(cli_chat.stream(
+        "agy", "default", [{"role": "user", "content": "image"}], [],
+        images=[("image/png", b"image bytes")], trust_turn_id=mid,
+        web_settings=WebSearchConfig.parse({"web_search_mode": mode}),
+    ))
+    assert any(event.get("delta") == "已查看。" for event in events)
+    with storage.database() as db:
+        assert storage.turn_taint_sources(db, mid) == expected
+        assert db.execute("SELECT tainted FROM native_session_trust").fetchone()[0] == any(
+            taint_policy.is_sticky_source(source) for source in expected
+        )
