@@ -115,6 +115,12 @@ Neko 主仓库定位为**轻量、单栈的通用个人助手**。请把特定�
 - **重大改动先评审，再合入 `main` 发版**：涉及架构边界、存储迁移、安全/权限模型或核心交互的较大改动，须先完成方案和 diff 评审再合入 `main`；不要跳过评审直接向 `main` 连续提交补丁，也不要在一天内频繁发版试错，发版前应经过真实使用验证并保持稳定节奏。
 - **发版前检查**：打 `vX.Y.Z` tag 前，确认四处版本号一致、在 `CHANGELOG.md` 的 `## [X.Y.Z]` 下补齐面向用户的更新说明，并通过 `python -m scripts.build_release --check --tag vX.Y.Z` 校验（详见 [`docs/deployment-and-ops.md`](docs/deployment-and-ops.md)）。
 
+### PR 设计门禁
+
+提 PR 前运行 `python -m scripts.check_guardrails --base-ref main --pr-gate`。门禁从 Git 合并基点计算净增行数，排除测试、文档、Markdown 和依赖锁文件。非测试代码净增超过 800 行、任一受监控核心文件净增超过 50 行、生产文件新增 `CREATE TABLE`，或改动 `backend/safety/policy.py`，都需要 `design-approved` 标签。核心文件需要增加大段代码时，请优先拆出职责单一的模块。
+
+需要评审时，请关联一份简短的 Design Issue，说明状态由谁负责、为什么不能复用现有机制。评审通过后请维护者贴上 `design-approved`。本地复现已批准的检查可设置 `NEKO_DESIGN_APPROVED=true`；此设置不会跳过架构和版本检查。
+
 ### 提 PR 前必跑的本地验证命令
 
 ```bash

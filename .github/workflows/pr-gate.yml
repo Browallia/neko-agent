@@ -1,0 +1,31 @@
+name: pr-gate
+
+'on':
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check PR design and repository guardrails
+        env:
+          PR_BASE_BRANCH: ${{ github.base_ref }}
+          NEKO_DESIGN_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'design-approved') }}
+        run: python -m scripts.check_guardrails --base-ref "origin/$PR_BASE_BRANCH" --pr-gate
