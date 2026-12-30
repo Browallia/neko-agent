@@ -2266,26 +2266,13 @@ def has_live_deferred_delivery(db, row):
     return row["delivery_mode"] == "callback" and has_deferred_delivery(meta) and _has_live_delivery_owner(db, row, meta)
 
 
-def _delivery_reply(data, result, *, report_path, task_status, sandbox):
-    if task_status == "done" and result and not report_path:
-        # The visible body (or the full structured fallback) is the delivery.
-        # Keep any risk notice, but never replace the body with a receipt.
-        notice = closeout.delivery_notice(data, result, task_status=task_status, sandbox=sandbox)
-        return f"{result}\n\n{notice}" if notice else result
-    if data or report_path:
-        return closeout.format_closeout_receipt(
-            data, result, has_report=bool(report_path), task_status=task_status, sandbox=sandbox,
-        )
-    return result
-
-
 def _write_deferred_callback(db, row, meta, *, review=False):
     _clear_deferred(meta)
     data = meta.get("closeout") or {}
     # A previous attempt's report stays downloadable but does not belong on this receipt.
     report_path = meta.get("delivery_report_path", row["report_path"])
-    reply = _delivery_reply(
-        data, row["result"] or f"子任务未完成：{row['error'] or row['status']}",
+    reply = closeout.delivery_reply(
+        data, row["result"] or "", error=row["error"],
         report_path=report_path, task_status=row["status"], sandbox=task_sandbox(row, meta=meta),
     )
     fallback = _json_object(row["retry_context"]).get("fallback")
@@ -2672,8 +2659,6 @@ def finish(
 ):
     if isinstance(result, str):
         result = redact_plugin_secret(result)
-    if isinstance(error, str):
-        error = redact_plugin_secret(error)
     with ExitStack() as staged:
         image_fields = closeout.image_fields(result)
         images = []
@@ -2711,6 +2696,7 @@ def finish(
                 media.commit_image(db, image, subtask_id=tid)
             except media.MediaError:
                 continue
+        error = safe_detail(error, workdir)
         parsed_closeout, visible_result = closeout.extract_closeout(result, workdir=workdir)
         if parsed_closeout:
             parsed_closeout.pop("images", None)
@@ -2735,10 +2721,10 @@ def finish(
         if isinstance(meta, dict):
             merged_meta.update({k: v for k, v in meta.items() if k not in {"resumed_from_subtask_id", "taint_checked", "taint_sources"}})
         subtask_provenance.complete(merged_meta, observed=provenance_observed)
-        delivery_reply = _delivery_reply(
-            parsed_closeout or {}, result or (f"子任务失败：{error}" if status != "done" else ""),
+        delivery_reply = closeout.delivery_reply(
+            parsed_closeout or {}, result or "", error=error,
             report_path=new_report_path, task_status=status, sandbox=task_sandbox(row, meta=merged_meta),
-        ) or f"子任务失败：{error}"
+        )
         delivery_reply = safe_detail(delivery_reply, workdir) or delivery_reply
 
         texts = (
@@ -3240,9 +3226,9 @@ def _resolve_dependency_root(db, row, direct_id, dep_status):
 
     meta = _json_object(row["runner_meta"])
     data = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else {}
-    reason = (data.get("risk") or closeout.delivery_risk(
-        data, task_status=row["status"], sandbox=task_sandbox(row, meta=meta),
-    ) or row["error"] or data.get("answer") or row["result"] or "")
+    reason = (closeout.delivery_risk(
+        data, task_status=row["status"], sandbox=task_sandbox(row, meta=meta), error=row["error"],
+    ) or data.get("answer") or (row["result"] if not data else "") or "")
     return {
         **base, "root_subtask_id": row["id"], "root_attempt": row["attempt"],
         "root_title": (safe_detail(row["title"], row["workdir"]) or "")[:120],
@@ -4083,7 +4069,6 @@ async def execute(task: dict):
             task["_budget_checkpoint"] = retry_context.get("budget_checkpoint")
             if retry_context.get("budget_resume_session"):
                 task["require_session"] = bool(task.get("native_session_id"))
-            current_session = task.get("native_session_id")
             _ensure_initial_messages(db, updated)
             # Claim initial or follow-up pending user message for this attempt
             pending_row = db.execute(
@@ -4138,6 +4123,7 @@ async def execute(task: dict):
                 )
 
         binding = await asyncio.to_thread(subtask_workspaces.activate, task, event)
+        current_session = task.get("native_session_id")
         if cancel_event.is_set():
             return
         if binding:

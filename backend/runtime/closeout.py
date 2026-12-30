@@ -214,10 +214,18 @@ _FAILURE_RESULT = (
     r"|failed\b(?!\s+(?:cases?|paths?|gates?|guards?|branches|branch|handling|rollback)\b)"
     r"|(?:退出码|exit code)\s*[:=]?\s*[1-9]\d*)"
 )
-_VERIFICATION_FAILURE_RE = re.compile(
+_CHECK_FAILURE = (
     r"(?:测试|单测|验证|构建|编译|pytest|ruff|vitest|npm (?:test|run build)|tests?|build|lint|verification|CI)"
     r"`?\s*(?:仍(?:然)?|尚|未能|还|有\s*\d+\s*(?:项|个|条))?\s*"
-    + _FAILURE_RESULT + r"|\b[1-9]\d*\s+failed\b"
+    + _FAILURE_RESULT
+)
+_FAILED_COUNT = r"\b[1-9]\d*\s+failed\b"
+_DIRECT_CHECK_FAILURE_RE = re.compile(
+    rf"(?:{_CHECK_FAILURE}|(?:pytest\s*:?\s*)?{_FAILED_COUNT})(?:\s*[:：,，].*)?[。.!！]?",
+    re.IGNORECASE,
+)
+_VERIFICATION_FAILURE_RE = re.compile(
+    rf"{_CHECK_FAILURE}|{_FAILED_COUNT}"
     r"|阻塞\s*[：:]"
     r"|(?:无法|未能|不能|阻塞)\s*(?:交付|发布|上线|部署|启动|运行|推送|提交|联调|完成)",
     re.IGNORECASE,
@@ -250,7 +258,7 @@ _PYTEST_NOT_RUN_RE = re.compile(
     re.IGNORECASE,
 )
 _CONCRETE_FAILURE_RE = re.compile(
-    r"\b[1-9]\d*\s+failed\b|(?<![A-Za-z0-9_])AssertionError(?![A-Za-z0-9_])|"
+    rf"{_FAILED_COUNT}|(?<![A-Za-z0-9_])AssertionError(?![A-Za-z0-9_])|"
     r"(?:ruff|lint|vitest|测试用例|断言|验证|构建|编译)`?\s*"
     r"(?:检查\s*)?(?:有\s*\d+\s*(?:项|个|条))?\s*"
     rf"(?:{_FAILURE_RESULT}|error\b)"
@@ -589,12 +597,27 @@ def _unresolved_verification_note(value: str, sandbox: str | None) -> str:
     return ""
 
 
+def _risk_notes(data: dict[str, Any]) -> Iterator[str]:
+    value = _clean_value(str(data.get("risk") or ""))
+    if not value or value == "[已隐藏]":
+        return
+    # Legacy/incomplete closeouts may use risk alone to declare a blocker.
+    # With explicit completion, free-form risk is advisory unless backed by a
+    # declared blocker or by a direct statement that a check did not pass.
+    advisory = (data.get("status") == "done"
+                and normalize_blocker_kind(data.get("blocker_kind")) in (None, "none"))
+    for part in _NOTE_SPLIT_RE.split(value):
+        note = part.strip()
+        if note and (not advisory or _DIRECT_CHECK_FAILURE_RE.fullmatch(note)):
+            yield note
+
+
 def verification_failed(
     closeout: dict[str, Any], *, sandbox: str | None = None, task_mode: str | None = None,
 ) -> bool:
     # In a completed analysis, legacy risk notes can describe the subject rather than the report.
     if not (task_mode in ANALYSIS_TASK_MODES and closeout.get("status") == "done"):
-        if any(_verification_note_failed(note, sandbox) for note in _NOTE_SPLIT_RE.split(str(closeout.get("risk") or ""))):
+        if any(_verification_note_failed(note, sandbox) for note in _risk_notes(closeout)):
             return True
     return bool(_unresolved_verification_note(str(closeout.get("verified") or ""), sandbox))
 
@@ -609,35 +632,25 @@ def verification_passed(
 
 def delivery_risk(
     closeout: dict[str, str], *, task_status: str = "done", sandbox: str | None = None,
-    include_verified: bool = True,
+    error: str | None = None, include_verified: bool = True,
 ) -> str:
-    """Return a concise risk note only for incomplete tasks or genuine delivery-blocking issues."""
-    incomplete = task_status != "done" or closeout.get("status") in _INCOMPLETE_LABELS
-    fields = {"risk": closeout.get("risk")}
-    if include_verified:
-        fields["verified"] = _unresolved_verification_note(str(closeout.get("verified") or ""), sandbox)
-    if incomplete:
-        fields["pitfalls"] = closeout.get("pitfalls")
-    for key, raw in fields.items():
-        value = _clean_value(raw or "")
-        if not value or value == "[已隐藏]":
-            continue
-        for note in _NOTE_SPLIT_RE.split(value):
-            note = note.strip()
-            if not note:
-                continue
-            is_failure = _verification_note_failed(note, sandbox, verified=key == "verified")
-            if not is_failure and _readonly_pytest_skip_evidence(note, sandbox):
-                continue
-            if _ROUTINE_NOTE_RE.search(note) and not is_failure:
-                continue
-            if key == "risk" or is_failure or (key == "pitfalls" and incomplete):
-                short = _sentence_prefix(note, 140, allow_clause_fallback=True)
-                if short:
-                    return short
-                # Ensure a genuine long blocker without punctuation is never silently dropped.
-                return note[:140].rstrip("，,；;：: ")
+    """Select a runtime error or current blocker, never a lessons-learned note."""
+    if task_status == "failed" and (reason := _clean_value(error or "")) and reason != "[已隐藏]":
+        return _short_blocker(reason)
+    for note in _risk_notes(closeout):
+        if _verification_note_failed(note, sandbox) or not (
+            _readonly_pytest_skip_evidence(note, sandbox) or _ROUTINE_NOTE_RE.search(note)
+        ):
+            return _short_blocker(note)
+    if include_verified and (note := _unresolved_verification_note(
+        _clean_value(str(closeout.get("verified") or "")), sandbox,
+    )):
+        return _short_blocker(note)
     return ""
+
+
+def _short_blocker(note: str) -> str:
+    return _sentence_prefix(note, 140, allow_clause_fallback=True) or note[:140].rstrip("，,；;：: ")
 
 
 def _wrapup_notes(data: dict[str, Any]) -> str:
@@ -677,9 +690,10 @@ def _covers_risk(answer: str, risk: str) -> bool:
 
 def delivery_notice(
     data: dict[str, str], answer: str, *, task_status: str = "done", sandbox: str | None = None,
+    error: str | None = None,
 ) -> str:
     status = task_status if task_status in _INCOMPLETE_LABELS else data.get("status", "done")
-    risk = delivery_risk(data, task_status=task_status, sandbox=sandbox)
+    risk = delivery_risk(data, task_status=task_status, sandbox=sandbox, error=error)
     if risk and _covers_risk(answer[:2000], risk):
         return ""
     if not risk and status not in _INCOMPLETE_LABELS:
@@ -724,6 +738,7 @@ def format_closeout_receipt(
     full: bool = False,
     task_status: str = "done",
     sandbox: str | None = None,
+    error: str | None = None,
 ) -> str:
     """Format a user-facing chat receipt or full structured fallback for metadata-only results."""
     raw_answer = _clean_value(closeout.get("answer") or "", multiline=True)
@@ -752,7 +767,7 @@ def format_closeout_receipt(
         answer = _GENERIC_REPORT_FALLBACK if has_report else (clean_result or did)
 
     lines = [answer] if answer else []
-    if not full and (notice := delivery_notice(closeout, answer, task_status=task_status, sandbox=sandbox)):
+    if not full and (notice := delivery_notice(closeout, answer, task_status=task_status, sandbox=sandbox, error=error)):
         if has_report:
             # Keep risk/blocked notices even when the preview already fills the budget.
             room = max(0, REPORT_PREVIEW_CHARS - len(notice) - 2)
@@ -783,6 +798,17 @@ def format_closeout_receipt(
         lines.append("\n".join(details))
     return "\n\n".join(lines) or "后台任务已完成。"
 
+def delivery_reply(
+    data: dict[str, str], result: str, *, report_path: str | None, task_status: str,
+    sandbox: str | None, error: str | None = None,
+) -> str:
+    """Keep the delivered body when no archived report needs a receipt."""
+    if report_path or (data and task_status != "done"):
+        return format_closeout_receipt(
+            data, result, has_report=bool(report_path), task_status=task_status, sandbox=sandbox, error=error,
+        )
+    notice = delivery_notice(data, result, task_status=task_status, sandbox=sandbox, error=error)
+    return "\n\n".join(filter(None, (result, notice)))
 
 
 def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:

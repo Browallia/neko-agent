@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -113,6 +114,85 @@ def test_pin_parallel_tasks_and_report_workspace(project):
     assert len({path for path, _ in calls}) == 2
     assert all(old == "base" and path != repo for path, old in calls)
     assert (repo / "app").read_text() == "user"
+
+
+@pytest.mark.parametrize("change", ["remove", "switch", "rebase"])
+def test_workspace_drift_does_not_override_success(project, monkeypatch, caplog, change):
+    repo, _ = project
+    if change == "rebase":
+        git(repo, "branch", "before-base")
+        git(repo, "commit", "--allow-empty", "-m", "pinned base")
+
+    async def run(task, *args, **kwargs):
+        path = Path(task["workdir"])
+        if change == "remove":
+            git(repo, "worktree", "remove", str(path))
+        elif change == "switch":
+            git(path, "switch", "-c", "delivery")
+        else:
+            (path / "delivered").write_text("result")
+            git(path, "add", "delivered")
+            git(path, "commit", "-m", "deliver")
+            git(path, "rebase", "--onto", "before-base", "main")
+            assert git(path, "log", "-2", "--format=%s") == "deliver\ninitial"
+        return subtasks.runners.RunnerResult(
+            text="改动已交付。\n<closeout>\nstatus: done\n</closeout>", meta={"exit_code": 0},
+        )
+
+    monkeypatch.setattr(subtasks.runners, "run_subtask", run)
+    caplog.set_level("INFO", logger="backend.runtime.subtask_workspaces")
+    tid = subtasks.enqueue(subtasks.Dispatch(prompt="交付改动", workdir=str(repo), task_kind="code"))["id"]
+    task = execute(tid)
+    assert task["status"] == subtasks.delivery_status(task) == "done"
+    assert not task["error"] and task["result"] == "改动已交付。"
+    assert "head_sha" not in task["workspace"]
+    assert "Skipped worktree snapshot" in caplog.text
+    assert git(repo, "branch", "--show-current") == "main"
+
+
+@pytest.mark.parametrize("inherit", [False, True], ids=["retry", "inherit"])
+def test_missing_checkout_is_rebuilt_in_isolation(project, monkeypatch, inherit):
+    repo, calls = project
+    parent = subtasks.enqueue(subtasks.Dispatch(prompt="A", workdir=str(repo), task_kind="code"))
+    tid = parent["id"]
+    original = execute(tid)["workspace"]
+    # Leave the original Git registration and branch behind (no global prune).
+    shutil.rmtree(original["path"])
+    (repo / "app").write_text("user edit")
+    if inherit:
+        next_id = subtasks.enqueue_for_message(
+            parent["message_id"], "daily", "B", workdir=str(repo), task_kind="code",
+            depends_on=[tid], dependency_mode="pipeline",
+        )["id"]
+    else:
+        next_id = tid
+        subtasks.send_message(tid, "继续")
+    claim = subtasks.claim()
+    assert claim["id"] == next_id
+    if inherit:
+        assert claim["workspace_owner_id"] == tid
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET native_session_id='old-session' WHERE id=?", (next_id,))
+    claim["native_session_id"] = "old-session"
+    base_run = subtasks.runners.run_subtask
+
+    async def run(task, *args, **kwargs):
+        assert task["native_session_id"] is None and task["resume_from_subtask_id"] is None
+        assert task["_isolated_checkout"]
+        assert "不含旧工作树上的改动" in subtasks.runners.workspace_guidance(task)
+        return await base_run(task, *args, **kwargs)
+
+    monkeypatch.setattr(subtasks.runners, "run_subtask", run)
+    asyncio.run(subtasks.execute(claim))
+    rebuilt = subtasks.detail(next_id)
+    assert rebuilt["status"] == "done", rebuilt.get("error")
+    assert rebuilt["workspace"]["base_sha"] == original["base_sha"]
+    assert rebuilt["workspace"]["path"] not in (original["path"], str(repo))
+    assert calls[-1] == (Path(rebuilt["workspace"]["path"]), "base")
+    assert git(repo, "rev-parse", original["branch"]) == original["base_sha"]
+    assert (repo / "app").read_text() == "user edit"
+    if inherit:
+        assert subtasks.detail(tid)["workspace"] == original
 
 
 def test_resume_does_not_switch_or_recreate_checkout(project):

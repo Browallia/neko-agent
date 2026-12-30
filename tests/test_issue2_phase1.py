@@ -251,7 +251,8 @@ def test_claim_omits_none_reason_for_unavailable_dependency(source, upstream_sta
     "meta, expected", [
         (None, "done"), ("not-json", "done"), ("[]", "done"),
         (json.dumps({"closeout": {"status": "blocked "}}), "blocked"),
-        (json.dumps({"closeout": {"status": "done", "risk": "待验证"}}), "partial"),
+        (json.dumps({"closeout": {"status": "done", "risk": "待验证"}}), "done"),
+        (json.dumps({"closeout": {"status": "done", "risk": "验证未通过"}}), "partial"),
         ({"closeout": {"status": "DONE"}}, "done"),
     ],
 )

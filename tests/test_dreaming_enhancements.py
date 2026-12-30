@@ -653,7 +653,8 @@ def test_pending_legacy_correction_can_still_be_accepted(memory_trust_home):
     )
 
 
-def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch):
+@pytest.mark.parametrize("checkout", ["neko-task-123", "neko-task-123-retry-2"])
+def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch, checkout):
     root = memory_trust_home
     assert dreaming_health.check(NOW) == []
     log = root / "server.log"
@@ -674,7 +675,7 @@ def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch):
     (admin / "gitdir").write_text(
         str(scratch / "rollback-orphan" / ".git"), encoding="utf-8"
     )
-    grown = root / "task_workspaces" / "neko-task-123"
+    grown = root / "task_workspaces" / checkout
     grown.mkdir(parents=True)
     (grown / ".git").write_text("gitdir: /outside/allowlist\n", encoding="utf-8")
     for path in (admin, grown):

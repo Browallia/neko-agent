@@ -14,6 +14,10 @@ _OWNER = "neko-task.json"
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE)
 
 
+class WorkspaceMissing(ValueError):
+    """The bound checkout directory itself is gone (not a broken Git record)."""
+
+
 @contextmanager
 def _errors():
     try:
@@ -62,13 +66,18 @@ def _git(cwd: Path, *args: str, timeout: int = 120) -> str:
     return os.fsdecode(result.stdout).removesuffix("\n")
 
 
-def _layout(task_id: int) -> tuple[Path, str]:
+def _layout(task_id: int, replacement_attempt: int | None = None) -> tuple[Path, str]:
     if type(task_id) is not int or not 0 < task_id < 2**63:
         raise ValueError("子任务 ID 必须是正整数")
     parent = config.ROOT / "task_workspaces"
     if parent.resolve() != parent or parent.is_symlink():
         raise ValueError("子任务工作树目录不能经过符号链接")
-    return parent / f"neko-task-{task_id}", f"neko/subtask/{task_id}"
+    suffix = str(task_id)
+    if replacement_attempt is not None:
+        if type(replacement_attempt) is not int or not 0 < replacement_attempt < 2**63:
+            raise ValueError("工作树重建轮次必须是正整数")
+        suffix += f"-retry-{replacement_attempt}"
+    return parent / f"neko-task-{suffix}", f"neko/subtask/{suffix}"
 
 
 def _repository(path: Path) -> tuple[Path, Path]:
@@ -193,10 +202,12 @@ def _new_tree(source: Path, common: Path, path: Path, sha: str):
         raise
 
 
-def prepare(repo: str, task_id: int, base_ref: str | None = None) -> dict:
+def prepare(
+    repo: str, task_id: int, base_ref: str | None = None, *, replacement_attempt: int | None = None,
+) -> dict:
     """Create once. Resume only by passing the persisted result to validate()."""
     with _errors():
-        path, branch = _layout(task_id)
+        path, branch = _layout(task_id, replacement_attempt)
         if (
             not isinstance(repo, str)
             or not repo
@@ -225,6 +236,8 @@ def prepare(repo: str, task_id: int, base_ref: str | None = None) -> dict:
                 "git_dir": str(admin),
                 "owner": secrets.token_hex(16),
             }
+            if replacement_attempt is not None:
+                binding["replacement_attempt"] = replacement_attempt
             # Git removes this private record with the registration. Recreating
             # a worktree at the same path and branch cannot restore ownership.
             with (admin / _OWNER).open("x", encoding="utf-8") as file:
@@ -238,7 +251,7 @@ def prepare(repo: str, task_id: int, base_ref: str | None = None) -> dict:
 def _validated(binding: dict) -> tuple[Path, str]:
     if not isinstance(binding, dict):
         raise ValueError("子任务工作树绑定无效")
-    path, branch = _layout(binding.get("task_id"))
+    path, branch = _layout(binding.get("task_id"), binding.get("replacement_attempt"))
     if (
         binding.get("path") != str(path)
         or binding.get("branch") != branch
@@ -246,9 +259,14 @@ def _validated(binding: dict) -> tuple[Path, str]:
         or not isinstance(binding.get("base_sha"), str)
         or not _OID.fullmatch(binding["base_sha"])
         or not binding.get("owner")
-        or binding.get("path_inode") != path.lstat().st_ino
     ):
         raise ValueError("子任务工作树绑定不完整或已被修改")
+    try:
+        inode = path.lstat().st_ino
+    except FileNotFoundError as exc:
+        raise WorkspaceMissing("原任务工作树目录已不存在") from exc
+    if binding.get("path_inode") != inode:
+        raise ValueError("子任务工作树目录已被替换")
     source = Path(binding["repo"])
     common, _ = _repository(source)
     admin, head = _check_tree(source, common, path, branch)

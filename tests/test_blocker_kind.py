@@ -404,7 +404,8 @@ def test_merge_done_resets_stale_blocker_but_retains_findings_and_new_blockers(l
     assert merged["status"] == "done"
     assert merged["blocker_kind"] == latest_blocker.get("blocker_kind", "none")
     assert (merged["risk"], merged["verified"], merged["artifacts"]) == ("发现 2 项 P1", "pytest failed", "检查清单")
-    assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == "partial"
+    expected = "partial" if latest_blocker.get("blocker_kind") == "env_sandbox" else "done"
+    assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == expected
 
 
 @pytest.mark.parametrize(("verified", "summary"), [

@@ -815,7 +815,8 @@ def test_p1_1_review_and_notification_agree(
 @pytest.mark.parametrize(
     ("risk_text", "expect_attention"),
     [
-        ("存在 3 条历史数据异常需人工复核", True),
+        ("存在 3 条历史数据异常需人工复核", False),
+        ("验证未通过：索引结果不一致", True),
         ("仅 /tmp/work 临时目录未清理", False),
     ],
 )
@@ -856,8 +857,7 @@ def test_p1_1_callback_attention_and_review_consistent_on_closeout_risk(
     if expect_attention:
         assert data["attention_reason"] == risk_text
         assert f"**交付风险**：{risk_text}" in row["reply"]
-        assert review is None
-        assert row["decision"] is None
+        assert review and row["decision"]
     else:
         assert data["attention_reason"] == ""
         assert review is None

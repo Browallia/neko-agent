@@ -251,9 +251,12 @@ def dsh_subtask_sandbox(task: dict) -> str:
 def workspace_guidance(task: dict) -> str:
     if not task.get("_isolated_checkout"):
         return ""
-    return subtask_workspaces.delivery_guidance(
+    note = subtask_workspaces.delivery_guidance(
         task.get("task_mode"), full_access=subtask_sandbox(task) == "danger-full-access",
     )
+    if task.get("_workspace_rebuilt"):
+        note += "\n旧工作树已不存在。当前工作树从原基线重建，不含旧工作树上的改动；请勿将其当作原交付来核验。"
+    return note.strip()
 
 
 def task_mode_contract(task_mode: str | None) -> str:

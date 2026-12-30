@@ -343,7 +343,7 @@ def callback_attention_reason(db, task, closeout_data: dict[str, Any] | None, *,
     )
     sandbox = subtasks.task_sandbox(task_dict)
     verification_failed = closeout.verification_failed(data, sandbox=sandbox, task_mode=task_dict.get("task_mode"))
-    risk = closeout.delivery_risk(data, task_status=status, sandbox=sandbox)
+    risk = closeout.delivery_risk(data, task_status=status, sandbox=sandbox, error=task_dict.get("error"))
 
     if (
         not review_enabled
