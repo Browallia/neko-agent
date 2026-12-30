@@ -1,6 +1,16 @@
 import type keys from "../zh/chat.ts";
 
 export default {
+  "执行权限：{0}": "Permissions: {0}",
+  "主会话与子任务权限": "Chat & task permissions",
+  "只在允许的范围内操作，敏感操作会先问你。": "Works within safe limits and asks first before sensitive actions.",
+  "可以直接在这台电脑上运行命令，确认更少。请只在你信任的环境中使用。": "Can run commands on this computer with fewer prompts. Use only in a trusted environment.",
+  "仅对主会话的下一条消息和新子任务生效。联网选项可在设置中调整。": "Applies to the next chat message and new tasks. Manage web access in Settings.",
+  "未单独设置内网访问时，全部权限也会允许访问内网。": "Full access also allows access to your local network unless you set that separately.",
+  "这台设备只能查看权限。要切换，请到运行 Neko 的电脑上操作。": "This device can only view permissions. To change them, use the computer running Neko.",
+  "正在保存权限…": "Saving permissions…",
+  "没能保存权限，请稍后再试。": "Couldn’t save permissions. Please try again.",
+  "已切换为{0}，从下一条消息和新任务起生效。": "Switched to {0} for the next message and new tasks.",
   "晚安前，把今天轻轻收好吧。": "Before bed, let’s wrap up the day.",
   "早安，今天也慢慢来。": "Good morning. Take it at your own pace.",
   "午后好，有什么想随手记下的吗？": "Good afternoon. Anything to jot down?",

@@ -1,5 +1,6 @@
 import { useRef, useState, act } from "react";
 import { expect, test, vi } from "vitest";
+import { useComposerPermissions, type ComposerPermissions } from "../../src/hooks/use-composer-permissions";
 import { ChatComposer } from "../../src/components/chat-composer";
 import { MentionLabels } from "../../src/components/reference-labels";
 import { mentionAt, type AppApi, type MentionRef } from "../../src/lib/batch-a";
@@ -11,8 +12,8 @@ const topic: MentionRef = { kind: "topic", id: "7", label: "装修计划", space
 const note: MentionRef = { kind: "wiki", id: "7", label: "水电笔记" };
 const suggest = async () => Response.json({ items: [topic, note] });
 
-function Composer({ api, send = () => {}, initial = [], failedChat = [], draftText = "", voiceConfigured = false }: {
-  api: AppApi; send?: () => void; initial?: MentionRef[]; failedChat?: ChatSubmission[]; draftText?: string; voiceConfigured?: boolean;
+function Composer({ api, send = () => {}, initial = [], failedChat = [], draftText = "", voiceConfigured = false, permissions }: {
+  api: AppApi; send?: () => void; initial?: MentionRef[]; failedChat?: ChatSubmission[]; draftText?: string; voiceConfigured?: boolean; permissions?: ComposerPermissions;
 }) {
   const input = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState(draftText);
@@ -20,7 +21,7 @@ function Composer({ api, send = () => {}, initial = [], failedChat = [], draftTe
   const [quote, setQuote] = useState<Quote>();
   const [files, setFiles] = useState<File[]>([]);
   const [failed, setFailed] = useState(failedChat);
-  return <ChatComposer api={api} mentions={mentions} onMentions={setMentions} voiceConfigured={voiceConfigured} onVoiceConnection={() => {}}
+  return <ChatComposer permissions={permissions} api={api} mentions={mentions} onMentions={setMentions} voiceConfigured={voiceConfigured} onVoiceConnection={() => {}}
     failedChat={failed} removeFailed={() => setFailed([])} input={input} quote={quote} quotePreview={quote?.quoted_text}
     draft={draft} files={files} disabled={false} chooseAttachments={() => {}} onQuote={setQuote} onFiles={setFiles} onDraft={setDraft} send={send} />;
 }
@@ -115,10 +116,14 @@ test("native speech fills the existing composer and can undo without sending", a
   vi.stubGlobal("SpeechRecognition", Speech);
   const api = vi.fn<AppApi>();
   const send = vi.fn();
-  const { el } = mount(<Composer api={api} send={send} draftText="已有草稿" />);
+  const { el } = mount(<Composer api={api} send={send} draftText="已有草稿" permissions={{ mode: "standard", save: vi.fn() }} />);
   const field = el.querySelector("textarea")!;
   act(() => field.setSelectionRange(field.value.length, field.value.length));
+  expect(button(el, "语音速记")?.nextElementSibling).toBe(button(el, "执行权限：标准权限"));
+  click(button(el, "执行权限：标准权限"));
   click(button(el, "语音速记"));
+  expect(el.querySelector(".composer-perm-popover")).toBeNull();
+  expect(button(el, "执行权限：标准权限")?.disabled).toBe(true);
   expect(button(el, "发送")?.disabled).toBe(true);
   act(() => Speech.current.onresult?.({ results: [[{ transcript: "明天联系设计师" }]] }));
   expect(el.textContent).toContain("明天联系设计师");
@@ -129,4 +134,91 @@ test("native speech fills the existing composer and can undo without sending", a
   expect(api).not.toHaveBeenCalled();
   click(button(el, "撤销"));
   expect(field.value).toBe("已有草稿");
+});
+
+function PermissionComposer({ api, notify }: { api: AppApi; notify: (notice: { message: string }) => void }) {
+  const [stats, setStats] = useState<{ settings: { execution_permission_mode: string } } | undefined>({
+    settings: { execution_permission_mode: "standard" },
+  });
+  const permissions = useComposerPermissions(api, stats?.settings, setStats, useRef(0), notify, false);
+  return <Composer api={api} permissions={permissions} />;
+}
+
+function option(el: HTMLElement, mode: string) {
+  return el.querySelector<HTMLButtonElement>(`.composer-perm-option[data-mode="${mode}"]`)!;
+}
+
+test("permission picker opens without saving, dismisses by keyboard or pointer and is exclusive with mentions", () => {
+  const api = vi.fn<AppApi>().mockImplementation(suggest);
+  const save = vi.fn();
+  const { el } = mount(<Composer api={api} permissions={{ mode: "standard", save }} />);
+  const trigger = button(el, "执行权限：标准权限")!;
+  click(button(el, "随手引用"));
+  expect(el.querySelector(".batch-mention-popover")).not.toBeNull();
+  click(trigger);
+  expect(el.querySelector(".batch-mention-popover")).toBeNull();
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(document.activeElement).toBe(el.querySelector(".composer-perm-popover"));
+  key(document.activeElement!, "Escape");
+  expect(document.activeElement).toBe(trigger);
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  click(trigger);
+  click(button(el, "随手引用"));
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  click(trigger);
+  act(() => el.querySelector("textarea")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  click(trigger);
+  expect(option(el, "standard").getAttribute("aria-pressed")).toBe("true");
+  click(option(el, "standard"));
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(save).not.toHaveBeenCalled();
+});
+
+test("permission change sends just the selected mode and updates the shield only after saving", async () => {
+  vi.useFakeTimers();
+  const api = vi.fn<AppApi>();
+  let finish!: (response: Response) => void;
+  api.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const notify = vi.fn();
+  const { el } = mount(<PermissionComposer api={api} notify={notify} />);
+  click(button(el, "执行权限：标准权限"));
+  expect(api).not.toHaveBeenCalled();
+  click(option(el, "full_access"));
+  expect(option(el, "full_access").disabled).toBe(true);
+  click(option(el, "full_access"));
+  expect(api).toHaveBeenCalledTimes(1);
+  const [path, request] = api.mock.calls[0];
+  expect(path).toBe("settings");
+  expect(request?.method).toBe("PUT");
+  expect(JSON.parse(request?.body as string)).toEqual({ execution_permission_mode: "full_access" });
+  expect(button(el, "执行权限：标准权限")).toBeDefined();
+  await act(async () => finish(Response.json({ execution_permission_mode: "full_access" })));
+  const trigger = button(el, "执行权限：全部权限")!;
+  expect(trigger.querySelector(".lucide-shield-alert")).not.toBeNull();
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(trigger);
+  expect(notify).toHaveBeenCalledExactlyOnceWith({ message: "已切换为全部权限，从下一条消息和新任务起生效。" });
+});
+
+test("permission picker keeps the saved state on failure and becomes read-only on 403", async () => {
+  vi.useFakeTimers();
+  const api = vi.fn<AppApi>().mockRejectedValueOnce(new Error("internal diagnostic"))
+    .mockRejectedValueOnce(Object.assign(new Error("internal diagnostic"), { status: 403 }));
+  const notify = vi.fn();
+  const { el } = mount(<PermissionComposer api={api} notify={notify} />);
+  const trigger = button(el, "执行权限：标准权限")!;
+  click(trigger);
+  click(option(el, "full_access"));
+  await tick();
+  expect(el.querySelector('[role="alert"]')?.textContent).toBe("没能保存权限，请稍后再试。");
+  expect(option(el, "full_access").disabled).toBe(false);
+  click(option(el, "full_access"));
+  await tick();
+  expect(el.textContent).toContain("这台设备只能查看权限");
+  expect(el.textContent).not.toContain("internal diagnostic");
+  expect(option(el, "standard").getAttribute("aria-pressed")).toBe("true");
+  expect(option(el, "full_access").disabled).toBe(true);
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(notify).not.toHaveBeenCalled();
 });

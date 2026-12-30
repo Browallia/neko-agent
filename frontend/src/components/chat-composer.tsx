@@ -6,6 +6,8 @@ import { clipboardImages } from "../lib/chat-input";
 import { DraftAttachment } from "./chat-attachment";
 import type { ChatSubmission, Quote } from "../lib/chat-types";
 import type { ComposeChoice, PluginDraft } from "../plugin-views/workbench-context";
+import { usePermissionPicker } from "./permission-quick-trigger";
+import type { ComposerPermissions } from "../hooks/use-composer-permissions";
 import { useMentionPicker } from "./mention-popover";
 import { MentionLabels } from "./reference-labels";
 import { useVoiceInput } from "../hooks/use-voice-input";
@@ -18,6 +20,7 @@ type Props = {
   mentions: MentionRef[];
   onMentions: (items: MentionRef[]) => void;
   voiceConfigured: boolean;
+  permissions?: ComposerPermissions;
   voiceDraftBusy?: RefObject<boolean>;
   onVoiceConnection: () => void;
   quote?: Quote;
@@ -42,7 +45,7 @@ type Props = {
 };
 
 export function ChatComposer({
-  api, mentions, onMentions, voiceConfigured, voiceDraftBusy, onVoiceConnection, quote, quotePreview, files, draft, disabled, input, failedChat,
+  api, mentions, onMentions, permissions, voiceConfigured, voiceDraftBusy, onVoiceConnection, quote, quotePreview, files, draft, disabled, input, failedChat,
   onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
   followupDraft, pluginDraft, pluginTextTooLong, onPluginChoice, onClearPluginQuote, onReturnWorkbench,
 }: Props) {
@@ -76,6 +79,7 @@ export function ChatComposer({
     return snippet.length < text.length ? { message: tr("字数已达上限，只填入了前半段。") } : undefined;
   });
   const voiceBusy = ["starting", "recording", "transcribing"].includes(voice.state.phase);
+  const permission = usePermissionPicker(permissions, voiceBusy, mention.open, mention.close);
   useLayoutEffect(() => {
     if (!voiceDraftBusy) return;
     voiceDraftBusy.current = voiceBusy;
@@ -243,10 +247,12 @@ export function ChatComposer({
             input.current?.blur();
             void voice.start();
           }}><Mic aria-hidden="true" /></button>}
+        {permission.trigger}
         {reference && <span className="workbench-quote-hint"><ShieldCheck aria-hidden="true" />{tr("仅回填草稿 · 永不自动发送")}</span>}
         <div className="spacer" />
         <SendButton disabled={disabled || voiceBusy || !hasPayload || pluginTextTooLong} onClick={submit} />
       </div>
+      {permission.popover}
     </div>
   );
 }

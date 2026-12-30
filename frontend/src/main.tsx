@@ -66,6 +66,7 @@ import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCom
 import type { WorkbenchActions } from "./plugin-views/host-bridge";
 import type { ActOnLooseEnd, LooseEndResult } from "./lib/batch-d";
 import { ChatComposer } from "./components/chat-composer";
+import { useComposerPermissions } from "./hooks/use-composer-permissions";
 import { QuickSearchDialog } from "./components/quick-search-dialog";
 import { SearchDetailDialog, type SearchDetail } from "./components/search-detail-dialog";
 import { DoctorPanel, type DoctorArea } from "./components/doctor-panel";
@@ -693,6 +694,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, []);
 
   const [stats, setStats] = useState<Stats>();
+  const composerPermissions = useComposerPermissions(api, stats?.settings, setStats, authGeneration, setToast, changing);
   const provider = stats?.settings?.main_provider || "auto";
   const [quotas, setQuotas] = useState<Quotas>();
   const [jobs, setJobs] = useState<Schedule[]>([]);
@@ -4080,7 +4082,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             <ChatComposer
               api={api} mentions={mentions} onMentions={setMentions}
               voiceConfigured={stats?.settings?.stt_configured === true} onVoiceConnection={() => setDevicesOpen(true)}
-              voiceDraftBusy={voiceDraftBusy}
+              voiceDraftBusy={voiceDraftBusy} permissions={composerPermissions}
               quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
               files={files} draft={draft}
               followupDraft={followupDraft ? {
@@ -4519,7 +4521,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 morningEnabled={hasMorningSchedule} busy={changing} save={saveDeliverySettings} />}
               {stats.settings && <WebSearchSettings
                 settings={stats.settings}
-                busy={changing}
+                busy={changing || composerPermissions?.busy === true}
                 save={(patch) => mutate("settings", patch, "PUT")}
               />}
               <SettingsSection id="privacy" label={tr("对话内容与隐私")}

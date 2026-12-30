@@ -1,0 +1,69 @@
+.composer-perm-trigger,
+.composer-perm-option {
+  --perm-ink: var(--status-ok);
+  --perm-surface: var(--status-ok-surface);
+}
+:is(.composer-perm-trigger, .composer-perm-option)[data-mode="full_access"] {
+  --perm-ink: var(--status-warn);
+  --perm-surface: color-mix(in srgb, var(--status-warn) 14%, var(--bg-surface));
+}
+.composer .tools > button.composer-perm-trigger {
+  color: var(--perm-ink);
+  background-color: var(--perm-surface);
+  background-clip: padding-box;
+  border-radius: var(--radius-md);
+  -webkit-tap-highlight-color: transparent;
+  flex: none;
+}
+.composer .tools > button.composer-perm-trigger:is(:hover:not(:disabled), [aria-expanded="true"]),
+.composer .tools > button.composer-perm-trigger[data-mode="full_access"] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--perm-ink) 36%, transparent);
+}
+.composer-perm-popover {
+  position: absolute;
+  inset: auto auto calc(100% + 8px) 0;
+  z-index: 4;
+  width: min(355px, 100%);
+  max-height: calc(var(--app-height, 100dvh) * .53);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popover);
+  background: var(--bg-elevated);
+  outline: none;
+}
+.composer-perm-popover h2 { margin: 0 0 10px; font-size: 15px; }
+.composer-perm-options { display: grid; gap: 6px; }
+.composer-perm-popover .composer-perm-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 9px;
+  min-height: 64px;
+  width: 100%;
+  padding: 9px;
+  text-align: start;
+  white-space: normal;
+  color: var(--text-primary);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+.composer-perm-popover .composer-perm-option:is([aria-pressed="true"], :hover:not(:disabled)) {
+  background-color: var(--perm-surface);
+  border-color: color-mix(in srgb, var(--perm-ink) 38%, var(--border-default));
+}
+.composer-perm-popover .composer-perm-option:disabled { opacity: 1; }
+.composer-perm-option > svg { flex: none; width: 18px; height: 18px; color: var(--perm-ink); }
+.composer-perm-copy { display: grid; flex: 1; gap: 2px; min-width: 0; font-size: 13px; line-height: 1.4; }
+.composer-perm-copy > span, .composer-perm-popover p { color: var(--text-secondary); font-size: 12px; line-height: 1.45; }
+.composer-perm-current { flex: none; color: var(--perm-ink); font-size: 11px; }
+.composer-perm-popover p { margin: 8px 0 0; }
+.composer-perm-popover .composer-perm-lock { display: flex; align-items: flex-start; gap: 6px; }
+.composer-perm-lock svg { flex: none; width: 14px; height: 14px; }
+.composer-perm-popover .composer-perm-error { color: var(--status-danger); }
+@media (max-width: 768px) {
+  .composer-perm-popover { inset-inline: 0; width: auto; }
+}

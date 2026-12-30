@@ -57,7 +57,7 @@ test("web settings follow a remote snapshot without resetting drafts on unrelate
   const section = el.querySelector("details")!;
   expect(section.open).toBe(false);
   const summary = el.querySelector("summary")!;
-  expect(summary.textContent).toContain("标准模式");
+  expect(summary.textContent).toContain("标准权限");
   click(summary);
   const settings = { execution_permission_mode: "full_access", intranet_access: "allowlist",
     intranet_allowlist: "[::1]", web_search_mode: "builtin", web_search_provider: "searxng",
@@ -67,7 +67,7 @@ test("web settings follow a remote snapshot without resetting drafts on unrelate
   const hosts = el.querySelector("input")!;
   expect(hosts.value).toBe("[::1]");
   expect(el.querySelector<HTMLInputElement>("input[type=url]")!.value).toBe("https://search.example");
-  expect(summary.textContent).toContain("完全访问");
+  expect(summary.textContent).toContain("全部权限");
   edit(hosts, "trusted.example");
   click(summary);
   expect(section.open).toBe(false);

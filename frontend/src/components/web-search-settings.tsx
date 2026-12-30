@@ -1,6 +1,7 @@
 import { SettingsSection } from "./settings-section";
 import { tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
+import { permissionDescription, permissionLabel, type ExecutionPermissionMode } from "../lib/execution-permissions";
 
 export type WebSearchPreferences = {
   trusted_event_source?: string;
@@ -26,9 +27,9 @@ export function WebSearchSettings({
   busy: boolean;
   save: (patch: Record<string, string>) => Promise<boolean>;
 }) {
-  const initialAccess = settings?.execution_permission_mode || "standard";
+  const initialAccess = settings?.execution_permission_mode === "full_access" ? "full_access" : "standard";
   const initialLocal = settings?.intranet_access || (initialAccess === "full_access" ? "allow_all" : "off");
-  const [access, setAccess] = useState(initialAccess);
+  const [access, setAccess] = useState<ExecutionPermissionMode>(initialAccess);
   const [local, setLocal] = useState(initialLocal);
   const [hosts, setHosts] = useState(settings?.intranet_allowlist || "");
   const [source, setSource] = useState(settings?.trusted_event_source || "");
@@ -85,7 +86,7 @@ export function WebSearchSettings({
   const savedMode = settings?.web_search_mode;
   const network = savedMode === "off" ? tr("离线") : savedMode === "native" ? tr("原生搜索")
     : savedMode === "builtin" ? tr("内置搜索") : tr("自动联网");
-  const permission = initialAccess === "full_access" ? tr("完全访问") : tr("标准模式");
+  const permission = permissionLabel(initialAccess);
   return <SettingsSection id="web-search" label={tr("访问权限与联网")} value={`${permission} · ${network}`}>
     <form className="card web-search-settings" onSubmit={(event) => {
       event.preventDefault();
@@ -94,15 +95,15 @@ export function WebSearchSettings({
       <label>
         <span>{tr("执行权限模式")}</span>
         <select value={access} onChange={event => {
-          const next = event.target.value;
+          const next = event.target.value === "full_access" ? "full_access" : "standard";
           setAccess(next);
           setLocal(next === "full_access" ? "allow_all" : "off");
         }}>
-          <option value="standard">{tr("标准模式")}</option>
-          <option value="full_access">{tr("完全访问")}</option>
+          <option value="standard">{permissionLabel("standard")}</option>
+          <option value="full_access">{permissionLabel("full_access")}</option>
         </select>
       </label>
-      <p>{access === "full_access" ? tr("仅在可信环境启用。主会话和子任务可执行本机命令，减少操作确认。调研、设计和评审也可用 Playwright 并写入 /tmp；不改仓库靠任务约定，而非只读沙箱。") : tr("代码任务在隔离工作树中执行，敏感操作需确认。主会话与子任务默认可以联网。")}</p>
+      <p>{permissionDescription(access)}</p>
       <label>
         <span>{tr("内置工具：内网与回环访问")}</span>
         <select value={local} onChange={event => setLocal(event.target.value)}>

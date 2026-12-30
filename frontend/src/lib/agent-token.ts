@@ -98,6 +98,10 @@ export class DevicePairError extends Error {
   }
 }
 
+export function isPairedDeviceToken(token: unknown): token is string {
+  return typeof token === "string" && /^neko_dev_[A-Za-z0-9_-]{43}$/.test(token);
+}
+
 export async function redeemDevicePairCode(code: string): Promise<void> {
   if (!PAIR_CODE_PATTERN.test(code)) throw new DevicePairError(tr("配对码无效，请扫描新的二维码"), 400);
   const response = await fetch("./api/devices/pair", {
@@ -115,7 +119,7 @@ export async function redeemDevicePairCode(code: string): Promise<void> {
       response.status,
     );
   }
-  if (typeof result?.token !== "string" || !/^neko_dev_[A-Za-z0-9_-]{43}$/.test(result.token)) {
+  if (!isPairedDeviceToken(result?.token)) {
     throw new DevicePairError(tr("设备未能完成验证，请重新扫码"), response.status);
   }
   saveAgentToken(result.token);
