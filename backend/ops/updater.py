@@ -333,12 +333,17 @@ def cleanup_unapplied(tx):
         slot = Path(tx["new"])
         current = slot.parent.parent / "current"
         if current.is_dir() and current.resolve() != slot.resolve():
-            try:
-                win_junction.remove_slot(slot)
-            except OSError:
-                # A shell or scanner can still hold the failed slot on Windows.
-                # Retry cleanup on the next successful update rather than failing rollback.
-                pass
+            # Allow a just-exited launcher or scanner to release the directory.
+            # If a terminal still holds the slot, leave it for later pruning.
+            for delay in (0, 0.1, 0.2, 0.4, 0.8):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    win_junction.remove_slot(slot)
+                    break
+                except OSError as exc:
+                    if not process_control.IS_WINDOWS or getattr(exc, "winerror", None) not in (5, 32, 33):
+                        break
 
 
 def prune(path, tx):

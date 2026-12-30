@@ -307,6 +307,8 @@ def validate_checkout(tx, *, forward):
 
 def switch(tx, *, forward):
     root = Path(tx["root"])
+    if tx["deploy_mode"] == "git":
+        require_managed_update(root)
     validate_checkout(tx, forward=forward)
     if tx["deploy_mode"] == "release_slot":
         replace_link(root.parent.parent / "current", Path(tx["new" if forward else "old"]))

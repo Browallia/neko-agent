@@ -130,6 +130,20 @@ bash install.sh --service runit
 
 更新前会自动等待主会话、后台子任务、审批和简报等操作排空；排队（`downloading` / `staged` / `draining`）期间可随时在网页取消。
 
+原生 Windows 的 Release 安装执行手动回滚时，请从安装根目录运行（不要进入 `current` 或 `releases`）。如服务使用自定义数据目录，请先将 `PERSONAL_AGENT_HOME` 设为相同目录。使用共享环境的实际路径，避免 PowerShell 或 Python 启动器占用待移除的版本目录：
+
+```powershell
+$slot = (Get-Item -LiteralPath .\current).Target
+$venv = (Get-Item -LiteralPath (Join-Path $slot '.venv')).Target
+$savedPythonPath = $env:PYTHONPATH
+try {
+    $env:PYTHONPATH = $slot
+    & (Join-Path $venv 'Scripts\python.exe') -P -m backend.ops.updater rollback
+} finally {
+    $env:PYTHONPATH = $savedPythonPath
+}
+```
+
 ### 不同部署方式的要求
 
 - **Release 安装**：需从固定入口 `current/start.sh` 启动，持久化数据目录位于 Release 槽位目录（`releases/`）之外。

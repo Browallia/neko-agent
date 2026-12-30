@@ -231,6 +231,31 @@ def test_remove_slot_detaches_junctions_before_rmtree(tmp_path, monkeypatch):
     assert calls == [slot] and cache.is_dir() and not slot.exists()
 
 
+@pytest.mark.parametrize("winerror,removed", [(32, True), (3, False)])
+def test_rollback_cleanup_retries_only_transient_windows_errors(tmp_path, monkeypatch, winerror, removed):
+    installation = tmp_path
+    (installation / "current").mkdir()
+    slot = installation / "releases" / f"v{TARGET}"
+    slot.mkdir(parents=True)
+    real_remove = win_junction.remove_slot
+    calls = []
+
+    def remove(path):
+        calls.append(path)
+        if len(calls) == 1:
+            error = PermissionError()
+            error.winerror = winerror
+            raise error
+        real_remove(path)
+
+    monkeypatch.setattr(updater.process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(updater.time, "sleep", lambda _: None)
+    monkeypatch.setattr(win_junction, "remove_slot", remove)
+    updater.cleanup_unapplied({"deploy_mode": "release_slot", "new": str(slot)})
+    assert calls == [slot] * (2 if removed else 1)
+    assert slot.exists() is not removed
+
+
 def test_unpack_caps_entire_gzip_stream(tmp_path, monkeypatch):
     monkeypatch.setattr(release, "MAX_EXPANDED", 1024)
     with pytest.raises(updater.UpdateError, match="size limit"):
@@ -1280,9 +1305,16 @@ subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runn
     def run_updater(slot, action):
         # Invoke the real CLI from the selected slot, including manual rollback
         # with PYTHONSAFEPATH so a leaked candidate PYTHONPATH would win imports.
+        python = release.venv_python(slot / ".venv")
+        cwd = slot
+        if windows and action == "rollback":
+            # The Windows venv redirector has its own current directory and
+            # stays alive until the CLI exits; don't let it pin the slot.
+            python = python.resolve(strict=True)
+            cwd = home
         return subprocess.run(
-            [str(release.venv_python(slot / ".venv")), "-m", "backend.ops.updater", action],
-            cwd=slot, env={**os.environ, "PYTHONPATH": str(slot), "PYTHONSAFEPATH": "1"},
+            [str(python), "-m", "backend.ops.updater", action],
+            cwd=cwd, env={**os.environ, "PYTHONPATH": str(slot), "PYTHONSAFEPATH": "1"},
             capture_output=True, text=True, encoding="utf-8", timeout=105,
         )
     try:
