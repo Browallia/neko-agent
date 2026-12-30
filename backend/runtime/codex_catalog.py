@@ -350,10 +350,10 @@ _MODEL_EMBEDDED_EFFORT_RE = re.compile(
 )
 _SEMANTIC_DEFAULT_EFFORT: dict[str, tuple[str, ...]] = {
     "simple": ("low", "medium"),
-    "execute": ("high", "medium"),
-    "code": ("high", "medium"),
-    "review": ("high", "xhigh", "medium"),
-    "research": ("high", "medium"),
+    "execute": ("medium", "low"),
+    "code": ("medium", "low"),
+    "review": ("medium", "high"),
+    "research": ("medium", "high"),
     "design": ("xhigh", "high", "medium"),
     "complex": ("xhigh", "high", "medium"),
 }
@@ -543,10 +543,14 @@ def resolve_effort(
         lookup_keys.append(mode)
     lookup_keys.append("execute")
 
+    supported = {level.strip().lower(): level.strip() for level in levels}
     for key in lookup_keys:
-        for pref in _SEMANTIC_DEFAULT_EFFORT.get(key, ()):
-            aligned = align_effort(pref, levels)
-            if aligned:
+        if preferred := _SEMANTIC_DEFAULT_EFFORT.get(key):
+            # Honor semantic fallbacks before walking the generic ladder.
+            for pref in preferred:
+                if pref in supported:
+                    return supported[pref]
+            if aligned := align_effort(preferred[0], levels):
                 return aligned
     return ""
 

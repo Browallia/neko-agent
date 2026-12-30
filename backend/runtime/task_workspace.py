@@ -318,6 +318,19 @@ def snapshot(binding: dict) -> dict:
         }
 
 
+def checkout_branch(cwd: Path) -> tuple[str, str] | None:
+    """Find the containing checkout and its branch without pinning a commit."""
+    with _errors():
+        for path in (cwd, *cwd.parents):
+            dotgit = path / ".git"
+            # An empty .git directory is not a repository. Linked checkouts
+            # instead have a .git file pointing at the Git admin directory.
+            if dotgit.is_file() or (dotgit / "HEAD").is_file():
+                _repository(path)
+                return str(path), _git(path, "branch", "--show-current") or "HEAD"
+    return None
+
+
 def resolve_base(repo: Path, base_ref: str | None) -> tuple[str, str, str]:
     """Pin the exact local commit before queuing. Never guess between branches."""
     with _errors():

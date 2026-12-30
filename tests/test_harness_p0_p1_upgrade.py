@@ -634,15 +634,22 @@ def test_p0_2_semantic_default_effort_mapping_and_toml_override(isolated_env, mo
         lambda: {
             "default": ("low", "medium", "high", "xhigh"),
             "lite-model": ("low", "medium"),
+            "no-medium-model": ("low", "high"),
             "no-effort-model": (),
         },
     )
     # Semantic defaults
     assert codex_catalog.resolve_effort("codex", "default", task_kind="simple", task_mode="execute") == "low"
-    assert codex_catalog.resolve_effort("codex", "default", task_kind="code", task_mode="execute") == "high"
+    assert codex_catalog.resolve_effort("codex", "default", task_mode="execute") == "medium"
+    assert codex_catalog.resolve_effort("codex", "default", task_kind="code", task_mode="execute") == "medium"
+    assert codex_catalog.resolve_effort("codex", "default", "high", task_kind="code", task_mode="execute") == "high"
     assert codex_catalog.resolve_effort("codex", "default", task_kind="complex", task_mode="execute") == "xhigh"
     assert codex_catalog.resolve_effort("codex", "default", task_mode="design") == "xhigh"
-    assert codex_catalog.resolve_effort("codex", "default", task_mode="review") == "high"
+    for mode in ("review", "research"):
+        assert codex_catalog.resolve_effort("codex", "default", task_kind="complex", task_mode=mode) == "medium"
+        assert codex_catalog.resolve_effort("codex", "no-medium-model", task_mode=mode) == "high"
+    for kind in (None, "code"):
+        assert codex_catalog.resolve_effort("codex", "no-medium-model", task_kind=kind, task_mode="execute") == "low"
     # Graceful degradation when model only supports up to medium
     assert codex_catalog.resolve_effort("codex", "lite-model", task_mode="design") == "medium"
     # Silent fallback to "" when model/provider doesn't support effort
@@ -716,18 +723,19 @@ def test_p0_2_subtasks_persist_task_kind_task_mode_and_auto_effort_without_400(i
     assert t3["target_effort"] == ""
 
 
-def test_p0_2_tool_schemas_and_harness_remove_anti_effort_wording(isolated_env, monkeypatch):
+def test_p0_2_tool_schema_and_main_prompt_default_routine_dispatch_to_medium(isolated_env):
     dispatch = next(t for t in tool_schemas.TOOLS if t["function"]["name"] == "dispatch_subtask")
     props = dispatch["function"]["parameters"]["properties"]
-    assert "only when requested" not in props["target_effort"]["description"]
-    assert "omit for auto" in props["target_effort"]["description"]
+    description = props["target_effort"]["description"]
+    rules = harness.build_shared_rules(can_delegate=True, behavior="")
+    assert "Routine execute/code" in description and "omit for medium" in description
+    assert "Omit `target_effort` for routine execute/code" in rules
+    for guidance in (description.lower(), rules.lower()):
+        assert all(term in guidance for term in (
+            "unit tests", "merge/push", "medium", "high", "complex architecture", "root",
+        ))
     assert "target_effort" not in dispatch["function"]["parameters"]["required"]
     assert props["task_mode"]["enum"] == ["execute", "design", "review", "research"]
-
-    monkeypatch.setattr(subtasks, "routes", lambda: {"codex": ["default"], "claude": ["default"]})
-    block = harness._runner_catalog_block()
-    assert "effort可省" not in block
-    assert "auto effort escalation" in block
 
 
 def test_p0_2_agy_adapter_passes_effort_when_supported_and_read_only_when_sandboxed(isolated_env, monkeypatch):

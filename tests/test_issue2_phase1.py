@@ -351,3 +351,17 @@ def test_mode_contracts_explain_sandbox_and_worktree_boundaries():
     assert "本轮 diff" in review and "P1" in review
     assert "workdir" in execute and "git worktree" in execute
     assert "/tmp" in execute and "node_modules" in execute and ".venv" in execute
+
+
+def test_execute_prompt_preserves_tiered_testing_on_dispatch_and_followup():
+    task = {"title": "交付", "prompt": "按要求施工", "task_mode": "execute"}
+    for prompt in (
+        runners.build_cli_prompt(task, []),
+        runners.build_followup_prompt(task, [], "快进合入"),
+    ):
+        assert "受影响模块跑定向 pytest、ruff 和 scripts/check_guardrails.py" in prompt
+        assert "全量验证留给 CI、发布门禁或用户/仓库明确要求" in prompt
+        assert "已通过独立复审且没有新代码改动" in prompt
+        assert "快进合入只核对已验证提交" in prompt
+        assert "复用该提交的验证证据，不再跑全量测试套件" in prompt
+        assert "提交变更或证据不足时重新执行所需验证" in prompt

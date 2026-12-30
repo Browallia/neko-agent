@@ -7,6 +7,7 @@ from pathlib import Path
 
 from backend.agent import decisions
 from backend.runtime import resource_locks, task_workspace
+from backend.runtime.closeout import ANALYSIS_TASK_MODES
 
 BASE_CHANGED = "基线变化，是否重新规划？"
 
@@ -23,7 +24,8 @@ def chain_key(root, body, rows, event):
             (r"核查|核验|验证|检查|verify", "verify"),
         ]:
             action = re.sub(pattern, canonical, action)
-    resources = {r["resource_key"] for r in rows if r["resource_key"]}
+    # Legacy managed worktrees can still carry their source branch's lock label.
+    resources = {r["resource_key"] for r in rows if r["resource_key"] and not r["base_sha"]}
     key = body.resource_key or (next(iter(resources)) if len(resources) == 1 else None)
     bases = {r["base_sha"] for r in rows if r["base_sha"]}
     base = body.desired_base_sha or (next(iter(bases)) if len(bases) == 1 else None)
@@ -45,7 +47,7 @@ def edges(db, plan_id, downstream, ids, policy):
     )
 
 
-def bind_task(db, row, workspace, ids=()):
+def bind_task(db, row, workspace, ids=(), *, shared_key=None):
     tid = row["id"]
     plan = db.execute(
         "SELECT id FROM continuation_plans WHERE message_id=?", (row["message_id"],)
@@ -53,10 +55,9 @@ def bind_task(db, row, workspace, ids=()):
     # Standalone task roots use a disjoint namespace until joined to a wake node.
     pid = plan[0] if plan else -tid
     node = f"task:{tid}"
-    key = resource_locks.repo_key(*workspace[:2]) if workspace else None
     db.execute(
         "UPDATE subtasks SET plan_id=?,node_key=?,resource_key=?,base_sha=? WHERE id=?",
-        (pid, node, key, workspace[2] if workspace else None, tid),
+        (pid, node, shared_key, workspace[2] if workspace else None, tid),
     )
     edges(
         db,
@@ -65,6 +66,18 @@ def bind_task(db, row, workspace, ids=()):
         ids,
         "all_done" if row["on_dep_fail"] == "continue" else "all_succeeded",
     )
+
+
+def claim_task(db, task, source):
+    key = None
+    if task["task_mode"] not in ANALYSIS_TASK_MODES:
+        if workspace := source or (task if task["base_sha"] else None):
+            # Multiple downstream writers can share a checkout. Lock only
+            # that checkout, never its pinned source branch.
+            key = f"worktree:{workspace['workspace_owner_id'] or workspace['id']}"
+        else:
+            key = task["resource_key"]
+    return claim_node(db, f"task:{task['id']}", key)
 
 
 def claim_node(db, owner, *resources):

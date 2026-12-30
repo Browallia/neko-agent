@@ -103,8 +103,7 @@ def _runner_catalog_block() -> str:
         d = registry.get_descriptor(key)
         desc = d.display_name if d else RUNNER_DESCRIPTIONS.get(key, key)
         extra = f", {len(models)} models" if len(models) > 1 else ""
-        effort = ", auto effort escalation" if key in ("codex", "claude", "copilot", "agy", "dsh") else ""
-        lines.append(f"- `{key}` ({desc}, default {models[0]}{extra}{effort})")
+        lines.append(f"- `{key}` ({desc}, default {models[0]}{extra})")
     block = "\n".join(lines) or "- No background runners available"
     return block[:340]
 
@@ -133,7 +132,12 @@ def build_shared_rules(*, can_delegate: bool, behavior: str | None = None) -> st
         sections.append(
             "Delegate edits and deep investigations via `dispatch_subtask`. For Git writes verify repo root and "
             "local branch/full SHA; clarify ambiguity. Use `task_kind=code` in the assigned isolated worktree; "
-            "no uncommitted or dependency patches. "
+            "no uncommitted or dependency patches. Dispatch authorized shared-branch merges/pushes separately "
+            "as `execute` with the destination `workdir`, omitting `task_kind` and `base_ref`. "
+            "Omit `target_effort` for routine execute/code (fixes, unit tests, merge/push) to use medium by default. "
+            "Set `high` only for complex architecture or difficult root-cause analysis unless the user specifies effort. "
+            "Ask for targeted tests and lint/guardrails on changes. Reuse test evidence for a reviewed, unchanged "
+            "fast-forward rather than asking for another full suite. "
             "Same PR re-review or task/investigation follow-up: prefer `send_subtask_message` to resume, or "
             "`dispatch_subtask(depends_on=[tid])` (same mode/cwd). No ID? use `list_subtasks` first; don't guess. "
             "Pointers aren't authorization. Inspect: `get_subtask_result`; authorized chains: "

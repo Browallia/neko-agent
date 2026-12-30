@@ -11,8 +11,10 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from backend.core import storage
+from backend.runtime import resource_locks
 from backend.runtime import task_workspace as git
 from backend.runtime.adapters.base import RuntimeFailure
+from backend.runtime.development import effective_workdir
 from backend.runtime.step_summary import redact_sensitive
 
 logger = logging.getLogger(__name__)
@@ -43,9 +45,7 @@ def request(workdir, base_ref, mode, kind):
     if kind != "code" and base_ref is None:
         return None
     if workdir is None:
-        from backend.runtime import runners
-
-        workdir = runners._safe_workdir(None)
+        workdir = effective_workdir(None)
     try:
         path = Path(workdir).expanduser()
         if not path.is_absolute():
@@ -55,6 +55,24 @@ def request(workdir, base_ref, mode, kind):
         raise HTTPException(
             422, f"无法确认开发基线。{redact_sensitive(str(exc), None)}"
         ) from exc
+
+
+def shared_write_key(workdir, mode, spec):
+    """Resolve an explicit shared checkout before the scheduler transaction."""
+    # Omitted cwd is also used by ordinary, non-repository execute tasks. It
+    # does not declare a Git destination, even if the runner's cwd is a repo.
+    if workdir is None or spec or mode != "execute":
+        return None
+    try:
+        path = Path(effective_workdir(workdir))
+    except RuntimeFailure:
+        return None  # The runner reports an invalid cwd without executing.
+    try:
+        if checkout := git.checkout_branch(path):
+            return resource_locks.repo_key(*checkout)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, "无法确认写入任务的 Git 工作区") from exc
+    return None
 
 
 def register(db, task_id, spec):
@@ -93,8 +111,8 @@ def activate(task, on_ready):
         if owner != tid:
             with storage.database() as db:
                 original = db.execute("""SELECT w.binding FROM subtask_workspaces w JOIN subtasks s
-                    ON s.id=w.subtask_id WHERE s.id=? AND s.owner=? AND s.resource_key=?""",
-                    (owner, task["owner"], task["resource_key"])).fetchone()
+                    ON s.id=w.subtask_id WHERE s.id=? AND s.owner=?""",
+                    (owner, task["owner"])).fetchone()
             if not original or original[0] != spec["binding"]:
                 raise ValueError("原工作树归属已变化")
         if not isinstance(binding, dict) or (

@@ -77,14 +77,14 @@ TOOLS = [
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "Default execute; otherwise no repo edits. "
-                            "full_access: temp files; browser use if enabled."
+                            "Default execute. Others: no repo edits; "
+                            "full_access: temp files/browser if enabled."
                         ),
                     },
                     "task_kind": {
                         "type": "string",
                         "enum": ["simple", "complex", "code"],
-                        "description": "simple for lookup or writing, complex for analysis, code for development.",
+                        "description": "simple: lookup/writing; complex: analysis; code: dev.",
                     },
                     "target_provider": {
                         "type": "string",
@@ -96,14 +96,14 @@ TOOLS = [
                     },
                     "target_effort": {
                         "type": "string",
-                        "description": "low/medium/high/xhigh; omit for auto.",
+                        "description": (
+                            "Routine execute/code (fixes, unit tests, merge/push): omit for medium. "
+                            "High only: complex architecture or hard root causes."
+                        ),
                     },
                     "workdir": {
                         "type": "string",
-                        "description": (
-                            "CLI cwd (absolute repo root for worktrees); "
-                            "reuse prior cwd or omit if it was omitted."
-                        ),
+                        "description": "CLI cwd; absolute worktree root.",
                     },
                     "base_ref": {
                         "type": "string",

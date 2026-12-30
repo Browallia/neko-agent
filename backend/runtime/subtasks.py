@@ -537,6 +537,7 @@ def enqueue_for_message(
             workspace = relay.requested_workspace(db, message_id, dep_ids)
     if not workspace:
         workspace = subtask_workspaces.request(workdir, base_ref, norm_mode, norm_kind)
+    shared_key = subtask_workspaces.shared_write_key(workdir, norm_mode, workspace)
     stamp = now()
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -618,7 +619,7 @@ def enqueue_for_message(
             )
         if reference:
             db.execute("INSERT INTO event_context_selections VALUES(?,?)", (row["id"], reference))
-        dag.bind_task(db, row, workspace, dep_ids)
+        dag.bind_task(db, row, workspace, dep_ids, shared_key=shared_key)
         subtask_workspaces.register(db, row["id"], workspace)
         chain = db.execute(
             "SELECT root_message_id FROM continuation_plans WHERE message_id=?", (message_id,),
@@ -671,6 +672,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
     norm_mode = normalize_task_mode(body.task_mode)
     norm_kind = normalize_task_kind(body.task_kind, task_mode=norm_mode)
     workspace = subtask_workspaces.request(body.workdir, body.base_ref, norm_mode, norm_kind)
+    shared_key = subtask_workspaces.shared_write_key(body.workdir, norm_mode, workspace)
     provider, model, fallback = resolve_route(
         body.target_provider, body.target_model, body.prompt, norm_kind or None, effort=body.target_effort
     )
@@ -732,7 +734,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
                 norm_mode, dispatch_key, json.dumps(subtask_provenance.seed(db, "main", norm_mode, mid)),
             ),
         ).fetchone()
-        dag.bind_task(db, row, workspace)
+        dag.bind_task(db, row, workspace, shared_key=shared_key)
         subtask_workspaces.register(db, row["id"], workspace)
         row = db.execute("UPDATE subtasks SET pipeline_key=?,fresh_session=? WHERE id=? RETURNING *",
                          (f"subtask:{row['id']}", body.fresh_session, row["id"])).fetchone()
@@ -3467,7 +3469,7 @@ def _claim(exclude_ids, settled):
                 ):
                     history = relay.ancestors(db, candidate)
                 source = relay.checkout(db, candidate, history) if history else None
-                state = dag.claim_node(db, f"task:{last_id}", (source or candidate)["resource_key"])
+                state = dag.claim_task(db, candidate, source)
                 if state != "running":
                     if state == "waiting_resource" and candidate["progress"] != "等待资源":
                         db.execute("UPDATE subtasks SET progress='等待资源' WHERE id=?", (last_id,))
