@@ -17,8 +17,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
+import threading
+import time
 import uuid
 from base64 import b64encode
 from collections import deque
@@ -59,7 +62,11 @@ from backend.runtime.step_summary import (
     summarize_step,
 )
 from backend.safety import policy
-from backend.safety.secret_detector import redact_peer_text, safe_identifier
+from backend.safety.secret_detector import (
+    redact_peer_text,
+    redact_secret_fields,
+    safe_identifier,
+)
 from backend.version import VERSION
 
 logger = logging.getLogger(__name__)
@@ -67,6 +74,11 @@ logger = logging.getLogger(__name__)
 IDLE_SECONDS = 90
 CANCEL_SECONDS = 5
 SETUP_SECONDS = 30
+_BINARY_TTL = 10.0
+_BINARY_LOCK = threading.Lock()
+_BINARY_CACHE: tuple[tuple, str, float] | None = None
+_STARTUP_BIN = config.COPILOT_BIN
+_ANSI_CSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 _SETUP_METHODS = {"session/new", "session/load", "session/close", "session/set_model", "session/set_config_option"}
 _PRE_EXECUTION_REJECTIONS = frozenset({-32600, -32601, -32602})
 _AUTH_ENV_KEYS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
@@ -139,7 +151,7 @@ def _validate_initialize(result: dict[str, Any]) -> None:
 
 
 def _new_session_id(result: dict[str, Any]) -> str:
-    sid = _text(safe_identifier(result.get("sessionId")))
+    sid = safe_identifier(result.get("sessionId"))
     if not sid:
         raise CopilotAcpUnavailable()
     return sid
@@ -154,19 +166,41 @@ def _stop_reason(result: dict[str, Any]) -> str:
     return "error"
 
 
-def copilot_binary() -> str:
-    """Resolve the local `copilot` executable path (respects explicit empty COPILOT_BIN)."""
-    opts = copilot_catalog.options()
-    if isinstance(opts.get("bin"), str) and opts["bin"].strip():
-        raw = opts["bin"].strip()
+def invalidate_copilot_binary_cache() -> None:
+    global _BINARY_CACHE
+    with _BINARY_LOCK:
+        _BINARY_CACHE = None
+
+
+def _resolve_copilot_binary(raw: str, configured: str) -> str:
+    if raw:
         candidate = Path(raw).expanduser()
         if candidate.is_file():
             return str(candidate.absolute())
         return shutil.which(raw, path=cli_env().get("PATH")) or ""
-    cached = config.COPILOT_BIN
-    if cached and Path(cached).is_file():
-        return str(Path(cached).absolute())
+    # Honor an in-process override, but don't pin the PATH result from config import.
+    if configured and configured != _STARTUP_BIN and Path(configured).is_file():
+        return str(Path(configured).absolute())
     return config.detect_copilot_binary()
+
+
+def copilot_binary() -> str:
+    """Cache discovery, not launcher trust. An explicitly empty COPILOT_BIN disables discovery."""
+    global _BINARY_CACHE
+    raw = _text(copilot_catalog.options().get("bin"))
+    configured = config.COPILOT_BIN
+    key = (
+        os.getenv("COPILOT_BIN"), os.getenv("PATH", ""), os.getenv("APPDATA", ""),
+        os.getenv("LOCALAPPDATA", ""), configured, raw,
+    )
+    with _BINARY_LOCK:
+        if _BINARY_CACHE is not None:
+            prior, binary, until = _BINARY_CACHE
+            if prior == key and time.monotonic() < until and (not binary or Path(binary).is_file()):
+                return binary
+        binary = _resolve_copilot_binary(raw, configured)
+        _BINARY_CACHE = (key, binary, time.monotonic() + _BINARY_TTL)
+        return binary
 
 
 def check_isolated_home_path(home: Path) -> None:
@@ -261,8 +295,16 @@ def parse_usage(raw: Any) -> dict[str, Any]:
     return out
 
 
-def _form_text(text: str) -> str:
-    return redact_sensitive(redact_peer_text(text))
+def _form_text(text: str, workdir: str | None = None) -> str:
+    cleaned = redact_sensitive(redact_peer_text(_ANSI_CSI.sub("", text)), workdir)
+    if cleaned.isprintable():
+        return cleaned
+    return "".join(ch if ch.isprintable() else " " for ch in cleaned)
+
+
+def _safe_agent_id(value: object) -> str:
+    # A rejected subagent ID must never route its text into the foreground reply.
+    return "" if value in (None, "") else safe_identifier(value) or "[已隐藏]"
 
 
 def elicitation_to_decision_card(params: dict[str, Any]) -> dict[str, Any]:
@@ -665,11 +707,11 @@ class _Projection:
             sample["context_tokens"] = context
         return RuntimeEvent("usage", tokens if self.usage_totals else None, sample)
 
-    def delta(self, text: str, message_id: str | None = None) -> RuntimeEvent | None:
+    def delta(self, text: str, message_id: object = None) -> RuntimeEvent | None:
         if not text:
             return None
         self.chunks.append(text)
-        if message_id:
+        if message_id is not None:
             self.message_id = safe_identifier(message_id)
         meta = {"message_id": self.message_id} if self.message_id else {}
         return RuntimeEvent("delta", text, meta)
@@ -680,21 +722,22 @@ class _Projection:
         title: str,
         *,
         status: str,
-        detail: dict[str, Any] | str = "",
-        agent_id: str = "",
+        detail: Any = None,
+        agent_id: object = None,
         identity: tuple[str, bool, bool] | None = None,
     ) -> RuntimeEvent:
-        call_id = _text(safe_identifier(tool_id))
+        call_id = safe_identifier(tool_id)
         tid = call_id or "copilot-tool"
-        key = (agent_id, call_id)
-        safe_title = redact_sensitive(title, self.workdir) if title else ""
-        if safe_title:
+        safe_agent_id = _safe_agent_id(agent_id)
+        cache_id = call_id if agent_id is None or agent_id == safe_agent_id else ""
+        key = (safe_agent_id, cache_id)
+        safe_title = _form_text(title, self.workdir) if title else ""
+        if safe_title and cache_id:
             self._tool_titles[key] = safe_title
-        resolved_title = self._tool_titles.get(key) or safe_title or "工具调用"
-        safe_agent_id = redact_sensitive(agent_id, self.workdir) if agent_id else ""
+        resolved_title = safe_title or self._tool_titles.get(key) or "工具调用"
         # Updates often omit structured identity. Cache it by call and agent,
         # but never let a display title classify a step or exempt it from taint.
-        if identity is not None and call_id:
+        if identity is not None and cache_id:
             self._tool_identity[key] = identity
         kind, is_app_mcp, decision_card_tool = self._tool_identity.get(key, ("mcp", False, False))
         payload: dict[str, Any] = {
@@ -702,13 +745,10 @@ class _Projection:
             "name": resolved_title,
             "title": resolved_title,
         }
-        if isinstance(detail, dict) and detail:
-            payload["input"] = {
-                k: redact_sensitive(v, self.workdir) if isinstance(v, str) else v
-                for k, v in detail.items()
-            }
-        elif isinstance(detail, str) and detail:
-            payload["input"] = redact_sensitive(detail, self.workdir)
+        if isinstance(detail, (dict, list, str)) and detail:
+            payload["input"] = redact_secret_fields(
+                detail, redact_text=lambda text: _form_text(text, self.workdir)
+            )
         if safe_agent_id:
             payload["subagent_id"] = safe_agent_id
         step = summarize_step(kind, payload, workdir=self.workdir, status=status)
@@ -1189,6 +1229,8 @@ class Connection:
         cancel: asyncio.Event | None,
     ) -> str:
         assert self.channel is not None
+        if sid and not safe_identifier(sid):
+            raise CopilotResumeRejected("copilot.resume")
         if self.session:
             if sid and sid == self.session:
                 await self._apply_context_tier(cancel)
@@ -1259,7 +1301,9 @@ class Connection:
                 _record(opt).get("id") == config_id and opt.get("currentValue", value) != value
                 for opt in result.get("configOptions") or ()
             ):
-                raise CopilotFailure("copilot.context_tier" if value != "default" else "copilot.resume")
+                if value == "default":
+                    raise CopilotResumeRejected("copilot.resume")
+                raise CopilotFailure("copilot.context_tier")
             self.context_tier = value
         return result
 
@@ -1521,7 +1565,7 @@ def _translate_notification(
 
     # Copilot-specific lifecycle events (`assistant.turn_start`, `assistant.idle`, `session.idle`)
     if method == "github.com/copilot/sessionEvent":
-        agent_id = redact_sensitive(_text(params.get("agentId")), projection.workdir)
+        agent_id = _safe_agent_id(params.get("agentId"))
         ev_type = _text(params.get("type")) or _text(_record(params.get("event")).get("type"))
         if agent_id:
             if ev_type == "assistant.turn_start":
@@ -1541,18 +1585,16 @@ def _translate_notification(
     if method != "session/update":
         return None
 
-    agent_id = _text(params.get("agentId"))
     update = _record(params.get("update"))
     kind = update.get("sessionUpdate")
 
     if kind == "agent_message_chunk":
-        if agent_id:
+        if agent_id := _safe_agent_id(params.get("agentId")):
             # Keep subagent text separate from the main foreground reply stream.
-            safe_agent_id = redact_sensitive(agent_id, projection.workdir)
-            return RuntimeEvent("progress", f"子代理 {safe_agent_id} 输出中…", {"agent_id": safe_agent_id})
+            return RuntimeEvent("progress", f"子代理 {agent_id} 输出中…", {"agent_id": agent_id})
         content = _record(update.get("content"))
         if content.get("type") == "text" and isinstance(content.get("text"), str):
-            return projection.delta(content["text"], _text(update.get("messageId")) or None)
+            return projection.delta(content["text"], update.get("messageId"))
         return None
 
     if kind == "agent_thought_chunk":
@@ -1568,7 +1610,6 @@ def _translate_notification(
             else "running"
         )
         raw_input = update.get("rawInput") if kind == "tool_call" else None
-        detail: dict[str, Any] | str = raw_input if isinstance(raw_input, dict) else ""
         identity = None
         if kind == "tool_call":
             tool_name, arguments, is_app_mcp = _canonicalize_acp_tool_call(
@@ -1585,8 +1626,8 @@ def _translate_notification(
             update.get("toolCallId"),
             _text(update.get("title")),
             status=status,
-            detail=detail,
-            agent_id=agent_id,
+            detail=raw_input,
+            agent_id=params.get("agentId"),
             identity=identity,
         )
 
@@ -1971,7 +2012,7 @@ async def probe_isolated_health(
                 )
                 _validate_initialize(init)
                 raw_version = _text(_record(init.get("agentInfo")).get("version"))
-                version = " ".join(redact_sensitive(raw_version).split())[:40] if raw_version else ""
+                version = " ".join(_form_text(raw_version).split())[:40] if raw_version else ""
                 res = await rpc.request("session/new", {"cwd": cwd, "mcpServers": []})
                 sid = _new_session_id(res)
                 with suppress(JsonRpcError):
@@ -2119,22 +2160,18 @@ class CopilotAcpAdapter:
         try:
             async with turn.timeout_context() as deadline:
                 async with _connection(turn, cancel_event) as current:
-                    resumed = False
+                    resumed = bool(turn.session_id)
                     try:
-                        sid = await wait_or_cancel(
-                            current.select_session(turn.session_id, cancel_event),
-                            cancel_event,
-                        )
-                        resumed = bool(turn.session_id)
-                    except CopilotResumeRejected:
-                        if turn.require_session:
-                            raise
-                        sid = await wait_or_cancel(
-                            current.select_session("", cancel_event),
-                            cancel_event,
-                        )
-                        resumed = False
-                    except (asyncio.CancelledError, OSError, RuntimeFailure):
+                        try:
+                            sid = await wait_or_cancel(
+                                current.select_session(turn.session_id, cancel_event), cancel_event
+                            )
+                        except CopilotResumeRejected:
+                            if turn.require_session or not resumed:
+                                raise
+                            sid = await wait_or_cancel(current.select_session("", cancel_event), cancel_event)
+                            resumed = False
+                    except BaseException:
                         current.broken = True
                         raise
 

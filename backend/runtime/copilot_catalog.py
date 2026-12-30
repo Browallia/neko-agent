@@ -192,14 +192,14 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
             "context_tiers": list(_CACHED_CONTEXT_TIERS),
         }
 
-    try:
-        cache_file = _cache_path()
-        fs_security.ensure_private_dir(cache_file.parent)
-        fs_security.atomic_write_text(
-            cache_file, json.dumps(snapshot, ensure_ascii=False), private=True
-        )
-    except (OSError, ValueError):
-        pass
+        try:
+            cache_file = _cache_path()
+            fs_security.ensure_private_dir(cache_file.parent)
+            fs_security.atomic_write_text(
+                cache_file, json.dumps(snapshot, ensure_ascii=False), private=True
+            )
+        except (OSError, ValueError):
+            pass
 
 
 def choices() -> list[str]:

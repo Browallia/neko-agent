@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ from backend.core import (
 )
 from backend.ops import release, server_ctl, server_runner, update_deploy, win_junction
 from backend.ops import server_runtime as runtime
+from backend.runtime.adapters.copilot_windows import resolve_shim
 
 windows = pytest.mark.skipif(sys.platform != "win32", reason="native Windows contract")
 
@@ -245,7 +247,7 @@ def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     advapi.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
     _, user, _ = fs_security._current_token_sids()
-    sddl = f"D:P(A;;FA;;;{user})(XA;;FR;;;WD;(Member_of {{SID(WD)}}))"
+    sddl = f"D:P(A;;FA;;;{user})(XA;;FW;;;WD;(Member_of {{SID(WD)}}))"
     descriptor = ctypes.c_void_p()
     if not fs_security._advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, 1, ctypes.byref(descriptor), None,
@@ -258,14 +260,90 @@ def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
         fs_security._kernel32.LocalFree(descriptor)
     with pytest.raises(ValueError, match="ACE type 9"):
         fs_security.verify_private_path(path, secret=True)
+    with os.fdopen(fs_security.open_regular_nofollow(path), "rb") as stream, pytest.raises(ValueError, match="ACE type 9"):
+        fs_security.verify_trusted_executable_path(path, fd=stream.fileno())
     rc = fs_security._advapi32.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, None, None)
     if rc:
         raise ctypes.WinError(rc)
     try:
         with pytest.raises(ValueError, match="NULL DACL"):
             fs_security.verify_private_path(path, secret=True)
+        with os.fdopen(fs_security.open_regular_nofollow(path), "rb") as stream, pytest.raises(ValueError):
+            fs_security.verify_trusted_executable_path(path, fd=stream.fileno())
     finally:
         fs_security.protect_private_path(path)
+
+
+def _npm_launcher(root):
+    shim = root / "copilot.cmd"
+    loader = root / "node_modules" / "@github" / "copilot" / "npm-loader.js"
+    loader.parent.mkdir(parents=True)
+    loader.touch()
+    shim.write_text("@echo off\n", encoding="utf-8")
+    return shim, loader
+
+
+@windows
+def test_copilot_resolves_system_installed_node_on_path(tmp_path):
+    executable = shutil.which("node")
+    if not executable:
+        pytest.skip("Node.js not installed")
+    node = Path(executable)
+    owner, _ = fs_security._inspect_windows_acl(node, None)
+    if owner not in {fs_security._SYSTEM_SID, fs_security._ADMINS_SID, fs_security._TRUSTED_INSTALLER_SID}:
+        pytest.skip("Node.js is not system-managed")
+    shim, loader = _npm_launcher(tmp_path)
+    assert list(map(Path, resolve_shim(shim, str(node.parent)))) == [node, loader]
+
+
+@windows
+@pytest.mark.parametrize(("owner", "trusted"), [
+    ("S-1-5-18", True), ("S-1-5-32-544", True),
+    ("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", True),
+    ("S-1-5-32-545", False),
+])
+def test_copilot_node_ownership_with_read_only_users(tmp_path, monkeypatch, owner, trusted):
+    shim, loader = _npm_launcher(tmp_path)
+    node = tmp_path / "node.exe"
+    node.touch()
+    inspect = fs_security._inspect_windows_acl
+
+    def acl(path, fd, **options):
+        if path == node:
+            assert fd is not None and os.path.samestat(os.fstat(fd), node.stat())
+            return owner, [("S-1-5-18", 0x1F01FF, 0), ("S-1-5-32-545", 0x1200A9, 0x10)]
+        return inspect(path, fd, **options)
+
+    monkeypatch.setattr(fs_security, "_inspect_windows_acl", acl)
+    if trusted:
+        assert resolve_shim(shim, "") == [str(node), str(loader)]
+    else:
+        with pytest.raises(ValueError, match="Untrusted executable"):
+            resolve_shim(shim, "")
+
+
+@windows
+@pytest.mark.parametrize(("target", "trustee", "mask"), [
+    ("node", "S-1-5-32-545", 0x2), ("node", "S-1-1-0", 0x40000000),
+    ("node", "S-1-5-11", 0x40000), ("node", "S-1-3-0", 0x10000000),
+    ("parent", "S-1-1-0", 0x40), ("loader", "S-1-5-32-545", 0x4),
+])
+def test_copilot_rejects_untrusted_install_writers(tmp_path, monkeypatch, target, trustee, mask):
+    shim, loader = _npm_launcher(tmp_path)
+    node = tmp_path / "node.exe"
+    node.touch()
+    untrusted = {"node": node, "parent": loader.parent, "loader": loader}[target]
+    inspect = fs_security._inspect_windows_acl
+
+    def acl(path, fd, **options):
+        owner, grants = inspect(path, fd, **options)
+        if path == untrusted:
+            grants.append((trustee, mask, 0x10))
+        return owner, grants
+
+    monkeypatch.setattr(fs_security, "_inspect_windows_acl", acl)
+    with pytest.raises(ValueError, match="Untrusted executable"):
+        resolve_shim(shim, "")
 
 
 @windows

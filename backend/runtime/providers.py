@@ -145,10 +145,12 @@ def unbind(response: Response):
     return persist("")
 
 
-def binary(provider):
+def binary(provider, *, refresh=False):
     if provider == "agy":
         return config.AGY_BIN
     if provider == "copilot":
+        if refresh:
+            copilot_adapter.invalidate_copilot_binary_cache()
         return copilot_adapter.copilot_binary()
     return config.CODEX_BIN
 
@@ -214,11 +216,14 @@ class _CopilotProbe:
     future: Future[dict] = field(default_factory=Future)
     task: asyncio.Task | None = None
 
-    def reusable(self, key: tuple) -> bool:
-        if key != self.key or self.future.cancelled():
+    def reusable(self, key: tuple, *, force: bool) -> bool:
+        if key != self.key:
             return False
         if self.future.done():
-            return time.monotonic() < _copilot_probe_until
+            return (
+                not self.future.cancelled() and time.monotonic() < _copilot_probe_until
+                and (not force or self.future.result().get("status") == "ready")
+            )
         # A temporary CLI loop may have closed before its callback ran.
         return self.loop is None or self.loop.is_running()
 
@@ -236,8 +241,8 @@ _copilot_probe_until = 0.0
 _copilot_last_check: tuple[tuple, str, float] | None = None
 
 
-def _current_copilot_key() -> tuple | None:
-    exe = binary("copilot")
+def _current_copilot_key(*, refresh=False) -> tuple | None:
+    exe = binary("copilot", refresh=refresh)
     return _copilot_account_key(exe, config.resolve_copilot_home()) if exe else None
 
 
@@ -296,7 +301,7 @@ async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False
         probe.future.set_result(status)
 
 
-def _start_copilot_probe(key: tuple) -> _CopilotProbe:
+def _start_copilot_probe(key: tuple, *, force: bool = False) -> _CopilotProbe:
     global _copilot_probe
     loop = copilot_adapter.main_loop()
     if loop is None or not loop.is_running():
@@ -307,7 +312,7 @@ def _start_copilot_probe(key: tuple) -> _CopilotProbe:
     # shares one refresh, even before the first callback starts.
     with _copilot_probe_lock:
         previous = _copilot_probe
-        if previous and previous.reusable(key):
+        if previous and previous.reusable(key, force=force):
             return previous
         _copilot_probe = probe = _CopilotProbe(key, loop)
     if previous:
@@ -348,14 +353,14 @@ def copilot_ready() -> bool:
     return bool(last and last[0] == key and last[1] == "ready" and time.monotonic() < last[2])
 
 
-async def probe_copilot_async(*, budget_sec: float = 25.0) -> dict:
-    """Share one probe; a short panel wait must not cancel it for other callers."""
+async def probe_copilot_async(*, budget_sec: float = 25.0, force: bool = False) -> dict:
+    """Explicit checks retry failures, while still sharing in-flight probes and fresh readiness."""
     if login := _sessions.get("copilot"):
         return {"command": login.command, "status": "logged_out"}
-    key = await asyncio.to_thread(_current_copilot_key)
+    key = await asyncio.to_thread(_current_copilot_key, refresh=force)
     if not key:
         return {"status": "not_installed"}
-    probe = _start_copilot_probe(key)
+    probe = _start_copilot_probe(key, force=force)
     if not probe.future.done():
         await asyncio.wait((asyncio.wrap_future(probe.future),), timeout=budget_sec)
     if not probe.future.done() or probe.future.cancelled() or probe is not _copilot_probe:
@@ -461,7 +466,7 @@ async def auth(response: Response):
     agy, codex, copilot, deepseek, dsh = await asyncio.gather(
         asyncio.to_thread(probe, "agy"),
         asyncio.to_thread(probe, "codex"),
-        probe_copilot_async(budget_sec=_COPILOT_PANEL_WAIT),
+        probe_copilot_async(budget_sec=_COPILOT_PANEL_WAIT, force=True),
         asyncio.to_thread(check_deepseek),
         dsh_config.probe_health(refresh=True),
     )
@@ -567,7 +572,7 @@ async def _launch_login(provider: Provider, exe: str, *, manual: bool) -> dict:
 @api.post("/{provider}/login")
 async def login(provider: Provider, body: Login, response: Response):
     response.headers["Cache-Control"] = "no-store"
-    exe = binary(provider)
+    exe = await asyncio.to_thread(binary, provider, refresh=True)
     if not exe:
         raise HTTPException(409, "请先安装对应 CLI")
     async with _locks[provider]:

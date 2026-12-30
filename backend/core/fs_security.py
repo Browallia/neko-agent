@@ -55,6 +55,7 @@ if IS_WINDOWS:
     )
     _SYSTEM_SID = "S-1-5-18"
     _ADMINS_SID = "S-1-5-32-544"
+    _TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
     _SDDL_REVISION_1 = 1
     _GENERIC_READ = 0x80000000
     _GENERIC_WRITE = 0x40000000
@@ -68,6 +69,7 @@ if IS_WINDOWS:
     _FILE_ATTRIBUTE_DIRECTORY = 0x10
     _FILE_ATTRIBUTE_NORMAL = 0x80
     _FILE_READ_ATTRIBUTES = 0x80
+    _READ_CONTROL = 0x00020000
     _SYNCHRONIZE = 0x00100000
     _DIRECTORY_ACCESS = _SYNCHRONIZE | _FILE_READ_ATTRIBUTES | 0x20  # FILE_TRAVERSE
     _OBJ_CASE_INSENSITIVE = 0x40
@@ -367,7 +369,7 @@ if IS_WINDOWS:
 
     def _inspect_windows_acl(
         path: Path | None, fd: int | None, *, secret: bool = False, data: bool = False,
-        protected: bool = False,
+        protected: bool = False, handle: int | None = None,
     ) -> tuple[str, list[tuple[str, int, int]] | None]:
         """Return (owner_sid, allow_aces) where allow_aces is None if DACL is NULL."""
         owner_ptr = ctypes.c_void_p()
@@ -375,7 +377,8 @@ if IS_WINDOWS:
         sd_ptr = ctypes.c_void_p()
         flags = _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION
         if fd is not None:
-            handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+            handle = msvcrt.get_osfhandle(fd)
+        if handle is not None:
             rc = _advapi32.GetSecurityInfo(
                 handle,
                 _SE_FILE_OBJECT,
@@ -697,6 +700,44 @@ def is_owned_by_current_user(
         return False
     _, user_sid, token_owner_sid = _current_token_sids()
     return owner_sid in {user_sid, token_owner_sid}
+
+
+def verify_trusted_executable_path(path: Path, *, fd: int, root: Path | None = None) -> None:
+    """Verify an open launcher and the directories that could replace it under its install root."""
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Expected a single-link regular file")
+    if not IS_WINDOWS:
+        verify_private_path(path, info=info, fd=fd, secret=False)
+        return
+
+    _, user_sid, token_owner_sid = _current_token_sids()
+    trusted = {user_sid, token_owner_sid, _SYSTEM_SID, _ADMINS_SID, _TRUSTED_INSTALLER_SID}
+
+    def check(owner, allow_aces):
+        if owner not in trusted or allow_aces is None or any(
+            sid not in trusted and mask & _WRITE_ACCESS_MASK for sid, mask, _ in allow_aces
+        ):
+            raise ValueError("Untrusted executable owner or permissions")
+
+    # Strict ACE decoding rejects object and conditional grants rather than ignoring them.
+    check(*_inspect_windows_acl(path, fd, data=True))
+    if _final_path_for_handle(msvcrt.get_osfhandle(fd)) != path.absolute():
+        raise ValueError("Unexpected executable path")
+    base = root or path.parent
+    for relative in path.relative_to(base).parents:
+        parent = base / relative
+        handle = _kernel32.CreateFileW(
+            str(parent), _DIRECTORY_ACCESS | _READ_CONTROL, _FILE_SHARE_READ_WRITE,
+            None, _OPEN_EXISTING, _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if handle == _INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            _check_handle(handle, parent, directory=True)
+            check(*_inspect_windows_acl(parent, None, data=True, handle=handle))
+        finally:
+            _kernel32.CloseHandle(handle)
 
 
 def verify_private_path(

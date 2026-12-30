@@ -525,11 +525,12 @@ def summarize_step(
         arg_bits = []
         if isinstance(args, dict):
             for k, v in list(args.items())[:3]:
-                if k in ("token", "secret", "password", "api_key", "authorization"):
-                    arg_bits.append(f"{k}=[已隐藏]")
+                key = redact_secrets(str(k))
+                if key in ("token", "secret", "password", "api_key", "authorization"):
+                    arg_bits.append(f"{key}=[已隐藏]")
                 else:
                     val = _compact_one_line(redact_sensitive(str(v), workdir), limit=36)
-                    arg_bits.append(f"{k}={val}")
+                    arg_bits.append(f"{key}={val}")
         title = f"MCP · {label}" + (f" ({', '.join(arg_bits)})" if arg_bits else "")
         title = _compact_one_line(title, limit=120)
         summary = _format_duration_brief(dur) if norm_status == "done" else ("失败" if norm_status == "failed" else "调用中")

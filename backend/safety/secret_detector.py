@@ -204,15 +204,21 @@ def redact_peer_text(text: str) -> str:
 
 def safe_identifier(value: object) -> str:
     """Discard a whole identifier rather than keeping part of a credential."""
-    if not isinstance(value, str) or redact_peer_text(value) != value:
+    from backend.runtime.step_summary import redact_sensitive
+
+    if (
+        not isinstance(value, str) or not value or not value.isprintable()
+        or any(ch.isspace() for ch in value)
+        or redact_peer_text(value) != value or redact_sensitive(value) != value
+    ):
         return ""
     return value
 
 
-def redact_secret_fields(value):
+def redact_secret_fields(value, *, redact_text=redact_secrets):
     """Redact text fields before serialization and apply labels from mapping keys."""
     if isinstance(value, str):
-        return redact_secrets(value)
+        return redact_text(value)
     if isinstance(value, dict):
         cleaned = {}
         for key, item in value.items():
@@ -225,11 +231,11 @@ def redact_secret_fields(value):
             ):
                 safe_item = "[已脱敏]"
             else:
-                safe_item = redact_secret_fields(item)
-            cleaned[redact_secrets(key) if isinstance(key, str) else key] = safe_item
+                safe_item = redact_secret_fields(item, redact_text=redact_text)
+            cleaned[redact_text(key) if isinstance(key, str) else key] = safe_item
         return cleaned
     if isinstance(value, list):
-        return [redact_secret_fields(item) for item in value]
+        return [redact_secret_fields(item, redact_text=redact_text) for item in value]
     return value
 
 

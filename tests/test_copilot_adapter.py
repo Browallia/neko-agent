@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -51,6 +52,7 @@ from backend.safety import broker, policy
 
 @pytest.fixture(autouse=True)
 def _isolate_agent_root(tmp_path, monkeypatch):
+    copilot_mod.invalidate_copilot_binary_cache()
     monkeypatch.setattr(config, "ROOT", tmp_path / "agent_root")
     monkeypatch.setattr(copilot_catalog, "_CACHED_MODELS", [])
     monkeypatch.setattr(copilot_catalog, "_CACHED_META", {})
@@ -121,7 +123,6 @@ def reject(rid):
         "code": -32602, "message": "internal validation details", "data": {"private": "server trace"},
     }})
 
-session_id = "copilot-sess-001"
 turn_count = 0
 
 while True:
@@ -153,11 +154,15 @@ while True:
         (rec.parent / "init_params.json").write_text(json.dumps(params), encoding="utf-8")
 
     elif method == "session/new":
+        session_id = "copilot-sess-001"
         if mode == "reject_new":
             reject(rid)
             continue
         if mode == "missing_session":
             result(rid)
+            continue
+        if mode == "control_session":
+            result(rid, sessionId="sid-1\ninjected\x1b[31m")
             continue
         if mode.startswith("probe_config_"):
             config_path = Path(os.environ["COPILOT_HOME"]) / "config.json"
@@ -205,6 +210,12 @@ while True:
     elif method == "session/set_config_option":
         if mode == "reject_tier":
             reject(rid)
+            continue
+        if mode == "refuse_default":
+            result(rid, ok=False)
+            continue
+        if mode == "mismatched_default":
+            result(rid, configOptions=[{"id": "contextTier", "currentValue": "long_context"}])
             continue
         (rec.parent / "config_option.json").write_text(json.dumps(params), encoding="utf-8")
         send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
@@ -510,6 +521,39 @@ def test_home_and_catalog_writes_stay_off_the_loop(tmp_path, monkeypatch, reside
     assert "copilot-pro" in copilot_catalog.choices()
 
 
+def test_concurrent_catalog_publication_cannot_overwrite_a_newer_snapshot(monkeypatch):
+    writing, release, second_started = threading.Event(), threading.Event(), threading.Event()
+    write = copilot_mod.fs_security.atomic_write_text
+
+    def delayed_write(path, text, **kwargs):
+        if json.loads(text)["models"] == ["first"]:
+            writing.set()
+            assert release.wait(5)
+        write(path, text, **kwargs)
+
+    def publish(model):
+        if model == "second":
+            second_started.set()
+        copilot_catalog.update_from_session({"models": {"availableModels": [{"modelId": model}]}})
+
+    monkeypatch.setattr(copilot_mod.fs_security, "atomic_write_text", delayed_write)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(publish, "first")
+        try:
+            assert writing.wait(5)
+            second = workers.submit(publish, "second")
+            assert second_started.wait(5)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.2)
+        finally:
+            release.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+    cache = config.resolve_copilot_home() / "catalog_cache.json"
+    assert json.loads(cache.read_bytes())["models"] == ["second"]
+    assert copilot_catalog.choices() == ["auto", "second"]
+
+
 def test_copilot_acp_handshake_queue_subagent_isolation_and_catalog(tmp_path, monkeypatch):
     record_file = tmp_path / "record.json"
     fake_bin = _write_fake_copilot(tmp_path, "normal", record_file, monkeypatch)
@@ -652,9 +696,43 @@ def test_copilot_acp_session_load_and_stale_fallback(tmp_path, monkeypatch):
     assert sess_new.value == "copilot-sess-001"
     assert sess_new.meta["resumed"] is False
     assert "Full fallback prompt" in "".join(e.value for e in ev_stale if e.kind == "delta")
+    invalid = "sid-1\ninjected\x1b[31m"
+    recovered = asyncio.run(run_with_sid(invalid))
+    assert next(e.value for e in recovered if e.kind == "session") == "copilot-sess-001"
+    assert all(p["params"].get("sessionId") != invalid for p in _wire(record_file))
     rec = json.loads(record_file.read_text(encoding="utf-8"))
     assert "--sandbox" in rec["argv"]
     assert "--allow-all-tools" not in rec["argv"]
+
+
+@pytest.mark.parametrize("mode", ["refuse_default", "mismatched_default"])
+def test_unconfirmed_default_tier_reset_uses_a_fresh_session(tmp_path, monkeypatch, mode):
+    record = _fake(tmp_path, monkeypatch, mode)
+    monkeypatch.setenv("COPILOT_CONTEXT_TIER", "default")
+    turn = _turn(tmp_path, session_id="saved", fallback_prompt="Fresh context")
+    events = asyncio.run(_collect(adapters.get_adapter("copilot").stream(turn)))
+    session = next(event for event in events if event.kind == "session")
+    assert not session.meta["resumed"] and session.value != turn.session_id
+    assert [p["method"] for p in _wire(record) if p["method"].startswith("session/")][:4] == [
+        "session/load", "session/set_config_option", "session/close", "session/new",
+    ]
+    assert _prompts(record) == ["Fresh context"]
+
+
+@pytest.mark.parametrize("mode", ["silent_new", "missing_session"])
+def test_failed_fresh_session_fallback_retires_the_resident_connection(tmp_path, monkeypatch, mode):
+    record = _fake(tmp_path, monkeypatch, mode)
+    monkeypatch.setattr(copilot_mod, "SETUP_SECONDS", 0.25)
+    turn = _turn(tmp_path, main_session=True, session_id="stale-session")
+
+    async def scenario():
+        async with copilot_mod.resident_scope():
+            with pytest.raises(copilot_mod.CopilotFailure):
+                await _collect(adapters.get_adapter("copilot").stream(turn))
+            assert copilot_mod._main_connection.current is None
+
+    asyncio.run(scenario())
+    assert [p["method"] for p in _wire(record)] == ["initialize", "session/load", "session/new"]
 
 
 def test_windows_npm_loader_passes_literal_arguments_without_a_shell(tmp_path, monkeypatch):
@@ -666,7 +744,10 @@ def test_windows_npm_loader_passes_literal_arguments_without_a_shell(tmp_path, m
     node_exe = npm_dir / "node.exe"
     node_exe.write_bytes(b"")
     official_cmd = npm_dir / "copilot.cmd"
+    monkeypatch.setenv("COPILOT_BIN", str(official_cmd))
+    assert not copilot_mod.copilot_binary()  # Login must recheck a cached miss after installation.
     official_cmd.write_text("@echo off\n", encoding="utf-8")
+    official_cmd.chmod(0o755)
 
     # Official npm shim unwraps directly to [node.exe, npm-loader.js]
     prefix = [str(node_exe), str(loader)]
@@ -690,12 +771,11 @@ def test_windows_npm_loader_passes_literal_arguments_without_a_shell(tmp_path, m
         finally:
             await providers.shutdown()
 
-    monkeypatch.setattr(config, "COPILOT_BIN", str(official_cmd))
     monkeypatch.setattr(providers, "managed_process", capture)
     asyncio.run(login())
     assert launches == [[*prefix, "login"]]
     assert quotas.fetch("copilot")["cumulative"]
-    monkeypatch.setattr(copilot_mod.fs_security, "is_owned_by_current_user", lambda **kw: False)
+    (npm_dir / "loader-link.js").hardlink_to(loader)
     with pytest.raises(copilot_mod.CopilotAcpUnavailable):
         copilot_mod._copilot_launch_prefix(str(official_cmd))
 
@@ -848,7 +928,7 @@ def test_late_cli_install_is_discovered_unless_explicitly_disabled(tmp_path, mon
     monkeypatch.setenv("APPDATA", str(tmp_path))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.delenv("COPILOT_BIN")
+    monkeypatch.delenv("COPILOT_BIN", raising=False)
     binary = tmp_path / "copilot.exe" if os.name == "nt" else tmp_path / ".local" / "bin" / "copilot"
     binary.parent.mkdir(exist_ok=True, parents=True)
     binary.touch(mode=0o755)
@@ -857,6 +937,37 @@ def test_late_cli_install_is_discovered_unless_explicitly_disabled(tmp_path, mon
     assert Path(copilot_mod.copilot_binary()) == binary
     monkeypatch.setenv("COPILOT_BIN", "")
     assert not copilot_mod.copilot_binary()
+
+
+def test_binary_cache_coalesces_path_scans_and_refreshes_on_changes(tmp_path, monkeypatch):
+    binary = tmp_path / "copilot.exe"
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(copilot_mod, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setenv("COPILOT_BIN", "copilot-test-cli")
+    scans = []
+
+    def which(name):
+        scans.append(name)
+        return str(binary) if binary.is_file() else None
+
+    monkeypatch.setattr(config.shutil, "which", which)
+    assert not copilot_mod.copilot_binary()
+    binary.touch()
+    assert not copilot_mod.copilot_binary() and len(scans) == 1
+    clock.now += 11
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        results = list(workers.map(lambda _: copilot_mod.copilot_binary(), range(16)))
+    assert results == [str(binary)] * 16 and len(scans) == 2
+    copilot_mod.invalidate_copilot_binary_cache()
+    assert copilot_mod.copilot_binary() == str(binary) and len(scans) == 3
+    for count, name in enumerate(("PATH", "APPDATA", "LOCALAPPDATA", "COPILOT_BIN"), 4):
+        monkeypatch.setenv(name, str(tmp_path / name))
+        assert copilot_mod.copilot_binary() == str(binary) and len(scans) == count
+    binary.unlink()
+    assert not copilot_mod.copilot_binary() and len(scans) == 8
+    binary.touch()
+    monkeypatch.setattr(config, "COPILOT_BIN", str(binary))
+    assert copilot_mod.copilot_binary() == str(binary) and len(scans) == 8
 
 
 def test_only_linux_interactive_auth_receives_the_local_session_bus(tmp_path, monkeypatch):
@@ -1958,7 +2069,7 @@ def test_pipe_loss_during_drain_is_already_indeterminate(tmp_path):
     assert written == ["session/prompt"]
 
 
-@pytest.mark.parametrize("mode", ["bad_version", "missing_session"])
+@pytest.mark.parametrize("mode", ["bad_version", "missing_session", "control_session"])
 def test_probe_and_runtime_reject_invalid_acp_handshake(tmp_path, monkeypatch, mode):
     record = _fake(tmp_path, monkeypatch, mode)
     health = asyncio.run(copilot_mod.probe_isolated_health(timeout=5))
@@ -1968,7 +2079,49 @@ def test_probe_and_runtime_reject_invalid_acp_handshake(tmp_path, monkeypatch, m
     assert _prompts(record) == []
 
 
+def _stub_other_panel_probes(monkeypatch):
+    async def other_probe(**kwargs):
+        return RuntimeHealth(True, "ready")
+
+    monkeypatch.setattr(providers, "probe", lambda provider: {"status": "ready"})
+    monkeypatch.setattr(providers, "check_deepseek", lambda: {"status": "ready"})
+    monkeypatch.setattr(providers.dsh_config, "probe_health", other_probe)
+    monkeypatch.setattr(providers.dsh_config, "shared_balance", lambda: False)
+    monkeypatch.setattr(quotas, "invalidate", lambda: None)
+
+
+def test_check_again_discovers_an_install_and_retries_a_repaired_shim(tmp_path, monkeypatch):
+    _stub_other_panel_probes(monkeypatch)
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    shim = tmp_path / "copilot.cmd"
+    monkeypatch.setenv("COPILOT_BIN", str(shim))
+
+    async def health(**kwargs):
+        return RuntimeHealth(True, "ready")
+
+    monkeypatch.setattr(copilot_mod, "probe_isolated_health", health)
+
+    async def scenario():
+        try:
+            assert (await providers.auth(Response()))["copilot"]["status"] == "not_installed"
+            shim.write_text("unsupported wrapper", encoding="utf-8")
+            shim.chmod(0o755)
+            assert (await providers.probe_copilot_async())["status"] == "not_installed"
+            blocked = (await providers.auth(Response()))["copilot"]
+            assert blocked["status"] == "unavailable" and blocked["requires_native_cli"]
+            (tmp_path / "copilot.exe").touch()
+            shim.write_text(r'@"%~dp0copilot.exe" %*', encoding="utf-8")
+            assert (await providers.probe_copilot_async())["requires_native_cli"]
+            repaired = (await providers.auth(Response()))["copilot"]
+            assert repaired["status"] == "ready" and "requires_native_cli" not in repaired
+        finally:
+            await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_panel_probe_coalesces_waiters_and_finishes_in_background(tmp_path, monkeypatch):
+    _stub_other_panel_probes(monkeypatch)
     _fake(tmp_path, monkeypatch, "normal")
     release = asyncio.Event()
     calls = []
@@ -1978,16 +2131,8 @@ def test_panel_probe_coalesces_waiters_and_finishes_in_background(tmp_path, monk
         await release.wait()
         return RuntimeHealth(True, "ready")
 
-    async def other_probe(**kwargs):
-        return RuntimeHealth(True, "ready")
-
     monkeypatch.setattr(copilot_mod, "probe_isolated_health", slow_probe)
     monkeypatch.setattr(providers, "_COPILOT_PANEL_WAIT", 0.02)
-    monkeypatch.setattr(providers, "probe", lambda provider: {"status": "ready"})
-    monkeypatch.setattr(providers, "check_deepseek", lambda: {"status": "ready"})
-    monkeypatch.setattr(providers.dsh_config, "probe_health", other_probe)
-    monkeypatch.setattr(providers.dsh_config, "shared_balance", lambda: False)
-    monkeypatch.setattr(quotas, "invalidate", lambda: None)
 
     async def scenario():
         try:
@@ -2273,6 +2418,66 @@ def test_copilot_redacts_peer_metadata_before_truncation_or_persistence(tmp_path
     )
     cache_text = (config.resolve_copilot_home() / "catalog_cache.json").read_text(encoding="utf-8")
     assert secret not in cache_text and "[已隐藏]" in cache_text
+
+
+def test_tool_argument_keys_are_redacted_before_the_title_is_truncated(tmp_path):
+    secret = "ghp_" + "A1b2C3d4E5f6" * 3
+    title = "tool-" + "x" * 95
+    detail = {secret: "x"}
+    event = copilot_mod._Projection(str(tmp_path)).tool("call", title, status="running", detail=detail)
+    shared = copilot_mod.summarize_step("mcp", {"name": title, "arguments": detail})
+    for step in (event.value, shared):
+        for field in ("title", "detail"):
+            assert "ghp_" not in step[field] and "A1b2" not in step[field]
+            assert "=x" in step[field]
+
+
+@pytest.mark.parametrize("token", [
+    "idsk-" + "A1b2C3d4E5f6G7h8", "idAKIA" + "IOSFODNN7EXAMPLE", "ghp_" + "x" * 36,
+])
+def test_embedded_peer_tokens_are_removed_from_tools_and_subagent_progress(tmp_path, token):
+    projection = copilot_mod._Projection(str(tmp_path))
+    params = {"sessionId": "s1", "agentId": token}
+
+    def project(method, **payload):
+        return copilot_mod._translate_notification(
+            {"method": method, "params": {**params, **payload}}, "s1", projection,
+        )
+
+    step = project("session/update", update={
+        "sessionUpdate": "tool_call", "toolCallId": token, "title": f"run {token}",
+        "rawInput": {token: "visible", "nested": [{token: "ok"}], "values": [token]},
+    })
+    started = project("github.com/copilot/sessionEvent", type="assistant.turn_start")
+    output = project("session/update", update={
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "subagent text"},
+    })
+    assert step.kind == "step" and "visible" in step.value["title"]
+    assert started.kind == output.kind == "progress" and not projection.chunks
+    for event in (step, started, output):
+        assert event.meta["agent_id"] == "[已隐藏]"
+        data = json.dumps([event.value, event.meta], ensure_ascii=False)
+        assert not any(fragment in data for fragment in ("sk-A1", "AKIA", "ghp_", "C3d4", "NN7EXAMPLE"))
+
+
+def test_control_characters_are_rejected_in_ids_and_stripped_from_step_fields(tmp_path):
+    projection = copilot_mod._Projection(str(tmp_path))
+    for value in (None, 42, "", "a b", "id\x7f", "id\u200b", "person@example.test", "sid-1\ninjected\x1b[31m"):
+        with pytest.raises(copilot_mod.CopilotAcpUnavailable):
+            copilot_mod._new_session_id({"sessionId": value})
+    packet = {"method": "session/update", "params": {"sessionId": "s1", "update": {
+        "sessionUpdate": "agent_message_chunk", "messageId": "msg\n1\x00\x1b[31m",
+        "content": {"type": "text", "text": "Visible reply"},
+    }}}
+    delta = copilot_mod._translate_notification(packet, "s1", projection)
+    assert delta.value == "Visible reply" and "message_id" not in delta.meta
+    step = projection.tool(
+        "call\n1\x1b[31m", "Read\x1b[31m", status="done", agent_id="agent\x00",
+        detail={"path\x1b": "a\x00b", "args": [{"bad\x7f": "abc\x1b"}]},
+    )
+    assert step.value["item_id"] == "copilot-tool" and step.meta["agent_id"] == "[已隐藏]"
+    for field in ("title", "detail"):
+        assert step.value[field].isprintable() and "[31m" not in step.value[field]
 
 
 @pytest.mark.parametrize("prefix", ["ghp_", "sk-"])

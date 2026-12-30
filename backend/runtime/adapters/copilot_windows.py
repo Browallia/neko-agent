@@ -17,21 +17,18 @@ _STATIC_COMMAND = re.compile(
 
 
 @contextmanager
-def _owned_file(root: Path, relative: Path):
-    if fs_security.is_symlink_or_reparse(root / relative):
-        raise ValueError("Untrusted Copilot entry point")
-    with fs_security.open_confined_regular(root, relative) as handle:
-        fd = handle.fileno()
-        info = os.fstat(fd)
-        if info.st_nlink != 1 or not fs_security.is_owned_by_current_user(
-            info=info, fd=fd
-        ):
-            raise ValueError("Untrusted Copilot entry point")
+def _trusted_windows_file(path: Path, *, root: Path | None = None):
+    if root is None:
+        opened = os.fdopen(fs_security.open_regular_nofollow(path, share_delete=False), "rb")
+    else:
+        opened = fs_security.open_confined_regular(root, path.relative_to(root))
+    with opened as handle:
+        fs_security.verify_trusted_executable_path(path, fd=handle.fileno(), root=root)
         yield handle
 
 
 def _read_launcher(root: Path, relative: Path) -> str:
-    with _owned_file(root, relative) as handle:
+    with _trusted_windows_file(root / relative, root=root) as handle:
         data = handle.read(65537)
     if len(data) > 65536:
         raise ValueError("Oversized Copilot launcher")
@@ -98,7 +95,7 @@ def _entry_point(root: Path, shim: Path) -> tuple[Path, Path]:
 def resolve_shim(exe: Path, search_path: str) -> list[str]:
     root = exe.absolute().parent
     base, target = _entry_point(root, Path(exe.name))
-    with _owned_file(base, target):
+    with _trusted_windows_file(base / target, root=base):
         if target.name.lower() == "copilot.exe":
             return [str(base / target)]
         if target.suffix.lower() not in (".js", ".mjs", ".cjs"):
@@ -108,5 +105,5 @@ def resolve_shim(exe: Path, search_path: str) -> list[str]:
         node = Path(shutil.which("node.exe", path=search_path) or "")
     if not node.is_absolute() or node.name.lower() != "node.exe":
         raise ValueError("Missing Node executable")
-    with _owned_file(node.parent, Path(node.name)):
+    with _trusted_windows_file(node):
         return [str(node), str(base / target)]

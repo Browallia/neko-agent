@@ -201,7 +201,7 @@ def _installer(archive, root):
 
 
 def _posix_installer_source():
-    return (ROOT / "scripts/install.sh").read_text().split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
+    return (ROOT / "scripts/install.sh").read_text(encoding="utf-8").split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
 
 
 def test_install_dry_run_and_bad_digest(release_assets, tmp_path):

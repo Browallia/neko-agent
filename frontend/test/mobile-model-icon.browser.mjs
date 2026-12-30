@@ -57,7 +57,7 @@ test("the header keeps the brand, effort and chevron on mobile even for channel 
         assert.equal(await trigger.locator(".mp-mobile-effort").isVisible(), mobile, `${width}px: effort visibility`);
         const title = trigger.locator(".mp-trigger-title");
         assert.equal(await title.isVisible(), !mobile, `${width}px: title visibility`);
-        if (!mobile)         assert.equal(await title.textContent(), withChannel ? `${channel} · Gemini 2.5 Flash` : "Codex · Gemini 2.5 Flash");
+        if (!mobile) assert.equal(await title.textContent(), withChannel ? `${channel} · Gemini 2.5 Flash` : "Codex · Gemini 2.5 Flash");
       }
       assert.deepEqual(errors, []);
     });
