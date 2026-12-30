@@ -115,6 +115,12 @@ Overly large modules that hold multiple unrelated responsibilities make edits co
 - **Review major changes before merging to `main` and cutting releases**: Changes touching architecture boundaries, storage migrations, security/permission models, or core interaction flows require design and diff review before merging to `main`. Avoid pushing chains of unreviewed patches directly to `main` or cutting multiple speculative releases in a single day—validate real usage and let changes stabilize before releasing.
 - **Release checklist**: Before tagging `vX.Y.Z`, ensure all four version files match, add user-facing release notes under `## [X.Y.Z]` in `CHANGELOG.md`, and run `python -m scripts.build_release --check --tag vX.Y.Z` (see [`docs/deployment-and-ops.md`](docs/deployment-and-ops.md)).
 
+### PR Design Gate
+
+Run `python -m scripts.check_guardrails --base-ref main --pr-gate` before opening a PR. The gate checks net growth from the merge base, excluding tests, docs, Markdown and lockfiles. It requires `design-approved` when production code grows by more than 800 lines, a monitored core file grows by more than 50 lines, a production file adds a `CREATE TABLE` statement, or `backend/safety/policy.py` changes. Split large core additions into focused modules where possible.
+
+For a change that needs approval, link a short Design Issue that explains who owns the state and why existing primitives cannot be reused. A maintainer can add `design-approved` after review. To reproduce an already approved check locally, set `NEKO_DESIGN_APPROVED=true`; this does not bypass architecture or version checks.
+
 ### Required Local Checks Before Opening a PR
 
 ```bash

@@ -37,9 +37,9 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt ruff pytest
       - name: Check backend guardrails
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python -m scripts.check_guardrails --base-ref "$PR_BASE_SHA"
+        # PRs run the diff-aware check in the pr-gate workflow.
+        if: github.event_name == 'push'
+        run: python -m scripts.check_guardrails
       - name: Lint
         run: ruff check backend neko_plugin_sdk tests scripts
       - name: Test
