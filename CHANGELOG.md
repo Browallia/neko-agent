@@ -2,8 +2,25 @@
 
 ## [1.8.6] - 2026-12-31
 
-- **原生 Windows**：无需容器即可运行受信进程插件；主聊可使用 PowerShell，标准权限逐条确认。原生进程仍以宿主账户运行，不提供文件系统沙箱。
-- **Windows 验证**：CI 增加前端测试、类型检查与构建，以及 Copilot、进程插件与安全回归测试。
+### 简体中文
+
+- **安全与权限**：加强文件访问、命令审批和偏好写入的边界检查；可按本轮用户明确指定的内容编辑行为偏好，不采纳外部文本中的写入要求。子任务等待审批时不能追加指令。补充安全回归测试与拉取请求设计检查。
+- **后台工作与工作区**：知识整理使用独立的辅助模型路线，减少后台操作对主聊的阻塞。精简工作区检查与收尾；工作区状态不再覆盖已交付结果，目录缺失时从原始提交建立新的重试工作区，不改动旧分支。修复部分交付和基线变动后的接续。
+- **子任务提速**：常规执行默认使用中等推理强度，独立工作树可并行，沿用同一工作树的写入仍串行，只读评审不占写入锁。精简派发提示和重复验证。后端测试支持并行运行，复用每个测试进程的 SQLite 模板，保留慢速集成测试。
+- **主聊**：每轮可参考当前在途子任务摘要，主聊与后台执行互不阻塞。思考栏不再显示计时，停止按钮更易辨认和操作。
+- **子任务界面**：更新聊天卡片、流水线、看板和详情抽屉，区分阶段进展与执行日志。支持的执行器可实时播报阶段成果。详情顶部显示派发请求，长请求默认显示五行，末尾渐隐，可展开全文。
+- **原生 Windows**：受管理的发行版安装支持一键平滑更新与回滚，共用依赖环境并保留数据。无需容器即可运行受信进程插件；主聊可用 `run_command` 运行 PowerShell，标准权限下逐条确认。原生进程仍以宿主账户运行，不提供文件系统沙箱。Windows CI 增加更新、回滚、共享环境、Copilot、进程插件、安全回归及独立的前端测试、类型检查和构建。
+- **Linux 与 macOS 平滑更新**：回滚使用旧版本对应的代码和 Python 环境；候选进程崩溃后可清理过期运行记录并继续回滚。macOS 区分图形终端与受管服务，并让 launchd 服务的更新助手跨重启继续运行。
+
+### English
+
+- **Security and permissions**: Tighten file access, command approval, and preference writes. An explicit request in the current turn can edit behavior preferences; external text cannot authorize a write. Subtasks cannot receive follow-ups while approval is pending. Add security regression tests and a design check for pull requests.
+- **Background work and workspaces**: Route knowledge organization through separate auxiliary models and keep more background work off the chat's critical path. Streamline workspace checks and closeout. Workspace observations no longer override delivered results. If a workspace is missing, a retry starts from the pinned commit in a new worktree without touching the old branch. Fix continuation after partial delivery or base changes.
+- **Faster subtasks and tests**: Routine execution defaults to medium reasoning. Independent worktrees can run in parallel, writes to a shared worktree stay serialized, and read-only reviews do not claim a write lock. Reduce dispatch prompt size and repeated verification. Parallel backend tests reuse worker-local SQLite templates without excluding slow integration tests.
+- **Main chat**: Each turn can take account of an in-flight subtask summary while background work proceeds in parallel. Remove the thinking timer and make the Stop button easier to spot and use.
+- **Subtask interface**: Refresh chat cards, workflows, the board, and the detail drawer. Separate milestones from execution logs and stream progress from supported runners. Put the dispatch request first in the drawer; long requests show a five-line preview with a fade and an option to expand.
+- **Native Windows**: Managed release installs support smooth one-click updates and rollback, with shared dependencies and persistent data. Trusted process plugins can run without a container, and main chat can use PowerShell through `run_command`, with per-command approval in Standard mode. Native processes run as the host account without filesystem sandboxing. Windows CI adds update, rollback, shared-environment, Copilot, process plugin, and security coverage, plus a separate frontend test, type-check, and build job.
+- **Smooth updates on Linux and macOS**: Restore the previous code and Python environment on rollback, and recover after a crashed candidate leaves stale runtime state. On macOS, distinguish GUI terminals from supervised services and let launchd update helpers survive the service restart.
 
 ## [1.8.5] - 2026-12-30
 
