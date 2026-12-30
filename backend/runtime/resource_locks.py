@@ -34,8 +34,7 @@ def acquire(db, owner, *keys, expires_at=None):
                 "code": "RESOURCE_BUSY",
                 "resource_key": key,
                 "node": row[0],
-                "options": ["queue", "cancel"],
-                "message": f"等待前置节点 {row[0]} 完成",
+                "message": "另一项相关操作正在处理，请稍后重试",
             }
     db.executemany(
         "INSERT OR REPLACE INTO resource_locks VALUES (?,?,?)",
@@ -45,11 +44,13 @@ def acquire(db, owner, *keys, expires_at=None):
 
 
 def admit(db, card, mid):
+    """Serialize conflicting confirmations; the scheduler owns repository locks."""
+    resource = card.get("resource_key")
+    if resource and resource.startswith("repo:"):
+        resource = None
     owner = f"chat:{mid}"
     plan = card.get("plan_id")
-    conflict = acquire(
-        db, owner, card.get("resource_key"), f"plan:{plan}" if plan else None
-    )
+    conflict = acquire(db, owner, resource, f"plan:{plan}" if plan else None)
     if conflict:
         raise HTTPException(409, conflict)
     if not db.execute(

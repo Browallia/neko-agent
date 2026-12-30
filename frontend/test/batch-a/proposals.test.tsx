@@ -11,10 +11,12 @@ import type { Turn } from "../../src/lib/chat-types";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-test("double clicks are idempotent; same resource waits but another card remains usable", () => {
-  const turns = ["a", "a", "b"].map((key, id) => ({ id, decision: {
-    status: "pending", resource_key: `repo:${key}:main`,
-  }} as Turn));
+test("double clicks are idempotent; a shared repo allows submission but a shared plan waits", () => {
+  const turns = [
+    { resource_key: "repo:a:main", plan_id: 1 },
+    { resource_key: "repo:a:main", plan_id: 2 },
+    { resource_key: "repo:b:main", plan_id: 1 },
+  ].map((scope, id) => ({ id, decision: { status: "pending", ...scope }} as Turn));
   const accepted: number[] = [];
   function Cards() {
     const actions = useDecisionList();
@@ -25,12 +27,12 @@ test("double clicks are idempotent; same resource waits but another card remains
   const container = document.createElement("div");
   const root = createRoot(container);
   act(() => root.render(<Cards />));
-  const [first, same, other] = container.querySelectorAll("button");
+  const [first, sameRepo, samePlan] = container.querySelectorAll("button");
   act(() => { first.click(); first.click(); });
-  expect(same.disabled).toBe(true);
-  expect(other.disabled).toBe(false);
-  act(() => other.click());
-  expect(accepted).toEqual([0, 2]);
+  expect(samePlan.disabled).toBe(true);
+  expect(sameRepo.disabled).toBe(false);
+  act(() => sameRepo.click());
+  expect(accepted).toEqual([0, 1]);
   act(() => root.unmount());
 });
 
