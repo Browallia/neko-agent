@@ -61,7 +61,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "dispatch_subtask",
-            "description": "Dispatch a background task.",
+            "description": "Queue subtask.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -77,8 +77,8 @@ TOOLS = [
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "Default execute. Others: no repo edits; "
-                            "full_access: temp files/browser if enabled."
+                            "Default execute; else no repo edits. "
+                            "full_access: temp files/browser use if enabled."
                         ),
                     },
                     "task_kind": {
@@ -103,11 +103,11 @@ TOOLS = [
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "CLI cwd; absolute worktree root.",
+                        "description": "Absolute worktree root. Reuse cwd; omit if it was omitted.",
                     },
                     "base_ref": {
                         "type": "string",
-                        "description": "Git base: local branch or full SHA; default current branch/HEAD.",
+                        "description": "Local branch/full SHA; default current branch/HEAD.",
                     },
                     "fresh_session": {
                         "type": "boolean",
