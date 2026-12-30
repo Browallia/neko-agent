@@ -1,5 +1,23 @@
 # 更新日志
 
+## [1.8.5] - 2026-12-30
+
+### 简体中文
+
+- **聊天权限快捷切换**：输入框的盾牌图标可在「标准权限」和「全部权限」之间切换，与设置页同步，从下一条主聊消息和新子任务起生效；配对设备只能查看。完善菜单焦点和收起行为。
+- **插件安装与 Copilot CLI**：拒绝插件安装包中的不安全路径，强化受限目录的文件访问检查和 Windows 锁文件权限。改进 Copilot 就绪检测、轮中追加消息与审批的顺序和错误回传，减少后台工作对主聊的阻塞。
+- **偏好写入保护**：主聊和子任务按来源区分当前轮次和后续轮次的影响；来源不明时不自动写入长期偏好。对可核对为用户本意的写入，先用确认卡展示准确预览。主聊常规工具步数提高到 6 步，收尾时仍可发出确认卡。
+- **子任务验收**：派发时明确通过条件和所需证据，结项与评审区分实测、推断和未验证项，不把编译或 lint 等同于功能验证；同类修复连续两次无效时先复查前提（[#19](https://github.com/Browallia/neko-agent/pull/19)）。
+- **只读路由与确认排队**：未指定任务类型的只读分析（评审、调研和设计）默认走复杂分析路线，不再因提到代码而误选执行路线。仓库被其他任务占用时仍可提交确认，由调度器排队等待；同一计划内互斥的选择仍会等待。
+
+### English
+
+- **Quick permission switch**: Use the shield in the chat composer to switch between Standard and Full Access. The choice syncs with Settings and applies to the next main-chat message and new subtasks. Paired devices can view it but cannot change it. Menu focus and dismissal are more reliable.
+- **Plugin installation and Copilot CLI**: Reject unsafe paths in plugin archives, tighten file access within confined directories, and protect Windows lock files. Improve Copilot readiness checks, ordering of mid-turn instructions and approvals, and error reporting. Keep optional background work off the chat's critical path.
+- **Preference write protection**: Track which sources affect only the current turn and which can affect later turns across chat and subtasks. Unknown sources cannot write long-term preferences automatically. When a proposed write matches the user's request, show the exact preview for confirmation. Main chat now has six regular tool steps and can still show a confirmation card at closeout.
+- **Subtask acceptance**: State pass/fail criteria and required evidence at dispatch. Distinguish observed behavior, inference, and unverified items in closeout and review; compiling or linting alone does not verify behavior. Recheck the premise when two similar fixes fail ([#19](https://github.com/Browallia/neko-agent/pull/19)).
+- **Read-only routing and confirmation queues**: Review, research, and design default to the complex analysis route when no task kind is specified, even if the prompt mentions code. Repository-backed choices can be submitted while the repo is busy; the scheduler queues the work. Conflicting choices within the same plan still wait.
+
 ## [1.8.4] - 2026-12-30
 
 - **原生 Windows 支持**：可通过 PowerShell 安装和启动，也可配置开机启动或注册为 Windows 服务。加强 NTFS 上数据目录与数据库的访问控制列表（ACL）检查，覆盖 LocalService 服务账户；改进安装中断后的恢复、服务重启和系统资源释放。
