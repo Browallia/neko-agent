@@ -203,7 +203,7 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
         fs_security.atomic_write_text(
             cache_file, json.dumps(snapshot, ensure_ascii=False), private=True
         )
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -315,7 +315,7 @@ def record_usage_sample(sample: dict[str, Any]) -> None:
             fs_security.atomic_write_text(
                 path, json.dumps(current, ensure_ascii=False), private=True
             )
-        except OSError:
+        except (OSError, ValueError):
             pass
 
 

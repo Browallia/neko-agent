@@ -53,7 +53,10 @@ from backend.runtime.adapters.base import RuntimeEvent
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.request_errors import RuntimeRequestRejected
-from backend.runtime.step_summary import MAIN_CHAT_STEP_BUDGET, completed_tool_step
+from backend.runtime.step_summary import (
+    MAIN_CHAT_STEP_BUDGET,
+    counts_for_main_chat_budget,
+)
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
@@ -1484,7 +1487,7 @@ def stream(
                     action_boundary = len(segments)
                     used_native_tool = True
                     current_seg = None
-                    if completed_tool_step(evt.value):
+                    if counts_for_main_chat_budget(evt.value, evt.meta):
                         native_tool_steps += 1
                     if (
                         not slow_hint_sent

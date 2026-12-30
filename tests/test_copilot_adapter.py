@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -146,6 +148,16 @@ while True:
         if mode == "missing_session":
             result(rid)
             continue
+        if mode.startswith("probe_config_"):
+            config_path = Path(os.environ["COPILOT_HOME"]) / "config.json"
+            cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            assert "trustedFolders" not in cfg
+            cfg["lastModel"] = "auto"
+            if mode == "probe_config_account_change":
+                cfg["loggedInUsers"] = [{"login": "other"}]
+            config_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            # A real rewrite, independent of filesystem timestamp resolution.
+            os.utime(config_path, (2000, 2000))
         send({
             "jsonrpc": "2.0",
             "id": rid,
@@ -285,15 +297,27 @@ while True:
                 "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "SUBAGENT_NOISE"}},
             },
         })
-        if mode in ("steering_injected", "steering_text_only", "steering_prompt_required") and turn_count == 1:
+        if mode in ("steering_injected", "steering_text_only", "steering_prompt_required", "steering_permission") and turn_count == 1:
             # Wait briefly for client to send _session/steering while prompt is running
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_thought_chunk"}}})
             # Read next line synchronously (expecting _session/steering)
             steer_pkt = receive()
             assert steer_pkt["method"] == "_session/steering"
             steer_text = "".join(b.get("text", "") for b in steer_pkt["params"]["prompt"] if b.get("type") == "text")
-            if mode in ("steering_injected", "steering_text_only"):
-                send({"jsonrpc": "2.0", "id": steer_pkt["id"], "result": {"outcome": "injected"}})
+            if mode != "steering_prompt_required":
+                if mode == "steering_permission":
+                    delta("Before the steer")
+                result(steer_pkt["id"], outcome="injected")
+                if mode == "steering_permission":
+                    send({
+                        "jsonrpc": "2.0", "method": "session/request_permission", "id": "injected-approval",
+                        "params": {
+                            "sessionId": session_id,
+                            "toolCall": {"toolCallId": "read-1", "kind": "read", "rawInput": {"path": "example.txt"}},
+                            "options": [{"kind": "allow_once", "optionId": "yes"}, {"kind": "reject_once", "optionId": "no"}],
+                        },
+                    })
+                    assert receive()["result"]["outcome"]["optionId"] == "yes"
                 send({
                     "jsonrpc": "2.0",
                     "method": "session/update",
@@ -646,6 +670,51 @@ def test_copilot_rpc_channel_buffers_unsolicited_notifications_in_queued_packets
     asyncio.run(scenario())
 
 
+def test_permission_response_admitted_before_injection_is_cancelled(monkeypatch):
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        sent = []
+
+        async def allow(packet):
+            entered.set()
+            await release.wait()
+            return {"outcome": {"outcome": "selected", "optionId": "once"}}
+
+        async def send(proc, response):
+            sent.append(response)
+
+        monkeypatch.setattr(copilot_mod, "send_jsonl", send)
+        chan = copilot_mod._CopilotRpcChannel(SimpleNamespace(), on_server_request=allow)
+        chan.prompt_id = 1
+        packet = {"id": "old", "method": "session/request_permission"}
+        waiting = asyncio.create_task(chan._dispatch_server_request(packet, 1, None))
+        chan._permissions[waiting] = packet["id"]
+        await entered.wait()
+        chan._injection_ready = asyncio.get_running_loop().create_future()
+        chan._injection_ready.set_result(True)
+        release.set()
+        await waiting
+        assert sent[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    asyncio.run(scenario())
+
+
+def test_decision_card_keeps_budget_exemption_on_acp_tool_update(tmp_path):
+    projection = copilot_mod._Projection(str(tmp_path))
+
+    def project(update):
+        return copilot_mod._translate_notification({
+            "method": "session/update", "params": {"sessionId": "s1", "update": update},
+        }, "s1", projection)
+
+    project({
+        "sessionUpdate": "tool_call", "toolCallId": "card", "name": "invoke_app_tool",
+        "_meta": {"mcpServer": app_mcp.APP_MCP_NAME}, "rawInput": {"name": "present_options"},
+    })
+    completed = project({"sessionUpdate": "tool_call_update", "toolCallId": "card", "status": "completed"})
+    assert completed.value["status"] == "done" and completed.meta["decision_card_tool"] is True
+
+
 def test_permission_gate_canonical_mapping_rejects_spoofed_title_and_unmapped_tools(tmp_path):
     """Display titles must never bypass PolicyEngine; read-only blocks shell/write; unmapped tools fail closed."""
     turn_ro = RuntimeTurn(
@@ -752,9 +821,18 @@ def test_async_probe_isolated_health_succeeds_and_cleans_up(tmp_path, monkeypatc
 
 
 def test_control_inline_steer_clears_chunks_and_starts_message_once(tmp_path, monkeypatch):
-    record_file = tmp_path / "steer_ctrl.json"
-    fake_bin = _write_fake_copilot(tmp_path, "steering_injected", record_file)
-    monkeypatch.setattr(config, "COPILOT_BIN", fake_bin)
+    _fake(tmp_path, monkeypatch, "steering_permission")
+    saving_old_turn, approved = asyncio.Event(), asyncio.Event()
+    handle_permission = copilot_mod.Connection._handle_permission
+
+    async def observe_permission(self, params):
+        await saving_old_turn.wait()
+        try:
+            return await handle_permission(self, params)
+        finally:
+            approved.set()
+
+    monkeypatch.setattr(copilot_mod.Connection, "_handle_permission", observe_permission)
 
     steer_evt = asyncio.Event()
     steer_evt.set()
@@ -769,6 +847,10 @@ def test_control_inline_steer_clears_chunks_and_starts_message_once(tmp_path, mo
         started_ids.append(msg.id)
 
     async def complete_turn(mid, text, status):
+        if mid == 1:
+            saving_old_turn.set()
+            async with asyncio.timeout(3):
+                await approved.wait()
         completed.append((mid, text, status))
 
     control = TurnControl(
@@ -785,6 +867,7 @@ def test_control_inline_steer_clears_chunks_and_starts_message_once(tmp_path, mo
         workdir=str(tmp_path),
         sandbox="read-only",
         main_session=False,
+        allow_native_tools=True,
         control=control,
     )
     events = asyncio.run(
@@ -792,10 +875,35 @@ def test_control_inline_steer_clears_chunks_and_starts_message_once(tmp_path, mo
     )
     assert started_ids == [7]
     assert len(completed) == 2
-    assert completed[0][0] == 1
-    assert completed[1][0] == 7
-    assert "Steered inline: Pivot now" in completed[1][1]
+    assert completed[0] == (1, "Before the steer", "done")
+    assert completed[1] == (7, "Steered inline: Pivot now", "done")
     assert any(e.kind == "turn_boundary" and e.value == 7 for e in events)
+
+
+def test_main_inline_steer_rebinds_before_permission_in_next_frame(tmp_path, monkeypatch):
+    _fake(tmp_path, monkeypatch, "steering_permission")
+    pending = [SteerMessage(2, "Change direction")]
+    hook = MidLoopSteerHook(lambda: list(pending), lambda ids: pending.clear(), lambda: 2)
+    turn = _turn(tmp_path, main_session=True, midloop_steer=hook, allow_native_tools=True)
+    rebind = copilot_mod.Connection.rebind_steer
+    handle = copilot_mod.Connection._handle_permission
+    rebound, observed = [], []
+
+    async def slow_rebind(self, mid, text):
+        await asyncio.sleep(0.05)
+        await rebind(self, mid, text)
+        rebound.append(mid)
+
+    async def observe(self, params):
+        observed.append((self._safety_ctx.message_id, list(rebound)))
+        return await handle(self, params)
+
+    monkeypatch.setattr(copilot_mod.Connection, "rebind_steer", slow_rebind)
+    monkeypatch.setattr(copilot_mod.Connection, "_handle_permission", observe)
+    with policy.safety_context(policy.SafetyContext(message_id=1)):
+        events = asyncio.run(_collect(adapters.get_adapter("copilot").stream(turn)))
+    assert observed == [(2, [2])]
+    assert [e.kind for e in events if e.kind in ("steered", "delta")] == ["delta", "steered", "delta"]
 
 
 async def _collect(ait):
@@ -959,12 +1067,18 @@ def test_native_reads_always_use_policy_and_reject_external_servers(tmp_path, mo
         params = _permission()
         call = params["toolCall"]
         assert (await conn._handle_permission(params))["outcome"]["optionId"] == "once"
-        for path in (".env", ".ssh/id_ed25519", "secrets.json"):
+        sensitive_paths = (
+            ".env", ".ssh/id_ed25519", ".ssh/nested/deeper/key", ".gnupg/private-keys-v1.d/nested/key",
+            "plugin_secrets/plugin/nested/file", "secrets.json",
+        )
+        for path in sensitive_paths:
             sensitive = {**call, "name": "read_file", "rawInput": {"path": path}}
             assert (await conn._handle_permission({**params, "toolCall": sensitive}))["outcome"]["optionId"] == "no"
         assert [p for p in checked if p[0] == "read_file" and p[2] == "native"] == [
-            ("read_file", path, "native") for path in ("example.txt", ".env", ".ssh/id_ed25519", "secrets.json")
+            ("read_file", path, "native") for path in ("example.txt", *sensitive_paths)
         ]
+        public = {**call, "rawInput": {"path": ".ssh-example/nested/key"}}
+        assert (await conn._handle_permission({**params, "toolCall": public}))["outcome"]["optionId"] == "once"
         for spoof in (
             {"_meta": {"mcpServer": "external"}},
             {"_meta": {"github.com/copilot": {"mcpServer": "external"}}},
@@ -1536,12 +1650,23 @@ def test_first_silent_prompt_has_its_own_idle_deadline(tmp_path, monkeypatch, pa
             assert not pending.done() and not probes
             paused = False
         async with asyncio.timeout(2):
-            with pytest.raises(RuntimeIdleTimeout) as idle:
+            with pytest.raises(copilot_mod.CopilotIdleTimeout) as idle:
                 await pending
             assert isinstance(idle.value, RuntimeIndeterminateTurn)
         assert probes and probes[0] >= 0.25
 
     asyncio.run(scenario())
+
+
+def test_runtime_idle_timeout_before_prompt_is_not_generic_failure(tmp_path, monkeypatch):
+    _fake(tmp_path, monkeypatch, "normal")
+
+    async def idle(*args):
+        raise RuntimeIdleTimeout("idle")
+
+    monkeypatch.setattr(copilot_mod.Connection, "select_session", idle)
+    with pytest.raises(copilot_mod.CopilotIdleTimeout):
+        asyncio.run(_collect(adapters.get_adapter("copilot").stream(_turn(tmp_path))))
 
 
 def test_turn_deadline_after_write_is_not_a_user_cancellation(tmp_path, monkeypatch):
@@ -1632,6 +1757,46 @@ def test_panel_probe_coalesces_waiters_and_finishes_in_background(tmp_path, monk
             await providers.shutdown()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("changed, expected", [(False, "ready"), (True, "unavailable")])
+def test_probe_ignores_config_housekeeping_but_rejects_changed_account(tmp_path, monkeypatch, changed, expected):
+    mode = "probe_config_account_change" if changed else "probe_config_rewrite"
+    record = _fake(tmp_path, monkeypatch, mode)
+    home = copilot_mod.ensure_isolated_home()
+    config_file = home / "config.json"
+    config_file.write_text(json.dumps({
+        "loggedInUsers": [{"login": "example"}], "trustedFolders": [str(tmp_path)],
+    }), encoding="utf-8")
+    os.utime(config_file, (1000, 1000))
+
+    async def scenario():
+        try:
+            assert (await providers.probe_copilot_async())["status"] == expected
+            assert config_file.stat().st_mtime == 2000
+            assert json.loads(config_file.read_bytes())["lastModel"] == "auto"
+            if not changed:
+                assert providers.copilot_ready()
+                assert (await providers.probe_copilot_async())["status"] == "ready"
+        finally:
+            await providers.shutdown()
+
+    asyncio.run(scenario())
+    assert sum(packet.get("method") == "session/new" for packet in _wire(record)) == 1
+
+
+def test_probe_key_notices_auth_changes_with_unchanged_mtime(tmp_path, monkeypatch):
+    home = copilot_mod.ensure_isolated_home()
+    path = home / "config.json"
+    path.write_text('{"lastLoggedInUser":{"login":"first"}}', encoding="utf-8")
+    os.utime(path, (1000, 1000))
+    original = providers._copilot_account_key("copilot", home)
+    path.write_text('{"lastLoggedInUser":{"login":"other"}}', encoding="utf-8")
+    os.utime(path, (1000, 1000))
+    other = providers._copilot_account_key("copilot", home)
+    assert original != other
+    monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "test-only-token")
+    assert other != providers._copilot_account_key("copilot", home)
 
 
 def test_login_probe_and_execution_share_configured_home(tmp_path, monkeypatch):
@@ -1792,10 +1957,30 @@ def test_prompt_rpc_error_cannot_replay_side_effects(memory_trust_home, monkeypa
         assert json.loads(row["runner_meta"])["indeterminate_turn"]
 
 
+@pytest.mark.parametrize("error", [OSError, ValueError])
+def test_catalog_and_usage_cache_rejections_are_nonfatal(monkeypatch, error):
+    def fail(*args, **kwargs):
+        raise error("test cache write rejection")
+
+    monkeypatch.setattr(copilot_mod.fs_security, "atomic_write_text", fail)
+    copilot_catalog.update_from_session({"models": {"availableModels": [{"modelId": "test-model"}]}})
+    assert "test-model" in copilot_catalog.choices()
+    copilot_catalog.record_usage_sample({"input_tokens": 1})
+
+
 def test_usage_snapshots_are_emitted_once_per_prompt(tmp_path, monkeypatch):
     _fake(tmp_path, monkeypatch, "usage_snapshots")
     control, _ = _control(PendingMessage(2, "Follow-up", "queue"))
+    record_sample = copilot_catalog.record_usage_sample
+    records = []
+
+    def observe(sample):
+        records.append(threading.get_ident())
+        record_sample(sample)
+
+    monkeypatch.setattr(copilot_catalog, "record_usage_sample", observe)
     events = asyncio.run(_collect(adapters.get_adapter("copilot").stream(_turn(tmp_path, control=control))))
+    assert len(records) == 2 and all(worker != threading.get_ident() for worker in records)
     usage = [event for event in events if event.kind == "usage"]
     assert [event.meta for event in usage] == [
         {"input_tokens": 30, "output_tokens": 20, "cached_input_tokens": 5, "context_tokens": 500},
@@ -1805,6 +1990,26 @@ def test_usage_snapshots_are_emitted_once_per_prompt(tmp_path, monkeypatch):
     for event in usage:
         runners._record_cli_usage(meta, event)
     assert meta == {"input_tokens": 30, "output_tokens": 23, "cached_input_tokens": 5}
+
+
+def test_retire_main_session_keeps_pending_task_until_completion(monkeypatch):
+    async def scenario():
+        with monkeypatch.context() as patch:
+            patch.setattr(copilot_mod, "_main_loop", None)
+            patch.setattr(copilot_mod, "_main_connection", None)
+            copilot_mod.bind_main_loop()
+            pool = copilot_mod._main_connection
+            try:
+                async with pool.lock:
+                    await asyncio.to_thread(copilot_mod.retire_main_session)
+                    task, = pool.retire_tasks
+                    assert not task.done()
+                await task
+                assert not pool.retire_tasks
+            finally:
+                await copilot_mod.shutdown()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("reconnect", [False, True], ids=["reused", "reloaded"])

@@ -43,7 +43,8 @@ from backend.runtime.request_errors import (
 )
 from backend.runtime.step_summary import (
     MAIN_CHAT_STEP_BUDGET,
-    completed_tool_step,
+    counts_for_main_chat_budget,
+    is_decision_card_tool,
     summarize_step,
 )
 from backend.runtime.web_cli import MCP_NAME, codex_mcp_args
@@ -1206,11 +1207,14 @@ class CodexAppServerAdapter:
                                     status=st,
                                     duration_ms=dur_ms,
                                 )
-                                yield RuntimeEvent("step", step, {
-                                    "builtin_web": builtin_web,
-                                    "mcp_server": item.get("server") or item.get("namespace"),
-                                })
-                                if nudge_main and not final_output and completed_tool_step(step):
+                                mcp_server = item.get("server") or item.get("namespace")
+                                meta = {"builtin_web": builtin_web, "mcp_server": mcp_server}
+                                if kind == "mcp" and is_decision_card_tool(
+                                    item.get("tool"), server=mcp_server, arguments=item.get("arguments"),
+                                ):
+                                    meta["decision_card_tool"] = True
+                                yield RuntimeEvent("step", step, meta)
+                                if nudge_main and not final_output and counts_for_main_chat_budget(step, meta):
                                     native_tool_steps += 1
                                     if native_tool_steps == MAIN_CHAT_STEP_BUDGET:
                                         # Host guidance, not a user follow-up: no claim, re-anchor or stream reset.
@@ -1218,8 +1222,9 @@ class CodexAppServerAdapter:
                                             "type": "text", "text_elements": [],
                                             "text": f"Main chat has used {native_tool_steps} tool steps. Conclude from the "
                                                     "evidence now, or use dispatch_subtask for remaining authorized "
-                                                    "work instead of another local check. Do not duplicate a dispatch "
-                                                    "or act on a pending choice.",
+                                                    "work instead of another local check. You can still use "
+                                                    "present_options for confirmation or choices. Do not duplicate "
+                                                    "a dispatch or act on a pending choice.",
                                         }], cancel_event)
                                 # Hybrid can switch to built-in tools in the same turn
                                 # after an item fails. Turn-level rejection is handled separately.

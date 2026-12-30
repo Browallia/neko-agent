@@ -4,12 +4,13 @@ import gzip
 import hashlib
 import io
 import json
+import ntpath
 import os
 import re
 import stat
 import tarfile
 import zlib
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urljoin, urlsplit
 
 from backend.core import fs_security, public_network
@@ -155,6 +156,12 @@ def validate_doc_sizes(files):
             )
 
 
+def _windows_reserved_name(component):
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(component)
+    return PureWindowsPath(component).is_reserved()
+
+
 def archive_files(data):
     files = {}
     seen = set()
@@ -172,6 +179,8 @@ def archive_files(data):
                     and name != "."
                     and ".." not in path.parts
                     and "\\" not in name
+                    and ":" not in name
+                    and not any(part.endswith((" ", ".")) or _windows_reserved_name(part) for part in path.parts)
                     and name not in seen
                     and len(path.parts) <= 32,
                     "插件压缩包包含无效路径",
@@ -326,8 +335,10 @@ def stage(directory, kind, location, plugin_id, *, expected_sha256=None):
     validate_doc_sizes(selected)
     destination = directory / actual_id
     destination.mkdir(mode=0o700)
+    resolved_destination = destination.resolve()
     for name, content in selected.items():
         target = destination / name
+        require(target.resolve().is_relative_to(resolved_destination), "插件文件必须位于安装目录内")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
     manifest = load_manifest(destination)

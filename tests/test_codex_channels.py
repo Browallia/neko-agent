@@ -355,13 +355,18 @@ def codex_wire(monkeypatch, tmp_path):
     return setup, run
 
 
-@pytest.mark.parametrize("main,steps,expected", [(True, 2, 0), (True, 3, 1), (False, 4, 0)])
+@pytest.mark.parametrize("main,steps,expected", [(True, 5, 0), (True, 6, 1), (False, 7, 0)])
 def test_main_tool_budget_steers_once_without_claiming_user_input(codex_wire, main, steps, expected):
     setup, run = codex_wire
 
     def handle(packet, feed, reply):
         if packet.get("method") == "turn/start":
             reply({"turn": {"id": "t1"}})
+            for tool, arguments in (("present_options", {}), ("invoke_app_tool", {"name": "present_options"})):
+                feed({"method": "item/completed", "params": {"item": {
+                    "type": "mcpToolCall", "id": tool, "server": codex.APP_MCP_NAME,
+                    "tool": tool, "arguments": arguments,
+                }}})
             for index in range(steps):
                 for method, kind in [("item/completed", "reasoning"), ("item/started", "commandExecution"),
                                      ("item/completed", "commandExecution")]:
@@ -370,9 +375,11 @@ def test_main_tool_budget_steers_once_without_claiming_user_input(codex_wire, ma
                 feed(_TURN_END)
         elif packet.get("method") == "turn/steer":
             assert packet["params"]["expectedTurnId"] == "t1"
-            assert "dispatch_subtask" in packet["params"]["input"][0]["text"]
+            guidance = packet["params"]["input"][0]["text"]
+            assert "6 tool steps" in guidance and "dispatch_subtask" in guidance
+            assert "still use present_options" in guidance
             reply({"turnId": "t1"})
-            # A later fourth tool must not trigger another nudge.
+            # Later tools must not trigger another nudge.
             feed({"method": "item/completed", "params": {"item": {"type": "fileRead", "id": "last"}}}, _TURN_END)
         else:
             return False
@@ -382,6 +389,9 @@ def test_main_tool_budget_steers_once_without_claiming_user_input(codex_wire, ma
     events = asyncio.run(run(runtime, main_session=main, allow_native_tools=True))
     assert sum(p.get("method") == "turn/steer" for p in packets) == expected
     assert not any(e.kind == "steered" for e in events)
+    assert [e.value["item_id"] for e in events if e.meta.get("decision_card_tool")] == [
+        "present_options", "invoke_app_tool",
+    ]
     assert events[-1].kind == "done"
 
 

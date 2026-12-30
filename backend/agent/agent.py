@@ -334,15 +334,20 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         round_content = ""
         round_tool_calls: list[dict] = []
         round_tool_errors: list[dict] = []
-        # On the final round, omit tools to force a final natural-language answer.
-        if round_idx < round_limit - 1:
-            round_tools = [
-                schema for schema in TOOLS + external_tools.schemas() + (plugins.schemas() if round_idx or turn.get("_budget_checkpoint") else [])
-                if schema["function"]["name"] in selected_tools
-                and (not choice or schema["function"]["name"] != "present_options")
-            ]
-        else:
-            round_tools = None
+        # Keep native fallback closeout tool-free. API rounds can still send a
+        # decision card after the ordinary tool rounds.
+        final_round = round_idx == round_limit - 1
+        available_tools = TOOLS
+        if not final_round:
+            available_tools = available_tools + external_tools.schemas() + (
+                plugins.schemas() if round_idx or turn.get("_budget_checkpoint") else []
+            )
+        round_tools = [
+            schema for schema in available_tools
+            if schema["function"]["name"] in selected_tools
+            and (not choice or schema["function"]["name"] != "present_options")
+            and (not final_round or not native and schema["function"]["name"] == "present_options")
+        ] or None
         if round_tools and choice and choice["choice"] in ("once", "keep"):
             round_tools = [
                 t for t in round_tools if t["function"]["name"] not in PREFERENCE_TOOLS

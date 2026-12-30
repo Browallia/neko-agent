@@ -13,6 +13,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from backend.agent import (
+    agent,
     cli_chat,
     compaction,
     harness,
@@ -322,6 +323,48 @@ def test_main_chat_requires_present_options_for_next_step_choices():
     assert cli_chat._MCP_PROTOCOL.count("\n") == 0
     assert all(name in cli_chat._MCP_PROTOCOL for name in ("neko_app", "search_tools", "invoke_app_tool"))
     assert "present_options" not in cli_chat._MCP_PROTOCOL
+
+
+@pytest.mark.parametrize(("name", "server", "args", "exempt"), [
+    ("present_options", app_mcp.APP_MCP_NAME, {}, True),
+    ("mcp__neko_app__invoke_app_tool", None, {"name": "present_options"}, True),
+    ("mcp_neko_app_present_options", None, {}, True),
+    ("neko_app-present_options", None, {}, True),
+    ("present_options", "external", {}, False),
+    ("mcp__neko_app__search_tools", None, {"name": "present_options"}, False),
+])
+def test_main_chat_budget_exempts_only_host_decision_tools(name, server, args, exempt):
+    decision_tool = step_summary.is_decision_card_tool(name, server=server, arguments=args)
+    assert decision_tool is exempt
+    step = {"kind": "mcp", "status": "done"}
+    assert step_summary.completed_tool_step(step)  # Background accounting is unchanged.
+    assert step_summary.counts_for_main_chat_budget(step, {"decision_card_tool": decision_tool}) is not exempt
+    assert "up to 6 tool steps" in harness.CORE_RULES
+    assert "`present_options` does not count" in harness.CORE_RULES
+
+
+def test_api_main_chat_keeps_decision_card_on_final_round(isolated_env, monkeypatch):
+    _chat_message(1)
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, 1)
+    seen = []
+    args = {"body": "Review complete.", "question": "What next?", "options": [
+        {"label": "Continue"}, {"label": "Stop"},
+    ]}
+
+    def stream(provider, model, messages, tools, effort, **kwargs):
+        seen.append({schema["function"]["name"] for schema in tools or []})
+        if len(seen) < agent.MAX_TOOL_ROUNDS:
+            yield {"round_end": {"tool_calls": [], "tool_errors": [{"error": "retry"}]}}
+        else:
+            yield {"round_end": {"tool_calls": [{"function": {
+                "name": "present_options", "arguments": json.dumps(args),
+            }}]}}
+
+    monkeypatch.setattr(agent.runtime_chat, "stream_round", stream)
+    result = list(agent.run_turn(turn, turn["content"], "deepseek", "test-model"))
+    assert len(seen) == agent.MAX_TOOL_ROUNDS and seen[-1] == {"present_options"}
+    assert result[-1]["finish"]["decision"]["status"] == "pending"
 
 
 def test_p0_1_main_chat_nonblocking_code_build_test_rule_and_id37_sanitizer(isolated_env):

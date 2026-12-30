@@ -114,17 +114,22 @@ def open_exclusive_lock_file(path: Path, *, blocking: bool = True) -> int:
     from backend.core import fs_security
 
     flags = os.O_CREAT | os.O_RDWR
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_BINARY"):
-        flags |= os.O_BINARY
-    if fs_security.is_symlink_or_reparse(path):
-        raise ValueError(f"{path.name} requires an owner-controlled regular file")
-    existed = path.exists()
-    fd = os.open(path, flags, 0o600)
+    if fs_security.IS_WINDOWS:
+        # CREATE_NEW applies the private DACL before the name becomes visible.
+        # Never change an existing file's ACL or release its name while locked.
+        try:
+            fd = fs_security.open_regular_nofollow(path, flags | os.O_EXCL, write_dac=True, share_delete=False)
+        except FileExistsError:
+            fd = fs_security.open_regular_nofollow(path, os.O_RDWR, share_delete=False)
+            created = False
+        else:
+            created = True
+    else:
+        fd = fs_security.open_regular_nofollow(path, flags)
+        created = False
     try:
-        if not existed:
-            fs_security.protect_private_path(path, is_dir=False)
+        if created:
+            fs_security.protect_private_fd(fd)
         fs_security.verify_private_path(path, fd=fd, secret=True, is_dir=False)
         lock_fd(fd, blocking=blocking)
     except BaseException:
