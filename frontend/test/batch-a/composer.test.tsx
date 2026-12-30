@@ -1,8 +1,9 @@
-import { useRef, useState, act } from "react";
+import { useRef, useState, act, type RefObject } from "react";
 import { expect, test, vi } from "vitest";
 import { useComposerPermissions, type ComposerPermissions } from "../../src/hooks/use-composer-permissions";
 import { ChatComposer } from "../../src/components/chat-composer";
 import { MentionLabels } from "../../src/components/reference-labels";
+import { clearAgentToken, saveAgentToken } from "../../src/lib/agent-token";
 import { mentionAt, type AppApi, type MentionRef } from "../../src/lib/batch-a";
 import { postChat } from "../../src/lib/chat-input";
 import type { ChatSubmission, Quote } from "../../src/lib/chat-types";
@@ -136,11 +137,14 @@ test("native speech fills the existing composer and can undo without sending", a
   expect(field.value).toBe("已有草稿");
 });
 
-function PermissionComposer({ api, notify }: { api: AppApi; notify: (notice: { message: string }) => void }) {
-  const [stats, setStats] = useState<{ settings: { execution_permission_mode: string } } | undefined>({
-    settings: { execution_permission_mode: "standard" },
+function PermissionComposer({ api, notify, authGeneration, intranetAccess }: {
+  api: AppApi; notify: (notice: { message: string }) => void; authGeneration?: RefObject<number>; intranetAccess?: string;
+}) {
+  const [stats, setStats] = useState<{ settings: { execution_permission_mode: string; intranet_access?: string } } | undefined>({
+    settings: { execution_permission_mode: "standard", intranet_access: intranetAccess },
   });
-  const permissions = useComposerPermissions(api, stats?.settings, setStats, useRef(0), notify, false);
+  const generation = useRef(0);
+  const permissions = useComposerPermissions(api, stats?.settings, setStats, authGeneration ?? generation, notify, false);
   return <Composer api={api} permissions={permissions} />;
 }
 
@@ -166,13 +170,67 @@ test("permission picker opens without saving, dismisses by keyboard or pointer a
   click(button(el, "随手引用"));
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
   click(trigger);
-  act(() => el.querySelector("textarea")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+  const field = el.querySelector("textarea")!;
+  field.addEventListener("pointerdown", event => event.stopPropagation(), { once: true });
+  act(() => field.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
   click(trigger);
   expect(option(el, "standard").getAttribute("aria-pressed")).toBe("true");
   click(option(el, "standard"));
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
   expect(save).not.toHaveBeenCalled();
+});
+
+test.each(["trigger", "option"])("permission picker keeps a %s click after focusout without a target", async target => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const { el } = mount(<Composer api={vi.fn()} permissions={{ mode: "standard", save }} />);
+  const trigger = button(el, "执行权限：标准权限")!;
+  click(trigger);
+  const panel = el.querySelector(".composer-perm-popover")!;
+  const clicked = target === "trigger" ? trigger : option(el, "full_access");
+  expect(document.activeElement).toBe(panel);
+  // A WebKit button click can blur the panel without focusing the button before click.
+  act(() => clicked.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+  act(() => panel.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null })));
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  await act(async () => clicked.click());
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  if (target === "option") expect(save).toHaveBeenCalledExactlyOnceWith("full_access");
+  else expect(save).not.toHaveBeenCalled();
+});
+
+test.each(["option", "trigger"])("permission picker stays open for internal focus but closes when focus leaves the %s", from => {
+  const { el } = mount(<Composer api={vi.fn()} permissions={{ mode: "standard", save: vi.fn() }} />);
+  const trigger = button(el, "执行权限：标准权限")!;
+  click(trigger);
+  for (const control of [option(el, "standard"), option(el, "full_access"), trigger, option(el, "standard")]) {
+    act(() => control.focus());
+    expect(document.activeElement).toBe(control);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  }
+  if (from === "trigger") act(() => trigger.focus());
+  const field = el.querySelector("textarea")!;
+  act(() => field.focus());
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(field);
+});
+
+test("permission picker handles Escape from the trigger or body, but not while composing", () => {
+  const { el } = mount(<Composer api={vi.fn()} permissions={{ mode: "standard", save: vi.fn() }} />);
+  const trigger = button(el, "执行权限：标准权限")!;
+  click(trigger);
+  act(() => trigger.focus());
+  key(trigger, "Escape", { isComposing: true });
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  key(trigger, "Escape");
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(trigger);
+  click(trigger);
+  act(() => el.querySelector<HTMLElement>(".composer-perm-popover")!.blur());
+  expect(document.activeElement).toBe(document.body);
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  key(document.body, "Escape");
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
 });
 
 test("permission change sends just the selected mode and updates the shield only after saving", async () => {
@@ -201,9 +259,9 @@ test("permission change sends just the selected mode and updates the shield only
   expect(notify).toHaveBeenCalledExactlyOnceWith({ message: "已切换为全部权限，从下一条消息和新任务起生效。" });
 });
 
-test("permission picker keeps the saved state on failure and becomes read-only on 403", async () => {
+test("permission picker rejects an unconfirmed setting and becomes read-only on 403", async () => {
   vi.useFakeTimers();
-  const api = vi.fn<AppApi>().mockRejectedValueOnce(new Error("internal diagnostic"))
+  const api = vi.fn<AppApi>().mockResolvedValueOnce(Response.json({ execution_permission_mode: "standard" }))
     .mockRejectedValueOnce(Object.assign(new Error("internal diagnostic"), { status: 403 }));
   const notify = vi.fn();
   const { el } = mount(<PermissionComposer api={api} notify={notify} />);
@@ -212,7 +270,9 @@ test("permission picker keeps the saved state on failure and becomes read-only o
   click(option(el, "full_access"));
   await tick();
   expect(el.querySelector('[role="alert"]')?.textContent).toBe("没能保存权限，请稍后再试。");
+  expect(option(el, "standard").getAttribute("aria-pressed")).toBe("true");
   expect(option(el, "full_access").disabled).toBe(false);
+  expect(notify).not.toHaveBeenCalled();
   click(option(el, "full_access"));
   await tick();
   expect(el.textContent).toContain("这台设备只能查看权限");
@@ -221,4 +281,37 @@ test("permission picker keeps the saved state on failure and becomes read-only o
   expect(option(el, "full_access").disabled).toBe(true);
   expect(trigger.getAttribute("aria-expanded")).toBe("true");
   expect(notify).not.toHaveBeenCalled();
+});
+
+test("permission change ignores a response from a previous auth generation", async () => {
+  const api = vi.fn<AppApi>();
+  let finish!: (response: Response) => void;
+  api.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const authGeneration = { current: 0 };
+  const notify = vi.fn();
+  const { el } = mount(<PermissionComposer api={api} notify={notify} authGeneration={authGeneration} />);
+  click(button(el, "执行权限：标准权限"));
+  click(option(el, "full_access"));
+  expect(api).toHaveBeenCalledTimes(1);
+  authGeneration.current++;
+  await act(async () => finish(Response.json({ execution_permission_mode: "full_access" })));
+  expect(button(el, "执行权限：标准权限")).toBeDefined();
+  expect(notify).not.toHaveBeenCalled();
+});
+
+test.each([undefined, "off"])("paired permission picker is read-only with intranet_access=%s", intranetAccess => {
+  saveAgentToken("neko_dev_" + "A".repeat(43));
+  try {
+    const api = vi.fn<AppApi>();
+    const { el } = mount(<PermissionComposer api={api} notify={vi.fn()} intranetAccess={intranetAccess} />);
+    click(button(el, "执行权限：标准权限"));
+    expect(el.querySelector('[role="status"]')?.textContent).toContain("这台设备只能查看权限");
+    expect(el.textContent?.includes("未单独设置内网访问时")).toBe(intranetAccess === undefined);
+    expect(option(el, "standard").disabled).toBe(true);
+    expect(option(el, "full_access").disabled).toBe(true);
+    click(option(el, "full_access"));
+    expect(api).not.toHaveBeenCalled();
+  } finally {
+    clearAgentToken();
+  }
 });

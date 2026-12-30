@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FocusEvent } from "react";
 import { Lock, ShieldAlert, ShieldCheck } from "lucide-react";
 import { tr } from "../i18n/index.ts";
 import { permissionDescription, permissionLabel, type ExecutionPermissionMode } from "../lib/execution-permissions";
@@ -26,6 +26,19 @@ export function usePermissionPicker(permissions: ComposerPermissions | undefined
   const open = available && expanded && !voiceBusy && !mentionOpen;
   const readOnly = permissions?.readOnly || denied;
 
+  const dismiss = useCallback(() => {
+    if (panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
+    setExpanded(false);
+  }, []);
+
+  function onBlur({ relatedTarget }: FocusEvent<HTMLElement>) {
+    // A click that does not move focus can blur with no target. Let the click
+    // or the outside pointer handler decide whether to dismiss in that case.
+    if (relatedTarget && !panel.current?.contains(relatedTarget) && !trigger.current?.contains(relatedTarget)) {
+      setExpanded(false);
+    }
+  }
+
   useLayoutEffect(() => {
     if (voiceBusy || mentionOpen || !available) setExpanded(false);
   }, [voiceBusy, mentionOpen, available]);
@@ -38,19 +51,25 @@ export function usePermissionPicker(permissions: ComposerPermissions | undefined
       const target = event.target as Node;
       if (!trigger.current?.contains(target) && !panel.current?.contains(target)) setExpanded(false);
     }
-    document.addEventListener("pointerdown", onOutside);
-    return () => document.removeEventListener("pointerdown", onOutside);
-  }, [open]);
+    function onEscape(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss();
+    }
+    document.addEventListener("pointerdown", onOutside, true);
+    document.addEventListener("keydown", onEscape, true);
+    return () => {
+      document.removeEventListener("pointerdown", onOutside, true);
+      document.removeEventListener("keydown", onEscape, true);
+    };
+  }, [open, dismiss]);
 
   if (!permissions) return {};
   const { mode, busy, followsNetworkDefault, save } = permissions;
   const title = tr("主会话与子任务权限");
   const label = tr("执行权限：{0}", permissionLabel(mode));
 
-  function dismiss() {
-    if (panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
-    setExpanded(false);
-  }
   async function choose(next: ExecutionPermissionMode) {
     if (readOnly || request.current || busy) return;
     if (next === mode) { dismiss(); return; }
@@ -74,7 +93,7 @@ export function usePermissionPicker(permissions: ComposerPermissions | undefined
   return {
     trigger: <button type="button" ref={trigger} className="composer-perm-trigger" data-mode={mode}
       aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
-      disabled={voiceBusy} onClick={() => {
+      disabled={voiceBusy} onBlur={open ? onBlur : undefined} onClick={() => {
         if (open) { dismiss(); return; }
         closeMention();
         setFailed(false);
@@ -82,14 +101,7 @@ export function usePermissionPicker(permissions: ComposerPermissions | undefined
       }}><PermissionIcon mode={mode} /></button>,
     popover: open && <div className="composer-perm-popover" ref={panel} id={id} role="dialog" tabIndex={-1}
       aria-labelledby={`${id}-title`} aria-describedby={`${id}-note`}
-      onKeyDown={event => {
-        if (event.key !== "Escape") return;
-        event.preventDefault();
-        event.stopPropagation();
-        dismiss();
-      }} onBlur={event => {
-        if (!event.currentTarget.contains(event.relatedTarget) && event.relatedTarget !== trigger.current) setExpanded(false);
-      }}>
+      onBlur={onBlur}>
       <h2 id={`${id}-title`}>{title}</h2>
       <div className="composer-perm-options">
         {modes.map(option => <button type="button" key={option} className="composer-perm-option"
