@@ -18,12 +18,12 @@ ANALYSIS_TASK_MODES = frozenset({"review", "design", "research"})
 # Independent sessions consume the same receipt fields without the main chat's presentation rules.
 OWNED_CLOSEOUT_CONTRACT = (
     "向负责会话报告结果和证据，末尾附以下结项信息。status 表示本次任务的交付程度。"
-    "关键资料缺失或必要验证受阻时说明缺口。块内可按需补充 did、artifacts、images、pitfalls、next。\n"
+    "关键资料缺失或必要验证受阻时说明缺口；同类修复连续两次无效时先重查前提，不盲目叠加补丁。块内可按需补充 did、artifacts、images、pitfalls、next。\n"
     "<closeout>\n"
     "status: done | partial | blocked\n"
     "blocker_kind: none | code | human_gate | env_sandbox\n"
     "answer: 结论\n"
-    "verified: 验证结果或未验证项\n"
+    "verified: 真实行为或产物验证结果（仅编译/lint 通过不算功能验证；未验证写未验证项）\n"
     "risk: 影响本次交付的阻塞（无则省略）\n"
     "</closeout>"
 )
@@ -34,6 +34,7 @@ ASYNC_ACCEPTANCE_NOTE = (
 CLOSEOUT_PROMPT_CONTRACT = (
     "任务结束时，请在回复最末尾附一段轻量结构化结项块（系统会自动解析沉淀，用户聊天区不会展示原始标签；无内容字段写“无”或省略）：\n"
     f"{ASYNC_ACCEPTANCE_NOTE}\n"
+    "若同类修复连续两次无效，先重查前提与根因再继续。\n"
     "<closeout>\n"
     "status: done | partial | blocked\n"
     "blocker_kind: none | code | human_gate | env_sandbox\n"
@@ -42,7 +43,7 @@ CLOSEOUT_PROMPT_CONTRACT = (
     "did: 内部工程记账，一句话概括已完成事项\n"
     "artifacts: 关键产物、修改文件路径或报告要点（无则写 无）\n"
     "images: 需展示的本机 PNG/JPEG/WebP/GIF 路径（可用 path | 图注，多图用分号或换行；无则省略）\n"
-    "verified: 验证命令与结果（未验证则写 无）\n"
+    "verified: 真实行为或产物验证命令与结果（仅编译/lint 通过不算功能验证；未验证则写 无）\n"
     "pitfalls: 跨任务经验沉淀、踩坑记录或常规备注（无则写 无）\n"
     "risk: 仅记录影响本任务交付正确性的当前阻塞或未通过的必要验证；"
     "被评审对象的缺陷或合入风险写入 answer / pitfalls / next（无则省略）\n"

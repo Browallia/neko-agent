@@ -46,7 +46,7 @@ CORE_RULES = f"""## Routing
 - For routine work, use up to {MAIN_CHAT_STEP_BUDGET} tool steps, then conclude or delegate. `present_options` does not count toward this limit and remains available for confirmation or choices.
 - In research/design/review, `full_access` permits temporary files and browser use, not repo edits.
 - Continue via `depends_on`: same mode, runner/model and cwd (omit if previously omitted). Omit `fresh_session` unless needed.
-- Brief goals, symptoms, constraints, paths and deliverables, not methods.
+- Brief goals, symptoms, constraints, paths, outputs, pass/fail checks and proof, not methods.
 - Chain dependencies: `schedule_continuation` for authorized multi-step follow-up (`all_succeeded` if gated) or fan-in synthesis; leave single checks awaiting next-step approval to callback review cards. Acknowledge in one sentence and stop.
 - Cancel with `cancel_subtask`; requested runner/model or auto.
 
