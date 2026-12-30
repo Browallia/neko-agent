@@ -1,5 +1,6 @@
 """Transactional admission, restart race and recovery contract tests."""
 
+import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 
@@ -9,9 +10,9 @@ from fastapi import HTTPException
 from backend import app as web
 from backend.agent import decisions, delivery, proposals
 from backend.api.events import replay
-from backend.core import storage, telemetry
+from backend.core import config, storage, telemetry
 from backend.ops import server_ctl, update_gate
-from backend.runtime import continuations, subtasks
+from backend.runtime import continuations, resource_locks, subtasks
 
 
 def message(db, card=None, steer=None):
@@ -88,12 +89,26 @@ def test_outcome_and_repair(batch_a_home, monkeypatch):
     )
 
 
-@pytest.mark.parametrize(("second", "count"), [("repo:a:main", 1), ("repo:b:main", 2)])
-def test_two_concurrent_card_commits(batch_a_home, second, count):
+@pytest.mark.parametrize(
+    ("first", "second", "locked_key"),
+    [
+        ({"resource_key": "repo:a:main"}, {"resource_key": "repo:a:main"}, None),
+        (
+            {"resource_key": "repo:a:main", "plan_id": 1},
+            {"resource_key": "repo:b:main", "plan_id": 1},
+            "plan:1",
+        ),
+        (
+            {"resource_key": "deploy:example"},
+            {"resource_key": "deploy:example"},
+            "deploy:example",
+        ),
+    ],
+)
+def test_two_concurrent_card_commits(batch_a_home, first, second, locked_key):
     with storage.database() as db:
-        mids = [
-            message(db, proposal(resource_key=key)) for key in ("repo:a:main", second)
-        ]
+        mids = [message(db, proposal(**fields)) for fields in (first, second)]
+    count = 1 if locked_key else 2
 
     def accept(mid):
         try:
@@ -113,6 +128,7 @@ def test_two_concurrent_card_commits(batch_a_home, second, count):
             assert (
                 e.status_code == 409
                 and e.detail["code"] == "RESOURCE_BUSY"
+                and e.detail["resource_key"] == locked_key
                 and e.detail["node"].startswith("chat:")
             )
             return 0
@@ -126,10 +142,96 @@ def test_two_concurrent_card_commits(batch_a_home, second, count):
             ).fetchone()[0]
             == count
         )
+        assert [
+            row[0] for row in db.execute("SELECT resource_key FROM resource_locks")
+        ] == ([locked_key] if locked_key else [])
         db.execute(
             "UPDATE messages SET steer_status='done' WHERE steer_status='queued'"
         )
         assert not db.execute("SELECT * FROM resource_locks").fetchall()
+
+
+def test_busy_repository_accepts_confirmation_and_subtask_waits(
+    batch_a_client, monkeypatch
+):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test-key")
+    scheduler = web.get_chat_scheduler(web.app)
+    monkeypatch.setattr(scheduler, "kick", lambda: None)
+    repo = "repo:a:main"
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        message(db, steer="queued")  # Another turn is ahead in the chat queue.
+        mid = message(db, proposal(resource_key=repo, plan_id=1))
+        running = task(db, message(db))
+        assert resource_locks.acquire(db, f"task:{running}", repo) is None
+
+    async def confirm():
+        body = {
+            "text": "选择 A",
+            "provider": "deepseek",
+            "decision_reply": {
+                "message_id": mid,
+                "mode": "option",
+                "answers": [{"option_id": "a"}],
+                "expected_version": 1,
+                "idempotency_key": "first-click",
+            },
+        }
+        async with batch_a_client() as client:
+            body["decision_reply"]["expected_version"] = 2
+            stale = await client.post("/api/chat/send", json=body)
+            assert stale.status_code == 409
+            assert stale.json()["detail"]["code"] == "DECISION_CHANGED"
+
+            body["decision_reply"]["expected_version"] = 1
+            response = await client.post("/api/chat/send", json=body)
+            assert response.status_code == 200, response.text
+            assert response.json()["status"] == "queued"
+            turn = response.json()["turn"]
+            assert turn["steer_status"] == "queued"
+            assert turn["resolved_decision_turn"]["decision"]["status"] == "resolved"
+
+            replay = await client.post("/api/chat/send", json=body)
+            assert replay.status_code == 200
+            assert replay.json()["turn"]["id"] == turn["id"]
+            body["decision_reply"]["idempotency_key"] = "second-click"
+            duplicate = await client.post("/api/chat/send", json=body)
+            assert duplicate.status_code == 409
+            assert duplicate.json()["detail"]["code"] == "ALREADY_RESOLVED"
+        return turn["id"]
+
+    reply = asyncio.run(confirm())
+    with storage.database() as db:
+        assert (
+            db.execute(
+                "SELECT count(*) FROM messages WHERE content='选择 A'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert dict(
+            db.execute("SELECT resource_key, owner FROM resource_locks").fetchall()
+        ) == {
+            repo: f"task:{running}",
+            "plan:1": f"chat:{reply}",
+        }
+        followup = task(db, reply)
+        db.execute(
+            "UPDATE subtasks SET status='queued', resource_key=? WHERE id=?",
+            (repo, followup),
+        )
+
+    assert subtasks.claim() is None
+    with storage.database() as db:
+        assert tuple(
+            db.execute(
+                "SELECT status, progress FROM subtasks WHERE id=?", (followup,)
+            ).fetchone()
+        ) == (
+            "queued",
+            "等待资源",
+        )
+        db.execute("UPDATE subtasks SET status='done' WHERE id=?", (running,))
+    assert subtasks.claim()["id"] == followup
 
 
 def test_supersede_and_replay(batch_a_home):
@@ -156,6 +258,18 @@ def test_supersede_and_replay(batch_a_home):
             == 2
         )
     assert set(replay(cursor)[1]) == {old, new}
+    with pytest.raises(HTTPException) as exc, storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        web._commit_decision_reply(
+            db,
+            web.DecisionReply(
+                message_id=old, mode="option", answers=[{"option_id": "a"}]
+            ),
+            message(db, steer="queued"),
+            "client",
+        )
+    assert exc.value.status_code == 409
+    assert exc.value.detail["current_status"] == "superseded"
 
 
 def task(db, mid, mode="execute", session=None):
@@ -440,10 +554,7 @@ with storage.database() as db:
 
 
 def test_restart_grant_http_and_checkpoint(batch_a_client, batch_a_home, monkeypatch):
-    import asyncio
-
     from backend.api import updates
-    from backend.runtime import resource_locks
 
     monkeypatch.setattr(updates, "readonly", lambda: False)
     monkeypatch.setitem(
