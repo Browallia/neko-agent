@@ -457,20 +457,234 @@ def test_process_identity_and_job_object_cleanup():
 
 
 @windows
-def test_windows_file_tools_do_not_advertise_or_run_an_unsandboxed_command(tmp_path):
+def test_windows_workspace_command_and_file_tools(tmp_path, monkeypatch):
     from backend.runtime import local_tools
 
-    tools = local_tools.LocalTools(tmp_path, env={})
+    monkeypatch.setenv("HOST_TEST_TOKEN", "not-for-the-child")
+    tools = local_tools.LocalTools(tmp_path)
     registry = tools.register_into(local_tools.ToolRegistry())
-    assert "run_command" not in registry.names()
-    assert all(item["function"]["name"] != "run_command" for item in local_tools.TOOLS)
-    with pytest.raises(PermissionError, match="Windows"):
-        asyncio.run(tools.run_command_result("echo should-not-run"))
-    with pytest.raises(PermissionError, match="Windows"):
-        tools._command_sandbox()
+    assert "run_command" in registry.names()
+    assert any(item["function"]["name"] == "run_command" for item in local_tools.TOOLS)
+    code, output = asyncio.run(tools.run_command_result("Write-Output '中文 🐈'"))
+    assert code == 0 and output.splitlines() == ["中文 🐈"]
+    code, output = asyncio.run(tools.run_command_result(
+        "Write-Output $env:USERPROFILE; Write-Output $env:TEMP; "
+        "if (Test-Path Env:HOST_TEST_TOKEN) { throw 'ambient token' }"
+    ))
+    profile, temp = map(Path, output.splitlines())
+    assert code == 0 and profile != Path.home() and temp != Path(os.environ["TEMP"])
+    assert profile.parent == temp.parent and not temp.parent.exists()
     tools.write_file("sub/data.txt", "before")
     tools.edit_file("sub/data.txt", "before", "after")
     assert (tmp_path / "sub" / "data.txt").read_text(encoding="utf-8") == "after"
+
+
+@windows
+def test_windows_command_cwd_rejects_drive_root_and_junctions(tmp_path):
+    from backend.runtime.local_tools import LocalTools
+
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    inside = workspace / "inside"
+    inside.mkdir()
+    tools = LocalTools(workspace)
+    with pytest.raises(PermissionError):
+        LocalTools(Path(workspace.anchor))
+    with pytest.raises(PermissionError):
+        tools.path("..", command_cwd=True)
+    for name, target in (("external", outside), ("internal", inside)):
+        link = workspace / name
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                       check=True, capture_output=True)
+        with pytest.raises(PermissionError):
+            tools.path(name, command_cwd=True)
+        with pytest.raises(PermissionError):
+            LocalTools(link)
+
+
+@pytest.mark.parametrize("command", [
+    "Invoke-Expression 'Write-Output ignored'", "pwsh -EncodedCommand YQ==", "reg.exe DELETE HKCU",
+    "icacls .", "certutil -urlcache", "Remove-Item -Recurse C:/", "rd /s C:/Windows",
+    "rm -Recurse $env:USERPROFILE", "rmdir ~", "Start-Process something -Verb RunAs",
+    "Get-Content .\\sec`rets.json", "Get-Content native\\copilot\\config.json",
+    "Get-Content .docker\\config.json", "Get-Content .azure\\config", "Get-Content audit/safety.jsonl",
+    "Get-Content .\\nested\\.env", "Get-Content 'spaced folder\\.ENV'",
+    "Get-Content '{agent_root}/private-file'",
+])
+def test_windows_command_danger_and_credential_checks(memory_trust_home, tmp_path, monkeypatch, command):
+    from backend.runtime.local_tools import LocalTools
+
+    tools = LocalTools(tmp_path)
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    for folder in ("nested", "spaced folder"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / (".ENV" if folder.startswith("spaced") else ".env")).write_text("APP_TOKEN=test-fixture")
+    with pytest.raises(PermissionError):
+        tools._validate_command(command.format(agent_root=memory_trust_home), tmp_path)
+
+
+def test_windows_command_preflight_and_env(tmp_path, monkeypatch):
+    import base64
+
+    from backend.runtime import _windows_command as command
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "pwsh.exe").touch()
+    trusted = tmp_path / "system"
+    trusted.mkdir()
+    (trusted / "pwsh.exe").touch()
+    monkeypatch.delenv("SYSTEMROOT", raising=False)
+    assert command.resolve_powershell(workspace, os.pathsep.join(map(str, (workspace, trusted)))) == str(trusted / "pwsh.exe")
+    with pytest.raises(PermissionError):
+        command.resolve_powershell(workspace, str(workspace))
+    script = "Write-Output '中文 🐈'"
+    argv = command.build_powershell_argv("pwsh.exe", script)
+    assert argv[1:-1] == ["-NoProfile", "-NonInteractive", "-NoLogo", "-EncodedCommand"]
+    body = base64.b64decode(argv[-1]).decode("utf-16-le")
+    assert body.endswith(script) and "[Console]::OutputEncoding" in body
+    with pytest.raises(ValueError):
+        command.build_powershell_argv("pwsh.exe", "a" * 8193)
+    with pytest.raises(ValueError):
+        command.build_powershell_argv("pwsh.exe", "🐈" * 8192)
+    with command.private_scratch() as root:
+        fs_security.verify_private_path(root, secret=True, is_dir=True)
+        env = command.build_windows_env({"Path": "tools", "Gh_ToKeN": "fixture", "HOME": "real-home"}, root)
+        assert env["PATH"] == "tools" and "GH_TOKEN" not in env
+        assert env["USERPROFILE"] == env["HOME"] == str(root / "home")
+        assert env["TEMP"] == env["TMP"] == str(root / "tmp")
+    assert not root.exists()
+
+
+def test_windows_standard_command_uses_exact_one_time_approval(memory_trust_home, tmp_path, monkeypatch):
+    from backend.core import storage
+    from backend.runtime import local_tools
+    from backend.safety.broker import ApprovalBroker
+    from backend.safety.policy import PolicyEngine
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(storage, "web_search_settings", lambda: SimpleNamespace(full_access=False))
+    policy = PolicyEngine()
+    broker = ApprovalBroker(policy)
+    monkeypatch.setattr("backend.safety.policy.get_policy_engine", lambda: policy)
+    monkeypatch.setattr("backend.safety.broker.get_approval_broker", lambda: broker)
+    calls = []
+
+    async def run_command(command, **kwargs):
+        calls.append(command)
+        return "finished"
+
+    tools = local_tools.LocalTools(tmp_path)
+    monkeypatch.setattr(tools, "run_command", run_command)
+    registry = tools.register_into(local_tools.ToolRegistry())
+    args = {"command": "Write-Output 'hello'", "cwd": "."}
+    baseline = policy.evaluate("run_command", args, cwd=str(tools.base))
+    assert baseline.level == "L0"
+    call = {"function": {"name": "run_command", "arguments": args}}
+
+    request = broker.request_and_wait
+
+    async def confirm(name, decision, **kwargs):
+        assert decision.level == "L1" and decision.suggested_rule is None
+        assert decision.preview == args["command"]
+        assert decision.fingerprint == baseline.fingerprint
+        assert decision.canonical_resource == baseline.canonical_resource
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
+        create_pending = broker._create_pending_record
+
+        def capture(*args, **kwargs):
+            record = create_pending(*args, **kwargs)
+            loop.call_soon_threadsafe(ready.set_result, record)
+            return record
+
+        monkeypatch.setattr(broker, "_create_pending_record", capture)
+        approval = asyncio.create_task(request(name, decision, **kwargs))
+        pending = await asyncio.wait_for(ready, 5)
+        assert not calls
+        assert pending["command_preview"] == args["command"]
+        with pytest.raises(ValueError):
+            broker.resolve(pending["id"], "rule")
+        broker.resolve(pending["id"], "once")
+        grant = await approval
+        tokens.append(grant.token)
+        return grant
+
+    tokens = []
+    monkeypatch.setattr(broker, "request_and_wait", confirm)
+    assert "finished" in asyncio.run(registry.execute(call))
+    assert calls == [args["command"]]
+    assert not broker.verify_and_consume_token(tokens[0], baseline.fingerprint, action="run_command",
+                                              payload=args, attempt=None, resource=baseline.canonical_resource)
+
+
+def test_windows_host_probe_executes_fixed_argv_without_shell(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from backend.agent import checks
+
+    exe = str(tmp_path / "sample.exe")
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(checks, "configured", lambda: {("sample.exe", "version"): exe})
+    monkeypatch.setenv("HOST_TEST_TOKEN", "host-fixture")
+    calls = []
+
+    @asynccontextmanager
+    async def launch(argv, cwd, env, **kwargs):
+        calls.append(Path(cwd))
+        assert argv == [exe, "--version"] and "HOST_TEST_TOKEN" not in env
+        assert env["TEMP"] == str(Path(cwd) / "tmp")
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"Sample 1.0\n")
+        reader.feed_eof()
+
+        async def wait():
+            return 0
+
+        yield SimpleNamespace(stdin=SimpleNamespace(close=lambda: None), stdout=reader, wait=wait)
+
+    monkeypatch.setattr(checks, "managed_process", launch)
+    for result in (checks.check_cli("sample.exe", "version"), asyncio.run(checks.watch_probe("sample.exe", "version"))):
+        assert result["ok"] and result["output"] == "Sample 1.0"
+    assert len(calls) == 2 and not any(path.exists() for path in calls)
+
+
+@windows
+@pytest.mark.parametrize("cancel", [False, True])
+def test_windows_command_reaps_descendants(tmp_path, cancel):
+    from backend.runtime.local_tools import LocalTools
+
+    pid_file = tmp_path / "pid.txt"
+    exe = getattr(sys, "_base_executable", sys.executable).replace("'", "''")
+    child_args = "-c \"import time; time.sleep(60)\""
+    # A noninteractive PowerShell process launches a child that would outlive it
+    # in the absence of a Job, and reports that child's PID before waiting.
+    command = (f"$p = Start-Process -FilePath '{exe}' -ArgumentList '{child_args}' -PassThru; "
+               "$p.Id | Set-Content pid.txt; Start-Sleep -Seconds 60")
+
+    async def scenario():
+        token = asyncio.Event()
+        task = asyncio.create_task(LocalTools(tmp_path).run_command_result(
+            command, timeout_sec=12 if cancel else 4, cancel_event=token,
+        ))
+        async with asyncio.timeout(10):
+            while not task.done():
+                if pid_file.exists() and pid_file.stat().st_size:
+                    break
+                await asyncio.sleep(0.02)
+        if cancel:
+            assert not task.done()
+            token.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert (await task)[0] is None
+        pid = int(pid_file.read_text().strip())
+        assert not process_control.process_alive(pid)
+
+    asyncio.run(scenario())
 
 
 @windows

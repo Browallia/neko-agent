@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shutil
 import sys
 import sysconfig
@@ -13,9 +14,14 @@ import uuid
 from contextlib import aclosing, suppress
 from pathlib import Path
 
+from backend.core import fs_security, process_control
 from backend.plugins import sdk
 from backend.plugins.models import PluginError
 from backend.plugins.quotas import MAX_FRAME
+
+
+def _has_reparse(path):
+    return any(fs_security.is_symlink_or_reparse(part) for part in (*reversed(path.parents), path))
 
 
 def _stage(root, files):
@@ -42,19 +48,49 @@ def _stage(root, files):
     package = root / "extension"
     package.mkdir()
     for name, content in files.items():
-        path = (package / name).resolve()
+        path = package / name
+        if not path.is_relative_to(package) or ".." in path.parts:
+            raise ValueError("Invalid plugin snapshot")
+        if sys.platform == "win32" and _has_reparse(path):
+            raise ValueError("Invalid plugin snapshot")
+        path = path.resolve()
         if not path.is_relative_to(package):
             raise ValueError("Invalid plugin snapshot")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
 
 
-def _command(root, name):
-    # A process alone is not an access boundary. Never fall back to plain Python.
+def _windows_native_allowed(package):
+    return (
+        (getattr(package, "official", False) or getattr(package, "approved", False))
+        and not getattr(package, "escalation", False)
+        and os.environ.get("NEKO_PLUGIN_SANDBOX_REQUIRED") != "1"
+    )
+
+
+def _require_windows_trust(package):
+    if not _windows_native_allowed(package):
+        raise PermissionError("Windows native process plugins require approval without escalation "
+                              "and must not require a filesystem sandbox")
+
+
+def _windows_plugin_env(scratch):
+    return {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"}} | {
+        "TEMP": str(scratch), "TMP": str(scratch), "PATH": "", "NO_COLOR": "1",
+        "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
+    }
+
+
+def _command(root, name, package=None):
+    # A configured sandbox must work; native mode is not a filesystem sandbox.
     image = os.environ.get("NEKO_PLUGIN_SANDBOX_IMAGE")
-    if image:
+    if image is not None:
         engine = shutil.which("podman") or shutil.which("docker")
-        if not engine or image.startswith("-"):
+        reference = (r"(?:(?:[a-zA-Z0-9][\w.-]*|\[[a-fA-F0-9:]+\])(?::[0-9]+)?/)*"
+                     r"[a-zA-Z0-9][\w.-]*(?::[\w.-]+)?(?:@[\w.-]+:[0-9a-fA-F]+)?")
+        if not re.fullmatch(reference, image, flags=re.ASCII):
+            raise RuntimeError("Invalid plugin sandbox image reference")
+        if not engine:
             raise RuntimeError("No configured sandbox engine")
         root.chmod(
             0o755
@@ -81,6 +117,12 @@ def _command(root, name):
             "-ISB",
             "/app/worker.py",
         ], [engine, "rm", "-f", name]
+    if sys.platform == "win32":
+        _require_windows_trust(package)
+        python = Path(getattr(sys, "_base_executable", None) or sys.executable)
+        if not python.is_absolute() or _has_reparse(python) or not python.is_file():
+            raise PermissionError("Windows base Python executable is unavailable")
+        return [str(python.resolve(strict=True)), "-ISB", str(root / "worker.py")], None
     sandbox = shutil.which("bwrap") if sys.platform == "linux" else None
     if not sandbox:
         raise RuntimeError("Process plugins require a filesystem sandbox")
@@ -144,7 +186,7 @@ class ProcessPlugin(sdk.PluginBase):
         self.on_crash = on_crash
         self.lock = asyncio.Lock()
         self.proc = self.monitor = self.cleanup = None
-        self.staging = tempfile.TemporaryDirectory()
+        self.staging = tempfile.TemporaryDirectory(prefix="neko-proc-plugin-")
         self.closed = False
         self.shutdown = None
         self.handlers = {h["handler"] for h in package.manifest.get("hooks", [])} | set(
@@ -174,18 +216,38 @@ class ProcessPlugin(sdk.PluginBase):
             raise
 
     async def _start(self):
-        root = await asyncio.to_thread(Path(self.staging.name).resolve)
+        native = sys.platform == "win32" and "NEKO_PLUGIN_SANDBOX_IMAGE" not in os.environ
+        root = Path(self.staging.name)
+        launch = {}
+        if native:
+            _require_windows_trust(self.package)
+            if _has_reparse(root):
+                raise PermissionError("Windows plugin staging must not be a reparse point")
+            fs_security.protect_private_path(root, is_dir=True)
+            fs_security.verify_private_path(root, secret=True, is_dir=True)
+            scratch = root / "_tmp"
+            scratch.mkdir()
+            launch = {"cwd": str(root), "env": _windows_plugin_env(scratch),
+                      **process_control.subprocess_isolation_kwargs(suspended=True)}
+        root = await asyncio.to_thread(root.resolve, strict=True)
         await asyncio.to_thread(_stage, root, self.package.files)
-        command, self.cleanup = await asyncio.to_thread(
-            _command, root, "neko-" + uuid.uuid4().hex
-        )
+        launch_args = (root, "neko-" + uuid.uuid4().hex)
+        if native:
+            launch_args += (self.package,)
+        command, self.cleanup = await asyncio.to_thread(_command, *launch_args)
         self.proc = await asyncio.create_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             limit=MAX_FRAME,
+            **launch,
         )
+        if native:
+            self.proc._neko_job = process_control.ProcessJob(
+                memory_limit_bytes=384 << 20, active_process_limit=1, ui_restricted=True,
+            )
+            self.proc._neko_job.start_suspended(self.proc.pid)
         self.monitor = asyncio.create_task(self._watch())
         if (
             await self.rpc(
@@ -217,7 +279,11 @@ class ProcessPlugin(sdk.PluginBase):
 
     async def _cleanup(self):
         try:
-            if self.proc:
+            if self.proc and sys.platform == "win32":
+                from backend.runtime.adapters.process import terminate_process_group
+
+                await terminate_process_group(self.proc, grace=0.2)
+            elif self.proc:
                 with suppress(ProcessLookupError):
                     self.proc.kill()
                 # A paused reader after an oversized frame must be drained before wait().
@@ -234,7 +300,14 @@ class ProcessPlugin(sdk.PluginBase):
                     remove.kill()
                     await remove.wait()
         finally:
-            await asyncio.to_thread(self.staging.cleanup)
+            for delay in (0.05, 0.1, 0.2, None):
+                try:
+                    await asyncio.to_thread(self.staging.cleanup)
+                    break
+                except PermissionError:
+                    if sys.platform != "win32" or delay is None:
+                        raise
+                    await asyncio.sleep(delay)
 
     async def on_unload(self):
         try:
@@ -326,7 +399,7 @@ class ProcessPlugin(sdk.PluginBase):
                 allow_nan=False,
             )
         ).encode()
-        if len(packet) > MAX_FRAME:
+        if len(packet) + 1 > MAX_FRAME:
             raise ValueError("Plugin request too large")
         async with self.lock:
             if self.closed:

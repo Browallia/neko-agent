@@ -9,6 +9,7 @@ import secrets
 import shlex
 import subprocess
 import time
+from contextlib import suppress
 from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
@@ -347,6 +348,19 @@ _locks = {name: asyncio.Lock() for name in ("agy", "codex", "copilot")}
 
 
 async def stop(proc):
+    if process_control.IS_WINDOWS:
+        job = getattr(proc, "_neko_job", None)
+        try:
+            if job is not None or proc.returncode is None:
+                process_control.terminate_process_tree(proc.pid, job=job, force=True)
+        finally:
+            if job is not None:
+                job.close()
+                proc._neko_job = None
+            proc._transport.close()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), 1.5)
+        return
     if proc.returncode is None:
         try:
             proc.kill()
@@ -485,23 +499,32 @@ async def login(provider: Provider, body: Login, response: Response):
             manual = body.mode == "code"
             try:
                 command = provider + " login"
+                prefix = [exe]
                 if provider == "copilot":
                     home = config.resolve_copilot_home()
                     env = await asyncio.to_thread(copilot_adapter.copilot_env, home=home)
                     command = _copilot_login_command(exe, home)
+                    prefix = copilot_adapter._copilot_launch_prefix(exe)
                     await _invalidate_copilot_probe()
                 else:
                     env = cli_env()
                 proc = await asyncio.create_subprocess_exec(
-                    exe,
+                    *prefix,
                     "login",
                     *(["--no-browser"] if manual else []),
                     stdin=subprocess.PIPE if manual else subprocess.DEVNULL,
                     stdout=subprocess.PIPE if manual else subprocess.DEVNULL,
                     stderr=subprocess.STDOUT,
                     env=env,
-                    **process_control.subprocess_isolation_kwargs(),
+                    **process_control.subprocess_isolation_kwargs(suspended=process_control.IS_WINDOWS),
                 )
+                if process_control.IS_WINDOWS:
+                    try:
+                        proc._neko_job = process_control.ProcessJob()
+                        proc._neko_job.start_suspended(proc.pid)
+                    except OSError:
+                        await stop(proc)
+                        raise
             except (OSError, ValueError, copilot_adapter.RuntimeFailure) as exc:
                 detail = (
                     exc.user_message()

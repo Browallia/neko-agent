@@ -78,6 +78,8 @@ jobs:
           .\.venv\Scripts\python.exe -m pytest -p no:asyncio -q -rs `
             tests\test_windows_platform.py tests\test_app_mcp_routes.py tests\test_guardrails.py `
             tests\test_updater.py tests\test_safety_harness.py tests\test_storage_template.py `
+            tests\test_security_invariants.py tests\test_copilot_adapter.py `
+            tests\plugins\test_process_runner.py `
             tests\test_version_release.py::test_release_contract
       - name: Register and read back the startup task, then exercise WinSW with SCM
         shell: pwsh
@@ -113,6 +115,36 @@ jobs:
     defaults:
       run:
         working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+      - name: Check frontend plugin IDs
+        run: node scripts/check-plugin-ids.mjs
+      - name: Type check
+        run: npx tsc --noEmit
+      - name: Test with Node.js
+        run: npm test
+      - name: Test with Vitest (including i18n key parity)
+        run: npx vitest run
+      - name: Build
+        run: npm run build
+
+  windows-frontend:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
         with:

@@ -1,11 +1,13 @@
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { atRule, parse, type AtRule, type ChildNode, type Plugin as PostcssPlugin } from "postcss";
 import type { Plugin as VitePlugin } from "vite";
 
 const layers = ["neko.tokens", "neko.base", "neko.theme", "neko.guard"];
 const layerOrder = layers.join(", ");
-const tokensFile = fileURLToPath(new URL("../src/styles/tokens.css", import.meta.url));
-const guardFile = fileURLToPath(new URL("../src/styles/guard.css", import.meta.url));
+const norm = (p: string) => process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p);
+const tokensFile = norm(fileURLToPath(new URL("../src/styles/tokens.css", import.meta.url)));
+const guardFile = norm(fileURLToPath(new URL("../src/styles/guard.css", import.meta.url)));
 
 function wrapCssInLayers(): PostcssPlugin {
   return {
@@ -18,7 +20,8 @@ function wrapCssInLayers(): PostcssPlugin {
         if (node.type === "atrule" && ["charset", "import", "namespace", "layer"].includes(node.name)) {
           throw node.error(`Unexpected top-level @${node.name} in layered CSS`);
         }
-        const file = node.source?.input.file;
+        const source = node.source?.input.file;
+        const file = source && norm(source);
         const layer = file === tokensFile ? "neko.tokens" : file === guardFile ? "neko.guard" : "neko.base";
         if (block?.params !== layer) {
           block = atRule({ name: "layer", params: layer });

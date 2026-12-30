@@ -67,7 +67,8 @@ def _write_fake_copilot(tmp_path: Path, mode: str, record_file: Path) -> str:
     py_script.write_text(script_body, encoding="utf-8")
     if sys.platform == "win32":
         wrapper = tmp_path / f"copilot_{mode}.cmd"
-        wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n', encoding="utf-8")
+        python = getattr(sys, "_base_executable", sys.executable)
+        wrapper.write_text(f'@echo off\r\n"{python}" "{py_script}" %*\r\n', encoding="utf-8", newline="")
         return str(wrapper)
     wrapper = tmp_path / f"copilot_{mode}"
     wrapper.write_text(f"#!{sys.executable}\n" + script_body, encoding="utf-8")
@@ -78,6 +79,10 @@ def _write_fake_copilot(tmp_path: Path, mode: str, record_file: Path) -> str:
 FAKE_ACP_SERVER = r'''
 import json, os, sys
 from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
 
 args = sys.argv[1:]
 mode = MODE

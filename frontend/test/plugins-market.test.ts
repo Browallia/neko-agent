@@ -207,7 +207,7 @@ test("plugin headers size to their contents when the mobile controls wrap", asyn
 
   for (const path of ["../src/styles/style.css", "../src/components/plugins.css", "../src/styles/library.css"]) {
     const style = window.document.createElement("style");
-    style.textContent = readFileSync(new URL(path, import.meta.url), "utf8").replace(/^@import .*;\n/gm, "");
+    style.textContent = readFileSync(new URL(path, import.meta.url), "utf8").replace(/^@import .*;\r?\n/gm, "");
     window.document.head.append(style);
     t.after(() => style.remove());
   }

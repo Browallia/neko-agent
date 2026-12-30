@@ -1,16 +1,19 @@
-"""SDK-only child. Executed with -ISB inside the selected OS sandbox."""
+"""SDK-only child. Executed with -ISB in the selected process mode."""
 
 import asyncio
 import base64
 import importlib
 import inspect
 import json
+import os
 import sys
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
 
 def restrict():
+    if sys.platform == "win32":
+        return  # The host binds the process to a Job Object before resuming it.
     import resource
 
     for key, limit in (
@@ -47,17 +50,24 @@ async def call(fn, *args):
 async def serve():
     import neko_plugin_sdk as sdk
 
-    reader = asyncio.StreamReader(limit=2 << 20)
-    await asyncio.get_running_loop().connect_read_pipe(
-        lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
-    )
+    if sys.platform == "win32":
+        async def readline():
+            return await asyncio.to_thread(sys.stdin.buffer.readline, (2 << 20) + 1)
+    else:
+        reader = asyncio.StreamReader(limit=2 << 20)
+        await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
+        )
+        readline = reader.readline
     incoming = asyncio.Queue(maxsize=1)
     responses = asyncio.Queue(maxsize=1)
     active = {}
 
     async def pump():
         try:
-            while line := await reader.readline():
+            while line := await readline():
+                if len(line) > 2 << 20:
+                    raise OverflowError("Plugin request too large")
                 packet = json.loads(line)
                 if packet.get("method") == "cancel":
                     if current := active.get(packet["id"]):
@@ -156,11 +166,20 @@ async def serve():
             frame(rid, error={"code": -32000, "message": "Plugin call failed"})
         if method == "on_unload":
             task.cancel()
-            return
+            # The frame is flushed; the host closes stdin after the unload reply,
+            # releasing any Windows executor thread already reading the next frame.
+            break
+    if not task.cancelled() and task.done():
+        task.result()
 
 
 if __name__ == "__main__":
     restrict()
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
     output, sys.stdout = sys.stdout.buffer, sys.stderr
     sys.path.insert(0, str(Path(__file__).parent))
     asyncio.run(serve())
