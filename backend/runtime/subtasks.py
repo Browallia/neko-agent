@@ -16,9 +16,16 @@ from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Path, Query
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+)
 
-from backend.agent import decisions, preferences, reply_sanitizer
+from backend.agent import decisions, reply_sanitizer
 from backend.core import config, delivery_gate, events, i18n, media, storage, telemetry
 from backend.core.reply_limits import LONG_REPLY_REPORT_CHARS
 from backend.core.storage import (
@@ -54,11 +61,17 @@ from backend.runtime import pipeline as relay
 from backend.runtime.adapters import dsh_config
 from backend.runtime.adapters.base import PendingMessage, TurnControl
 from backend.runtime.provider_registry import registry as runtime_registry
+from backend.runtime.subtask_routing import TASK_MODES as TASK_MODES
+from backend.runtime.subtask_routing import (
+    default_task_kind,
+    dispatch_preference,
+    normalize_task_kind,
+    normalize_task_mode,
+)
 
 api = APIRouter(prefix="/api/subtasks")
 TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 logger = logging.getLogger(__name__)
-TASK_MODES = ("execute", "design", "review", "research")
 ANALYSIS_TASK_MODES = closeout.ANALYSIS_TASK_MODES
 MAX_DEP_DEPTH = 16
 DEPENDENCY_MODES = ("queue", "pipeline")
@@ -68,15 +81,6 @@ SYSTEM = (
     + closeout.CLOSEOUT_PROMPT_CONTRACT
 )
 
-
-def normalize_task_mode(raw: str | None) -> str:
-    mode = (raw or "execute").strip().lower()
-    return mode if mode in TASK_MODES else "execute"
-
-
-def normalize_task_kind(raw: str | None) -> str:
-    kind = (raw or "").strip().lower()
-    return kind if kind in ("simple", "complex", "code") else ""
 COMMAND = re.compile(r"^/(?:dispatch|派发)(?:\s+|$)", re.IGNORECASE)
 DEEP = re.compile(r"^(?:请)?(?:帮我)?(?:深度分析|深入分析|异步处理|后台分析|后台处理)")
 _SAFETY_DENIAL = re.compile(
@@ -294,11 +298,18 @@ class Dispatch(BaseModel):
     target_provider: TargetProvider = "auto"
     target_effort: str = Field("", max_length=32)
     target_model: str | None = Field(None, min_length=1, max_length=160)
-    task_kind: Literal["simple", "complex", "code"] | None = None
     task_mode: Literal["execute", "design", "review", "research"] = "execute"
+    task_kind: Literal["simple", "complex", "code"] | None = None
     fresh_session: bool = False
     workdir: str | None = Field(None, min_length=1, max_length=400)
     base_ref: str | None = Field(None, min_length=1, max_length=255)
+
+    @field_validator("task_kind", mode="before")
+    @classmethod
+    def empty_analysis_kind(cls, value, info: ValidationInfo):
+        if value == "":
+            return default_task_kind(value, info.data.get("task_mode"))
+        return value
 
     @field_validator("workdir", "base_ref", mode="before")
     @classmethod
@@ -308,40 +319,21 @@ class Dispatch(BaseModel):
         return value
 
 
-def resolve(provider, model=None, prompt="", kind=None):
-    return resolve_route(provider, model, prompt, kind)[:2]
+def resolve(provider, model=None, prompt="", kind=None, *, task_mode=None):
+    return resolve_route(provider, model, prompt, kind, task_mode=task_mode)[:2]
 
 
 def is_runner_quota_exhausted(provider):
     return quotas.is_runner_quota_exhausted(provider)
 
 
-def dispatch_preference(prompt, kind=None):
-    """Resolve only an already requested subtask, never a main chat message."""
-    rules = preferences.parse(preferences.read())
-    if kind in ("code", "simple", "complex"):
-        return rules.get(kind)
-    if re.search(
-        r"写代码|编程|代码|重构|修复|实现|脚本|开发|单元测试|python|typescript|bug|sql",
-        prompt,
-        re.IGNORECASE,
-    ):
-        key = "code"
-    elif re.search("简单|简短|轻量", prompt):
-        key = "simple"
-    elif len(prompt) > 240 or re.search(
-        "复杂|深度|深入|分析|调研|架构|研究|评估|复盘", prompt
-    ):
-        key = "complex"
-    else:
-        key = "simple"
-    return rules.get(key)
-
-
-def resolve_route(provider, model=None, prompt="", kind=None, effort="", *, allow_quota_fallback=True):
+def resolve_route(
+    provider, model=None, prompt="", kind=None, effort="", *,
+    task_mode: str | None = None, allow_quota_fallback=True,
+):
     available = routes()
     if provider == "auto" and prompt:
-        rule = dispatch_preference(prompt, kind)
+        rule = dispatch_preference(prompt, default_task_kind(kind, task_mode))
         if rule:
             provider, selected = rule
             model = model or selected or None
@@ -495,7 +487,7 @@ def enqueue_for_message(
     elif message_id is None:
         raise ValueError("缺少关联消息")
     norm_mode = normalize_task_mode(task_mode)
-    norm_kind = normalize_task_kind(task_kind)
+    norm_kind = normalize_task_kind(task_kind, task_mode=norm_mode)
     provider, model, fallback = resolve_route(
         target_provider, target_model, "" if project else prompt, norm_kind or None, target_effort
     )
@@ -675,7 +667,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
     if existing := main_dispatch(dispatch_key):
         return existing
     norm_mode = normalize_task_mode(body.task_mode)
-    norm_kind = normalize_task_kind(body.task_kind)
+    norm_kind = normalize_task_kind(body.task_kind, task_mode=norm_mode)
     workspace = subtask_workspaces.request(body.workdir, body.base_ref, norm_mode, norm_kind)
     provider, model, fallback = resolve_route(
         body.target_provider, body.target_model, body.prompt, norm_kind or None, effort=body.target_effort

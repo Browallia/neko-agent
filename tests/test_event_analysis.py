@@ -2,8 +2,8 @@
 
 import asyncio
 import json
-import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -129,6 +129,36 @@ def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome)
             if outcome == "notify":
                 assert message["reply"] == "交付日期已确认。"
     asyncio.run(run())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["review", "research"])
+async def test_event_triage_dispatches_with_explicit_complex_kind(
+    source, monkeypatch, mode,
+):
+    from backend.runtime import subtasks
+
+    assert inbox(source).analyze("batch", revision=1, title="PR update", summary="Branch changes")
+    mid = event_analysis.claim()[0]["id"]
+    enqueue = Mock(return_value={"id": 42})
+    monkeypatch.setattr(subtasks, "enqueue_for_message", enqueue)
+    prompt = "核对 PR 分支里的 Python 代码、bug 修复和单元测试"
+    decision = event_analysis.EventTriageDecision.model_validate(
+        {"decision": "dispatch", "title": "核对变更", "prompt": prompt, "task_mode": mode},
+    )
+
+    event_analysis.apply_decision(mid, decision)
+
+    enqueue.assert_called_once_with(
+        mid,
+        None,
+        prompt,
+        title="核对变更",
+        task_kind="complex",
+        task_mode=mode,
+        _dispatch_key="triage",
+        _event_ref=None,
+    )
 
 
 @pytest.mark.parametrize("case", ["budget", "offline", "disabled", "interrupted", "revision"])
