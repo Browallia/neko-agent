@@ -615,6 +615,10 @@ class ClaudeBareAdapter:
                                         continue
                                     if kind == "user" and blk.get("type") != "tool_result":
                                         continue
+                                    # The next assistant frame is a new response even if
+                                    # the CLI omits partial message_start notifications.
+                                    message_start = None
+                                    milestone_emitted = False
                                     tid = str(blk.get("tool_use_id") or blk.get("id") or "")
                                     info = pending_tools.pop(tid, None)
                                     if info is None:

@@ -1,5 +1,5 @@
 import { tr } from "../i18n/index.ts";
-import { groupSubtaskDependencies, type TaskDependencies } from "./subtask-dependencies.ts";
+import { groupSubtaskDependencies, taskPipelineKey, type TaskDependencies, type TaskPipeline } from "./subtask-dependencies.ts";
 import { statusLabels } from "./subtask-ui.ts";
 
 export type BoardStatus = "queued" | "running" | "waiting_approval" | "paused_budget" | "done" | "failed" | "cancelled";
@@ -15,9 +15,7 @@ export const boardStatusLabels: Record<BoardStatus, string> = {
   get cancelled() { return statusLabels.cancelled; },
 };
 
-type BoardTask = TaskDependencies & {
-  pipeline_key?: string | null;
-  owner?: string;
+type BoardTask = TaskDependencies & TaskPipeline & {
   dependency_mode?: string | null;
   status: BoardStatus;
 };
@@ -31,7 +29,7 @@ export type BoardGroup<T> = {
 };
 
 export function groupBoardTasks<T extends BoardTask>(tasks: readonly T[]): BoardGroup<T>[] {
-  return groupSubtaskDependencies(tasks, task => task.pipeline_key && `${task.owner ?? "main"}:${task.pipeline_key}`)
+  return groupSubtaskDependencies(tasks, taskPipelineKey)
     .sort((a, b) => b.newestId - a.newestId)
     .map(({ id, rows }) => {
       const roots = rows.filter(row => row.isRoot);

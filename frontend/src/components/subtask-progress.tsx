@@ -56,7 +56,7 @@ export function ExecutionProgress({ milestones = [], trace, steps, attempt, acti
           <h3>{stage.summary}</h3>
           {stage.detail && <p>{stage.detail}</p>}
         </li>)}
-      </ol> : <p className="exec-muted-hint">{pruned ? tr("执行明细已归档清理，完整结果见上方报告")
+      </ol> : <p className="exec-muted-hint">{pruned ? tr("阶段进展已清理。")
         : active ? tr("等待阶段进展…") : tr("没有记录阶段进展。")}</p>}
     </section>
     {groups.length > 0 && <section className="execution-trace">

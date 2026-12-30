@@ -69,3 +69,13 @@ test("cyclic data retains unresolved tasks in ID order; self-references do not c
   assert.deepEqual(groupIds(tasks), [[2, [2]], [4, [9, 4, 7]]]);
   assert.deepEqual(groupIds(tasks.toReversed()), groupIds(tasks));
 });
+
+test("pipeline peers merge with dependency edges but not independent or other-owner tasks", () => {
+  const tasks = [
+    { id: 7, pipeline_key: "review", depends_on: [9] }, { id: 2, pipeline_key: "review" },
+    { id: 9, depends_on_json: "[2]" }, { id: 4 },
+    { id: 6, pipeline_key: "review", owner: "sample" }, { id: 3, pipeline_key: "another" },
+  ];
+  assert.deepEqual(groupIds(tasks), [[2, [2, 9, 7]], [3, [3]], [4, [4]], [6, [6]]]);
+  assert.deepEqual(groupIds([{ id: 2, pipeline_key: "review" }, { id: 1, pipeline_key: "review", owner: "main" }]), [[1, [1, 2]]]);
+});

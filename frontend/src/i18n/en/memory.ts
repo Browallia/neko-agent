@@ -271,7 +271,6 @@ export default {
   "调整": "Adjust",
   "没有新信号，已跳过本次夜间整理": "Nightly Dreaming skipped \u00b7 No new signals",
   "归档 {0} 篇": "{0} archived",
-  "执行明细已归档清理，完整结果见上方报告": "Execution details have expired. The full result remains in the report above.",
   "每周深度维护": "Weekly maintenance",
   "今日需要处理": "Needs your attention",
   "昨日推进与沉淀": "Yesterday’s progress and notes",

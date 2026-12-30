@@ -48,6 +48,16 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
   </div>;
 }
 
+function currentRows(groups: BoardGroup<Subtask>[]) {
+  const rows: BoardGroup<Subtask>[][] = [];
+  for (const group of groups) {
+    const last = rows.at(-1);
+    if (group.kind === "single" && last?.length === 1 && last[0].kind === "single") last.push(group);
+    else rows.push([group]);
+  }
+  return rows;
+}
+
 function boardDate(date: Date, today: Date, yesterday: Date) {
   if (!+date) return tr("较早");
   if (date.toDateString() === today.toDateString()) return tr("今天");
@@ -98,7 +108,7 @@ export function SubtaskBoard({ tasks, filter, setFilter, expansion, setExpansion
       {!visible.length && <p>{tasks.length ? tr("没有符合筛选条件的任务") : tr("这里还没有后台任务")}</p>}
       {current.length > 0 && <section className="board-current">
         <h3>{tr("当前任务")}</h3>
-        <div className="board-current-grid">{current.map(renderGroup)}</div>
+        {currentRows(current).map(row => <div className="board-current-row" key={row[0].id}>{row.map(renderGroup)}</div>)}
       </section>}
       {[...dated].sort(([, a], [, b]) => +b.day - +a.day).map(([key, { day, groups }]) =>
         <section key={key}><h3>{boardDate(day, today, yesterday)}</h3>{groups.map(renderGroup)}</section>)}

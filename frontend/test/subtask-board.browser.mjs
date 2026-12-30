@@ -18,6 +18,7 @@ function task(id, message_id, status, title, extra = {}) {
     attempt: 1, tokens: 0, error: null, result: null, ...extra };
 }
 const tasks = [
+  task(384, 803, "running", "核对交付范围"),
   task(380, 800, "done", "整理看板发布清单", { target_provider: "agent-plan", created_at: at(0) }),
   task(381, 801, "running", "核对移动端和桌面端的日夜布局", { depends_on_json: "[380]", dependency_mode: "pipeline" }),
   task(382, 801, "queued", "校验四种视图的文字与布局", { depends_on_json: "[381]" }),
@@ -111,6 +112,11 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       };
       assert.deepEqual(await board.locator(".board-list h3").allTextContents(), ["当前任务", "今天", "昨天"]);
       assert.doesNotMatch(await board.innerText(), /agent-plan|#\d+|代码工作区/);
+      const currentRows = board.locator(".board-current-row");
+      assert.deepEqual(await currentRows.evaluateAll(rows => rows.map(row => [...row.children].map(child => child.dataset.taskId ?? "workflow"))),
+        [["384"], ["workflow"], ["373", "369"]]);
+      assert.deepEqual(await currentRows.last().locator(":scope > .board-row").evaluateAll(rows => rows.map(row => getComputedStyle(row).borderInlineStartWidth)),
+        ["0px", mobile ? "0px" : "1px"]);
       assert.match(await heading(pipeline).innerText(), /1\/4 已完成/);
       assert.equal(await heading(historical).getAttribute("aria-expanded"), "false");
       assert.equal(await heading(historical).locator("strong").innerText(), "只读复审");
@@ -129,7 +135,7 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       assert.equal(await heading(pipeline).getAttribute("aria-expanded"), "false", "remember on drawer reopen");
       await board.getByRole("button", { name: "进行中", exact: true }).click();
       assert.equal(await heading(pipeline).getAttribute("aria-expanded"), "true", "filters initially reveal matches");
-      assert.deepEqual(await visibleIds(board), [381, 382, 383, 373, 369]);
+      assert.deepEqual(await visibleIds(board), [384, 381, 382, 383, 373, 369]);
       assert.equal(await row(pipeline, 381).getAttribute("data-match"), "yes");
       assert.equal(await row(pipeline, 383).getAttribute("data-match"), "yes");
       assert.equal(await row(pipeline, 383).locator(".subtask-state").innerText(), "已暂停");

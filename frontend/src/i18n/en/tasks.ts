@@ -1,6 +1,7 @@
 import type keys from "../zh/tasks.ts";
 
 export default {
+  "阶段进展已清理。": "Milestone history has been cleared.",
   "正在执行命令…": "Running a command\u2026",
   "正在读取文件…": "Reading files\u2026",
   "正在修改文件…": "Editing files\u2026",

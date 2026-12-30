@@ -17,10 +17,14 @@ dialog.subtask-board-drawer > header { background: var(--bg-canvas); border-bott
 .board-list section > :is(.board-row, .board-track) + :is(.board-row, .board-track),
 .board-list section > h3 + :is(.board-row, .board-track) { border-top: 1px solid var(--border-subtle); }
 .board-current { border-bottom: 1px solid var(--border-subtle); padding-bottom: 8px; }
-.board-current-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; }
-.board-current-grid > .board-track { grid-column: 1 / -1; }
-.board-current-grid > .board-row + .board-row:nth-child(even) { border-inline-start: 1px solid var(--border-subtle); padding-inline-start: 14px; }
-.board-current-grid > .board-row:only-child { grid-column: 1 / -1; }
+@media (min-width: 768px) {
+  .board-current-row:has(> .board-row + .board-row) {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px;
+  }
+  .board-current-row > .board-row + .board-row {
+    border-inline-start: 1px solid var(--border-subtle); padding-inline-start: 14px;
+  }
+}
 .board-row[data-match="no"] .subtask-title { color: var(--text-secondary); }
 .board-row[data-task-located] { background: var(--accent-soft); }
 .board-context {
@@ -33,6 +37,4 @@ dialog.subtask-board-drawer > header { background: var(--bg-canvas); border-bott
   dialog.subtask-board-drawer { --board-gutter: 22px; width: 100%; height: var(--sheet-height); }
   dialog.subtask-board-drawer > header .dialog-close { display: inline-flex; }
   .board-filters { gap: 8px; justify-content: space-between; flex-wrap: wrap; }
-  .board-current-grid { grid-template-columns: 1fr; }
-  .board-current-grid > .board-row + .board-row:nth-child(even) { border: 0; padding-inline-start: 0; }
 }

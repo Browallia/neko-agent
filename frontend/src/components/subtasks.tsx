@@ -742,6 +742,7 @@ export function ExecutionDrawer({
   );
 
   // Direct drawer chat state
+  const deliveryModeName = `delivery-mode-${useId()}`;
   const [draft, setDraft] = useState("");
   const [sendMode, setSendMode] = useState<"queue" | "steer">("queue");
   const [sending, setSending] = useState(false);
@@ -1132,8 +1133,8 @@ export function ExecutionDrawer({
         {activity && <p className="execution-activity"><span className="subtask-pulse-dot" aria-hidden="true" />{activity}</p>}
         {isActive && (
           <fieldset className="exec-mode-bar" aria-label={tr("发送时机")}>
-            <label><input type="radio" name="delivery-mode" checked={sendMode === "queue"} onChange={() => setSendMode("queue")} />{tr("等当前步骤结束")}</label>
-            <label><input type="radio" name="delivery-mode" checked={sendMode === "steer"} onChange={() => setSendMode("steer")} />{tr("立刻调整")}</label>
+            <label><input type="radio" name={deliveryModeName} checked={sendMode === "queue"} onChange={() => setSendMode("queue")} />{tr("等当前步骤结束")}</label>
+            <label><input type="radio" name={deliveryModeName} checked={sendMode === "steer"} onChange={() => setSendMode("steer")} />{tr("立刻调整")}</label>
           </fieldset>
         )}
         {sendError && <p className="exec-send-error" role="alert">{sendError}</p>}

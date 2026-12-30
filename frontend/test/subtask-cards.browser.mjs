@@ -15,7 +15,7 @@ const makeTask = (message_id, id, title, status, fields) => ({ id, title, status
   created_at: start, attempt: 1, tokens: 0, target_provider: "codex", target_model: "gpt-5", runner_meta: '{"duration_ms":272000}', ...fields });
 const tasks = [
   makeTask(1, 11, "梳理现网组件与样式", "done", { pipeline_key: "design" }),
-  makeTask(1, 12, "子任务卡片设计调研", "running", { depends_on: [11], pipeline_key: "design", dependency_mode: "pipeline", latest_milestone: stageTitles.at(-1) }),
+  makeTask(1, 12, "子任务卡片设计调研", "running", { pipeline_key: "design", dependency_mode: "pipeline", latest_milestone: stageTitles.at(-1) }),
   makeTask(1, 13, "校验浅色和深色排版", "queued", { depends_on: [12], pipeline_key: "design" }),
   makeTask(1, 14, "同步发布清单", "failed"),
   makeTask(1, 15, "收集使用反馈", "done"),

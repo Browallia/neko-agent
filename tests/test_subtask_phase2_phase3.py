@@ -688,3 +688,44 @@ def test_http_dispatch_key_owns_one_receipt(batch_a_client, monkeypatch):
             assert db.execute("SELECT count(*) FROM messages WHERE context_kind='subtask_receipt'").fetchone()[0] == 2
 
     asyncio.run(check())
+
+
+def test_claude_full_assistant_frames_emit_each_tool_round_milestone(monkeypatch, tmp_path):
+    _init_temp_home(monkeypatch, tmp_path)
+    script = tmp_path / "claude"
+    frames = [{"type": "system", "subtype": "init", "session_id": str(uuid.uuid4())}]
+    for index, text in enumerate(("Inspecting the workspace.", "Checking the test output.", "Comparing the results.")):
+        tool_id = f"tool-{index}"
+        assistant = {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+            {"type": "thinking", "thinking": "not public"}, {"type": "text", "text": text},
+            {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": "git status"}},
+        ]}}
+        result = {"type": "tool_result", "tool_use_id": tool_id, "content": "tool output"}
+        frames.extend([assistant, {
+            "type": "user", "message": {"role": "user", "content": [result]},
+        } if index == 0 else result])
+    frames.extend([
+        {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Final answer."}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "Final answer."},
+    ])
+    script.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\nprint({chr(10).join(map(json.dumps, frames))!r}, flush=True)\n")
+    script.chmod(0o700)
+    monkeypatch.setattr(config, "CLAUDE_BIN", str(script))
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "sk-ant-test")
+    seen = []
+
+    async def on_step(step):
+        if step["kind"] == "milestone":
+            seen.append(step["detail"])
+
+    async def ignore(_):
+        pass
+
+    result = asyncio.run(runners.run_claude(
+        {"id": 1, "title": "Test", "prompt": "Check the workspace", "target_provider": "claude",
+         "target_model": "default", "workdir": str(tmp_path)},
+        [], ignore, asyncio.Event(), on_step=on_step,
+    ))
+    assert result.error is None
+    assert result.text == "Final answer."
+    assert seen == ["Inspecting the workspace.", "Checking the test output.", "Comparing the results."]
