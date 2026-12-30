@@ -133,7 +133,7 @@ def build_shared_rules(*, can_delegate: bool, behavior: str | None = None) -> st
             "Delegate edits/builds via `dispatch_subtask`. Verify repo root and local branch/full SHA before Git writes. "
             "Use `task_kind=code` in the assigned isolated worktree. No uncommitted or dependency patches. "
             "Resume reviews/tasks via `send_subtask_message` or `dispatch_subtask(depends_on=[tid])` (same mode/cwd). "
-            "Find IDs via `list_subtasks`. Inspect `get_subtask_result`. "
+            "No ID? use `list_subtasks` first. Never guess. Inspect `get_subtask_result`. "
             "Authorized chains: `schedule_continuation` (`all_succeeded` if gated)."
         )
     sections.append(BEHAVIOR_HEADING + "\n" + behavior)
