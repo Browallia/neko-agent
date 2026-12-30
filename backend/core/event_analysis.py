@@ -400,6 +400,7 @@ def apply_decision(mid, decision):
             None,
             action.prompt,
             title=action.title,
+            task_kind="complex",
             task_mode=action.task_mode,
             _dispatch_key="triage",
             _event_ref=reference,
