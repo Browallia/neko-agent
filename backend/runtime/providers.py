@@ -440,8 +440,13 @@ async def login(provider: Provider, body: Login, response: Response):
                     env=env,
                     **process_control.subprocess_isolation_kwargs(),
                 )
-            except (OSError, ValueError):
-                raise HTTPException(502, "无法启动登录，请检查 CLI") from None
+            except (OSError, ValueError, copilot_adapter.RuntimeFailure) as exc:
+                detail = (
+                    exc.user_message()
+                    if isinstance(exc, copilot_adapter.CopilotFailure)
+                    else "无法启动登录，请检查 CLI"
+                )
+                raise HTTPException(502, detail) from None
             session = Session(proc, secrets.token_hex(16))
             result = {"pending": True, "command": command}
             if manual:

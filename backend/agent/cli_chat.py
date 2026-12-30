@@ -961,7 +961,7 @@ def stream(
     direct_input = (mcp_turn_ctx or {}).get("turn", {}).get("_non_user_turn") is False
     cold_header = (
         _cold_stats_header(provider, model, turn_mid, paths=allow_native_tools and direct_input)
-        if (use_app_mcp and (is_codex or provider == "claude" or native_prompt is not None) and turn_mid is not None)
+        if (use_app_mcp and (is_codex or provider in ("claude", "copilot") or native_prompt is not None) and turn_mid is not None)
         else ""
     )
     is_idle_paused = None

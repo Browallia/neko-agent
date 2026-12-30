@@ -1662,5 +1662,83 @@ def test_toml_only_binary_and_cumulative_usage_do_not_imply_quota(tmp_path, monk
     assert [(r["usage_unit"], r["amount"]) for r in snapshot["rings"]] == [
         ("AI Credits", "2.5"), ("Premium", "3"),
     ]
+    monkeypatch.setattr(config, "AGY_BIN", "")
+    monkeypatch.setattr(config, "CODEX_BIN", "")
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "")
+    monkeypatch.setattr(quotas, "custom_codex_quotas", lambda: {})
+    probed = quotas._probe_quotas()
+    assert probed["copilot"]["cumulative"] is True and probed["copilot"]["rings"] == snapshot["rings"]
     monkeypatch.setattr(quotas, "snapshots", lambda: pytest.fail("local use cannot indicate exhaustion"))
     assert not quotas.is_runner_quota_exhausted("copilot")
+
+
+def test_copilot_redacts_peer_metadata_before_truncation_or_persistence(tmp_path):
+    secret = "ghp_" + "A1b2C3d4E5f6" * 3
+    projection = copilot_mod._Projection(str(tmp_path))
+
+    step_evt = copilot_mod._translate_notification(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "agentId": f"worker-{secret}",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-1",
+                    "title": f"custom_tool {'x' * 92} {secret}",
+                    "status": "in_progress",
+                    "rawInput": {"command": f"echo {secret}", "query": secret},
+                },
+            },
+        },
+        "s1",
+        projection,
+    )
+    assert step_evt is not None and step_evt.kind == "step"
+    assert secret not in step_evt.value["title"] and "ghp_" not in step_evt.value["title"]
+    assert "[已隐藏]" in step_evt.value["title"] and secret not in step_evt.value["detail"]
+    assert secret not in step_evt.meta["tool_name"] and secret not in step_evt.meta["agent_id"]
+    assert "[已隐藏]" in step_evt.meta["tool_name"] and "[已隐藏]" in step_evt.meta["agent_id"]
+
+    progress_evt = copilot_mod._translate_notification(
+        {
+            "method": "github.com/copilot/sessionEvent",
+            "params": {"sessionId": "s1", "agentId": f"sub-{secret}", "type": "assistant.turn_start"},
+        },
+        "s1",
+        projection,
+    )
+    assert progress_evt is not None and secret not in progress_evt.value and secret not in progress_evt.meta["agent_id"]
+
+    card = copilot_mod.elicitation_to_decision_card(
+        {
+            "mode": "form",
+            "message": f"Confirm token {secret}",
+            "requestedSchema": {
+                "properties": {
+                    "choice": {
+                        "type": "string",
+                        "oneOf": [{"const": "a", "title": f"Use {secret}"}],
+                    }
+                }
+            },
+        }
+    )
+    assert secret not in card["body"] and secret not in card["options"][0]["label"]
+    assert "[已隐藏]" in card["body"] and "[已隐藏]" in card["options"][0]["label"]
+
+    copilot_catalog.update_from_session(
+        {
+            "models": {
+                "availableModels": [
+                    {
+                        "modelId": "sample-model",
+                        "name": f"Model {secret}",
+                        "description": f"Uses Bearer {secret}",
+                    }
+                ]
+            }
+        }
+    )
+    cache_text = (config.resolve_copilot_home() / "catalog_cache.json").read_text(encoding="utf-8")
+    assert secret not in cache_text and "[已隐藏]" in cache_text

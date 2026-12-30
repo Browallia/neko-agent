@@ -53,7 +53,7 @@ from backend.runtime.adapters.process import (
     subtask_env,
     wait_or_cancel,
 )
-from backend.runtime.step_summary import summarize_step
+from backend.runtime.step_summary import redact_sensitive, summarize_step
 from backend.safety import policy
 from backend.version import VERSION
 
@@ -251,7 +251,7 @@ def parse_usage(raw: Any) -> dict[str, Any]:
 
 def elicitation_to_decision_card(params: dict[str, Any]) -> dict[str, Any]:
     """Map an ACP `elicitation/create` (`mode: "form"`) request into a Neko `present_options` card."""
-    message = _text(params.get("message")) or "请确认以下选项以继续："
+    message = redact_sensitive(_text(params.get("message"))) or "请确认以下选项以继续："
     schema = _record(params.get("requestedSchema"))
     props = _record(schema.get("properties"))
     questions: list[dict[str, Any]] = []
@@ -267,7 +267,7 @@ def elicitation_to_decision_card(params: dict[str, Any]) -> dict[str, Any]:
                 options.append(
                     {
                         "id": str(val),
-                        "label": label,
+                        "label": redact_sensitive(label),
                         "value": str(val),
                         "recommended": (default_val == val) if default_val is not None else idx == 0,
                     }
@@ -281,7 +281,7 @@ def elicitation_to_decision_card(params: dict[str, Any]) -> dict[str, Any]:
 
     for field_name, raw_spec in props.items():
         spec = _record(raw_spec)
-        q_title = _text(spec.get("title")) or _text(spec.get("description")) or field_name
+        q_title = redact_sensitive(_text(spec.get("title")) or _text(spec.get("description")) or field_name)
         choices = _schema_choices(spec)
         questions.append(
             {
@@ -289,7 +289,7 @@ def elicitation_to_decision_card(params: dict[str, Any]) -> dict[str, Any]:
                 "title": q_title,
                 "type": str(spec.get("type") or "string"),
                 "default": spec.get("default"),
-                "options": [{"id": str(v), "label": lbl} for v, lbl in choices[:6]],
+                "options": [{"id": str(v), "label": redact_sensitive(lbl)} for v, lbl in choices[:6]],
             }
         )
     return {
@@ -633,27 +633,34 @@ class _Projection:
         title: str,
         *,
         status: str,
-        detail: str = "",
+        detail: dict[str, Any] | str = "",
         agent_id: str = "",
     ) -> RuntimeEvent:
         tid = str(tool_id or "copilot-tool")
-        if title:
-            self._tool_titles[tid] = title
-        resolved_title = self._tool_titles.get(tid) or title or "工具调用"
+        safe_title = redact_sensitive(title, self.workdir) if title else ""
+        if safe_title:
+            self._tool_titles[tid] = safe_title
+        resolved_title = self._tool_titles.get(tid) or safe_title or "工具调用"
+        safe_agent_id = redact_sensitive(agent_id, self.workdir) if agent_id else ""
         kind = _classify_tool_kind(resolved_title)
         payload: dict[str, Any] = {
             "id": tid,
             "name": resolved_title,
             "title": resolved_title,
         }
-        if detail:
-            payload["input"] = detail
-        if agent_id:
-            payload["subagent_id"] = agent_id
+        if isinstance(detail, dict) and detail:
+            payload["input"] = {
+                k: redact_sensitive(v, self.workdir) if isinstance(v, str) else v
+                for k, v in detail.items()
+            }
+        elif isinstance(detail, str) and detail:
+            payload["input"] = redact_sensitive(detail, self.workdir)
+        if safe_agent_id:
+            payload["subagent_id"] = safe_agent_id
         step = summarize_step(kind, payload, workdir=self.workdir, status=status)
         meta: dict[str, Any] = {"tool_name": resolved_title}
-        if agent_id:
-            meta["agent_id"] = agent_id
+        if safe_agent_id:
+            meta["agent_id"] = safe_agent_id
         if resolved_title.startswith(f"{app_mcp.APP_MCP_NAME}"):
             meta["mcp_server"] = app_mcp.APP_MCP_NAME
         return RuntimeEvent("step", step, meta)
@@ -1459,7 +1466,7 @@ def _translate_notification(
 
     # Copilot-specific lifecycle events (`assistant.turn_start`, `assistant.idle`, `session.idle`)
     if method == "github.com/copilot/sessionEvent":
-        agent_id = _text(params.get("agentId"))
+        agent_id = redact_sensitive(_text(params.get("agentId")), projection.workdir)
         ev_type = _text(params.get("type")) or _text(_record(params.get("event")).get("type"))
         if agent_id:
             if ev_type == "assistant.turn_start":
@@ -1479,7 +1486,7 @@ def _translate_notification(
     if method != "session/update":
         return None
 
-    agent_id = _text(params.get("agentId"))
+    agent_id = redact_sensitive(_text(params.get("agentId")), projection.workdir)
     update = _record(params.get("update"))
     kind = update.get("sessionUpdate")
 
@@ -1508,11 +1515,8 @@ def _translate_notification(
             if state == "failed"
             else "running"
         )
-        detail = (
-            json.dumps(update.get("rawInput") or {}, ensure_ascii=False)
-            if kind == "tool_call"
-            else ""
-        )
+        raw_input = update.get("rawInput") if kind == "tool_call" else None
+        detail: dict[str, Any] | str = raw_input if isinstance(raw_input, dict) else ""
         return projection.tool(
             update.get("toolCallId"),
             _text(update.get("title")),
@@ -1867,7 +1871,8 @@ async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # n
                     },
                 )
                 _validate_initialize(init)
-                version = _text(_record(init.get("agentInfo")).get("version"))
+                raw_version = _text(_record(init.get("agentInfo")).get("version"))
+                version = " ".join(redact_sensitive(raw_version).split())[:40] if raw_version else ""
                 res = await rpc.request("session/new", {"cwd": cwd, "mcpServers": []})
                 sid = _new_session_id(res)
                 with suppress(JsonRpcError):

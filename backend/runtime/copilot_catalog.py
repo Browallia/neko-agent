@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.core import config, fs_security
+from backend.safety.secret_detector import redact_secrets
 
 DEFAULT_MODELS: tuple[str, ...] = (
     "auto",
@@ -127,15 +128,17 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
             models_out.append(mid)
             entry_meta: dict[str, Any] = {}
             if isinstance(item.get("name"), str):
-                entry_meta["name"] = item["name"]
+                entry_meta["name"] = redact_secrets(item["name"], "[已隐藏]")
             if isinstance(item.get("description"), str):
-                entry_meta["description"] = item["description"]
+                entry_meta["description"] = redact_secrets(item["description"], "[已隐藏]")
             raw_meta = item.get("_meta")
             if isinstance(raw_meta, dict):
                 if isinstance(raw_meta.get("copilotUsage"), str):
-                    entry_meta["usage"] = raw_meta["copilotUsage"]
+                    entry_meta["usage"] = redact_secrets(raw_meta["copilotUsage"], "[已隐藏]")
                 if isinstance(raw_meta.get("copilotPriceCategory"), str):
-                    entry_meta["price_category"] = raw_meta["copilotPriceCategory"]
+                    entry_meta["price_category"] = redact_secrets(
+                        raw_meta["copilotPriceCategory"], "[已隐藏]"
+                    )
             if (vision := _vision_flag(item)) is not None:
                 entry_meta["supports_vision"] = vision
             meta_out[mid] = entry_meta
