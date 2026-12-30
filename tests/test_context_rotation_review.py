@@ -12,7 +12,7 @@ from backend.runtime.adapters import RuntimeEvent, dsh_acp
 
 
 @pytest.fixture
-def agent_home(monkeypatch, tmp_path):
+def agent_home(monkeypatch, tmp_path, init_test_db):
     root = tmp_path / "agent"
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
@@ -20,7 +20,7 @@ def agent_home(monkeypatch, tmp_path):
     monkeypatch.setattr(preferences, "read", lambda: "")
     monkeypatch.setenv("NEKO_CONTEXT_V2", "1")
     monkeypatch.setenv("NEKO_ASYNC_PRECOMPUTE", "1")
-    storage.init()
+    init_test_db()
     return root
 
 

@@ -18,12 +18,12 @@ CARD_ARGS = {"body": "请选择下一步。", "question": "接下来做什么？
 
 
 @pytest.fixture
-def home(monkeypatch, tmp_path):
+def home(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.delenv("NEKO_CONTEXT_V2", raising=False)
-    storage.init()
+    init_test_db()
     return tmp_path
 
 

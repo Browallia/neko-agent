@@ -43,11 +43,11 @@ PACKAGE = TEST_BUILTINS / NOTIFIER
 
 
 @pytest.fixture
-def root(monkeypatch, tmp_path):
+def root(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         db.execute("UPDATE schedules SET enabled=0")
         storage.write_settings(db, {"delivery_quiet_enabled": "false"})
@@ -2012,8 +2012,9 @@ def test_local_registry_rejects_unsafe_download_path(root, install_index, url):
     [
         (b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x00\x07", zlib.error),
         (b"not gzip", gzip.BadGzipFile),
-        (gzip.compress(b"test archive")[:-1], EOFError),
+        (gzip.compress(b"test archive", mtime=0)[:-1], EOFError),
     ],
+    ids=["invalid-deflate", "not-gzip", "truncated"],
 )
 def test_plugin_install_rejects_invalid_gzip(install_index, content, cause):
     index, install = install_index

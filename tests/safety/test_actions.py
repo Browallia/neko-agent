@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 from backend.core import storage
 from backend.safety.broker import ApprovalBroker
 from backend.safety.policy import (
@@ -214,6 +216,7 @@ def test_light_confirmation_roundtrip(memory_trust_home):
             assert evaluate(i + 1).level == "L1"
 
 
+@pytest.mark.real_storage_init
 def test_legacy_levels_migration_keeps_tokens(memory_trust_home):
     broker = ApprovalBroker()
     decision = get_policy_engine().evaluate(

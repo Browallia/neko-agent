@@ -18,11 +18,11 @@ def anyio_backend():
 
 
 @pytest.fixture
-def source(tmp_path, monkeypatch):
+def source(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     permissions = {"attention:publish", "continuation:signal"}
     gen = SimpleNamespace(current=lambda: True, permissions=permissions, loading=False)
     instance = SimpleNamespace(ctx=SimpleNamespace())

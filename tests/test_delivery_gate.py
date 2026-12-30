@@ -16,10 +16,10 @@ from backend.plugins.sdk import DeliveryResult, NotificationMessage
 
 
 @pytest.fixture
-def db_root(monkeypatch, tmp_path):
+def db_root(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     monkeypatch.setattr(gate, "local_now", lambda: at(12))
     return tmp_path
 
@@ -673,6 +673,7 @@ def test_failed_attempt_stales_on_retry_cancel_and_cascade(db_root):
         assert not gate._stale(db, "subtask", tid, event_type="subtask.failed", subject_attempt=2)
 
 
+@pytest.mark.real_storage_init
 def test_deferred_migration_preserves_existing_queue_and_can_repeat(db_root):
     gate.admit(candidate(), now=at(2))
     with storage.database() as db:
@@ -688,6 +689,7 @@ def test_deferred_migration_preserves_existing_queue_and_can_repeat(db_root):
         assert section["overnight"]["items"][0]["title"] == "标题 1"
 
 
+@pytest.mark.real_storage_init
 def test_daily_push_defaults_and_explicit_overrides(db_root):
     settings = storage.get_settings()
     assert gate.daily_limit(settings) == 30

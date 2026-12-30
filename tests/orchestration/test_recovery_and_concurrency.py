@@ -438,6 +438,7 @@ def test_p1_04_legacy_dirty_json_and_missing_snapshot(harness):
     assert harness.callbacks(tid)[0]["decision"] == "corrupt"
 
 
+@pytest.mark.real_storage_init
 @P1
 @pytest.mark.parametrize("terminal_child", [False, True])
 def test_p1_04_upgrade_migration_recovers_legacy_deferred_upstream(harness, terminal_child):

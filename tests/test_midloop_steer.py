@@ -31,7 +31,7 @@ PNG = b"\x89PNG\r\n\x1a\nsample"
 
 
 @pytest.fixture
-def home(tmp_path, monkeypatch):
+def home(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -46,7 +46,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(organizer, "submit", lambda _: None)
     monkeypatch.setattr(web.app.state, "chat_scheduler", None, raising=False)
     monkeypatch.setattr(web.app.state, "chat_execution", None, raising=False)
-    storage.init()
+    init_test_db()
 
 
 def client():

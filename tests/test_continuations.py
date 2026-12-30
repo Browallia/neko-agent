@@ -26,7 +26,7 @@ from backend.runtime.adapters.process import get_current_cancel_token
 
 
 @pytest.fixture
-def source(monkeypatch, tmp_path):
+def source(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -40,7 +40,7 @@ def source(monkeypatch, tmp_path):
         subtasks.semantic_router, "classify_subtask_completion", lambda _: None
     )
     monkeypatch.setattr(subtask_review, "submit", lambda *_, **__: None)
-    storage.init()
+    init_test_db()
     return new_source()
 
 
@@ -1290,6 +1290,7 @@ def test_plan_created_during_review_blocks_the_final_write(source, monkeypatch):
     assert callbacks(tid)[0]["decision"] is None
 
 
+@pytest.mark.real_storage_init
 def test_migration_adds_plans_to_existing_database(source):
     tid = task(source, status="done")
     with storage.database() as db:
@@ -1302,6 +1303,7 @@ def test_migration_adds_plans_to_existing_database(source):
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+@pytest.mark.real_storage_init
 def test_migration_backfills_existing_branch_lineage_idempotently(source):
     tid = task(source, status="done")
     parent = schedule(source, tid)

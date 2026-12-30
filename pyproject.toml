@@ -3,10 +3,15 @@ name = "neko-agent"
 version = "1.8.5"
 requires-python = ">=3.11"
 
+[dependency-groups]
+dev = ["pytest", "pytest-xdist>=3.8", "ruff"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
+    "slow: long-running subprocess or update/restart integration tests",
+    "real_storage_init: run production storage.init even in fixtures that normally clone a clean database",
     "orchestration_p0: release gate for orchestration delivery contracts",
     "orchestration_p1: orchestration stability and recovery contracts",
     "orchestration_p2: orchestration trajectory contracts",

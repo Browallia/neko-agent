@@ -10,14 +10,14 @@ from backend.runtime import continuations, runners, subtask_review, subtasks
 
 
 @pytest.fixture
-def source(monkeypatch, tmp_path):
+def source(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.setattr(subtask_review, "submit", lambda *_, **__: None)
     monkeypatch.setattr(subtasks.semantic_router, "classify_subtask_completion", lambda _: None)
     monkeypatch.setattr("backend.knowledge.organizer.submit_subtask_wiki", lambda _: None)
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         return db.execute(
             """INSERT INTO messages(domain,content,reply,created_at,archived)

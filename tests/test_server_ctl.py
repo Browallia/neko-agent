@@ -494,6 +494,7 @@ def test_idle_control_connection_does_not_block_other_clients(backend):
         assert json.loads(idle.recv(4096)) == {"error": "unknown control action"}
 
 
+@pytest.mark.slow
 def test_busy_restart_records_deferral_and_returns_failure(backend):
     old = backend.start([sys.executable, "-c", """
 from backend.ops.server_runner import main
@@ -547,6 +548,7 @@ def test_expired_drain_wakes_chat_and_allows_admission(monkeypatch):
     asyncio.run(check())
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("end", ["cancel", "crash", "chat"])
 def test_restart_api_cancels_or_recovers_from_helper_crash(backend, end):
     backend.start([sys.executable, "-c", """
@@ -656,6 +658,7 @@ def test_restart_build_drift_and_status_are_broadcast(monkeypatch, tmp_path):
     asyncio.run(check())
 
 
+@pytest.mark.slow
 def test_force_kill_replaces_a_server_that_ignores_sigterm(backend):
     pidfd = server_ctl.open_pidfd(os.getpid())
     if pidfd is not None:
@@ -695,6 +698,7 @@ def test_force_kill_without_pidfd_never_requests_stop(tmp_path, monkeypatch):
         server_ctl.run_restart(None, tmp_path, record, {}, options, ("standalone", []))
 
 
+@pytest.mark.slow
 def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     old = backend.start([sys.executable, "-c", SUBTASK_RUNNER])
     response = backend.http.post(
@@ -773,6 +777,7 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
         assert variables["PERSONAL_AGENT_TOKEN"] == TOKEN
 
 
+@pytest.mark.slow
 def test_hook_runs_detached_and_can_replace_server(backend):
     hook = backend.cwd / "hook with spaces.py"
     hook.write_text("""
@@ -824,6 +829,7 @@ def test_hook_failure_records_exit_and_leaves_old_server(backend):
     assert backend.health()["pid"] == old["pid"]
 
 
+@pytest.mark.slow
 def test_failed_replacement_preserves_log_and_can_roll_back(backend):
     config = backend.home / "server.env"
     content = 'NEKO_TEST_CONFIG="test from server.env"\n'

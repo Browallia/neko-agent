@@ -16,6 +16,7 @@ from backend.knowledge import (
 from backend.runtime import aux_llm, subtasks
 
 
+@pytest.mark.real_storage_init
 def test_wiki_schema_migrates_existing_rows(env_home):  # noqa: F811
     db_path = env_home / "agent.sqlite3"
     with sqlite3.connect(db_path) as db:
@@ -852,6 +853,7 @@ def test_ack_conflict_is_guarded_idempotent_and_preserves_lock(client, lock):  #
         assert not any(x["code"] == "conflict" for x in client.get("/api/wiki/lint").json()["issues"])
 
 
+@pytest.mark.real_storage_init
 def test_guardian_rule_only_ack_and_english(client):  # noqa: F811
     from backend.knowledge.guardian import evaluate_guardian
 

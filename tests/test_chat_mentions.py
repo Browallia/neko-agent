@@ -2,6 +2,8 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from backend import app as web
 from backend.agent import decisions
 from backend.api.chat import ChatExecution
@@ -269,6 +271,7 @@ def test_disabled_plugin_skill_is_not_suggested_or_accepted(
     asyncio.run(check())
 
 
+@pytest.mark.real_storage_init
 def test_database_migration_preserves_old_turns(batch_a_home):
     with storage.database() as db:
         mid = message(db, "老消息")

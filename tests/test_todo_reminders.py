@@ -23,8 +23,8 @@ def database_root(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def client(database_root):
-    storage.init()
+def client(database_root, init_test_db):
+    init_test_db()
     app = FastAPI()
     app.include_router(tasks.router)
     return TestClient(app)

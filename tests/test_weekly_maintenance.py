@@ -104,6 +104,7 @@ def test_prune_only_old_terminal_details(memory_trust_home):
         assert db.execute("SELECT content FROM messages").fetchone()[0] == "hello"
 
 
+@pytest.mark.real_storage_init
 def test_sunday_has_four_silent_stages_and_reclaims_legacy_database(
     memory_trust_home, monkeypatch
 ):

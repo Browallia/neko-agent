@@ -123,6 +123,9 @@ For a change that needs approval, link a short Design Issue that explains who ow
 
 ### Required Local Checks Before Opening a PR
 
+Install backend development dependencies in your virtual environment with
+`python -m pip install -r requirements.txt --group dev` (pip 25.1 or newer).
+
 ```bash
 # Backend lint and guardrail checks
 .venv/bin/ruff check backend neko_plugin_sdk tests scripts
@@ -130,11 +133,23 @@ For a change that needs approval, link a short Design Issue that explains who ow
 
 # Backend targeted tests (during iteration) and full suite (before PR)
 .venv/bin/python -m pytest -q tests/<target_test>.py
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -n auto -m "not slow"
+.venv/bin/python -m pytest -n auto
 
 # Frontend checks, type check, unit tests, and production build
 (cd frontend && npm ci && node scripts/check-plugin-ids.mjs && npx tsc --noEmit && npm test && npx vitest run && npm run build)
 ```
+
+`not slow` is an iteration shortcut only; CI and pre-PR checks include the slow
+integration tests. Point `PERSONAL_AGENT_HOME` at a fresh temporary directory
+for these runs, as CI does. On CPU-quota-limited runners, use `-n <workers>` or set
+`PYTEST_XDIST_AUTO_NUM_WORKERS` if auto-detection overestimates available CPUs.
+On Windows, use `.venv\Scripts\python.exe` instead of `.venv/bin/python`.
+
+Fixtures that only need a clean current-schema database can opt in to
+`init_test_db`. Tests of migrations, repairs, or permissions should call
+`storage.init()` directly; if they share an opt-in fixture, mark them
+`@pytest.mark.real_storage_init` so that fixture also runs the real initializer.
 
 For changes affecting browser interaction, file uploads, layout, or themes, also run `(cd frontend && npm run test:browser)`.
 

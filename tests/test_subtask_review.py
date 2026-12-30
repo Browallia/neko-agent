@@ -18,13 +18,13 @@ ARCHIVED_BODY = "缓存隔离验证通过，分页顺序正确。\n" * 110
 
 
 @pytest.fixture
-def task(monkeypatch, tmp_path):
+def task(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.setattr("backend.knowledge.organizer.submit", lambda _: None)
     monkeypatch.setattr("backend.knowledge.organizer.submit_subtask_wiki", lambda _: None)
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         parent = db.execute(
             """INSERT INTO messages(domain,content,reply,created_at,archived)

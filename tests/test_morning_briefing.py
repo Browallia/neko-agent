@@ -464,6 +464,7 @@ def test_briefing_proposals_reconcile_with_dreaming_after_resolution_and_expiry(
     }
 
 
+@pytest.mark.real_storage_init
 def test_morning_feed_migrates_existing_schedule_without_replaying_done_run(env_home):  # noqa: F811
     before = routines.create(routines.Schedule(kind="morning", at="08:30"))
     after = routines.create(routines.Schedule(kind="morning", at="09:00"))

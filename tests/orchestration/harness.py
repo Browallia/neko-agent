@@ -130,7 +130,7 @@ class InvariantChecker:
 
 
 class OrchestrationHarness:
-    def __init__(self, tmp_path, monkeypatch):
+    def __init__(self, tmp_path, monkeypatch, init_test_db):
         self.root = tmp_path
         self.patch = monkeypatch
         for module in (config, storage):
@@ -168,7 +168,7 @@ class OrchestrationHarness:
             self.adapters[provider] = adapter
         self.main = FakeMainAgent()
         monkeypatch.setattr(web.agent, "run_turn", self.main.run_turn)
-        storage.init()
+        init_test_db()
         self.source = self.new_source()
         self.check = InvariantChecker(self)
 
@@ -303,8 +303,8 @@ class OrchestrationHarness:
 
 
 @pytest.fixture
-def harness(tmp_path, monkeypatch):
-    instance = OrchestrationHarness(tmp_path, monkeypatch)
+def harness(tmp_path, monkeypatch, init_test_db):
+    instance = OrchestrationHarness(tmp_path, monkeypatch, init_test_db)
     try:
         yield instance
         from backend.safety.policy import get_safety_context

@@ -10,11 +10,11 @@ from backend.runtime import aux_llm, closeout, subtask_review, subtasks
 
 
 @pytest.fixture
-def task_env(monkeypatch, tmp_path):
+def task_env(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         mid = db.execute(
             """INSERT INTO messages(domain,content,reply,created_at,archived)

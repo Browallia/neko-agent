@@ -184,6 +184,7 @@ def test_device_only_receives_human_view_without_writes(batch_a_client, monkeypa
     asyncio.run(check())
 
 
+@pytest.mark.slow
 def test_server_ctl_offline_exit_codes(batch_a_home):
     env = {
         **os.environ,

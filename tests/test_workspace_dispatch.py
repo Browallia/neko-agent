@@ -33,12 +33,12 @@ def git(path, *args):
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch):
+def project(tmp_path, monkeypatch, init_test_db):
     root = tmp_path.resolve() / "agent"
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
     monkeypatch.setattr(storage, "MEM", root / "memory")
-    storage.init()
+    init_test_db()
     monkeypatch.setattr(
         subtasks, "resolve_route", lambda *a, **kw: ("codex", "default", None)
     )

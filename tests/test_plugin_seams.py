@@ -22,7 +22,7 @@ SECRET = "sk-" + "test1234" * 3
 
 
 @pytest.fixture
-def root(monkeypatch, tmp_path):
+def root(monkeypatch, tmp_path, init_test_db):
     data = tmp_path / "data"
     data.mkdir()
     for obj in (storage, config):
@@ -31,7 +31,7 @@ def root(monkeypatch, tmp_path):
     monkeypatch.setitem(web.app.state._state, "auth_token", None)
     monkeypatch.setattr(web, "_SYNCED_TOKEN", "")
     monkeypatch.setattr(web, "TOKEN", "local-test")
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         db.execute("UPDATE schedules SET enabled=0")
     return data
@@ -654,6 +654,7 @@ def test_review_hardening_guards(sample, root, monkeypatch):
         )
         assert accepted.is_success, accepted.text
 
+@pytest.mark.real_storage_init
 def test_attention_fts_rebuild_and_upgrade_keep_user_quotes_and_legacy_reply(root):
     raw = '<plugin_attention plugin="demo">quotedpayload</plugin_attention>'
     with storage.database() as db:

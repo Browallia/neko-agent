@@ -57,6 +57,7 @@ def assert_no_chat():
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 
+@pytest.mark.real_storage_init
 @pytest.mark.parametrize("previous_schema", [2, 3])
 def test_upgrade_preserves_every_column_index_and_both_directions_of_foreign_keys(previous_schema):
     with storage.database() as db:
@@ -117,6 +118,7 @@ def test_idle_pump_is_read_only_and_dispatch_checks_arguments():
     assert owned_tasks._claim("example-notebook")[0]["owner"] == other
 
 
+@pytest.mark.real_storage_init
 def test_response_retention_does_not_enable_replay():
     task = dispatch("dispatch")
     args = {"subtask_id": task}
@@ -345,6 +347,7 @@ def test_context_missing_snapshot_and_mutual_authorization():
     assert not outbox()
 
 
+@pytest.mark.real_storage_init
 def test_wait_combines_concurrent_results_once_and_survives_restart():
     a, b = dispatch("第一项"), dispatch("第二项")
     assert wait_for(b, a, a) == wait_for(b, a, a)
@@ -382,6 +385,7 @@ def test_rollback_if_outbox_write_fails():
     assert_no_chat()
 
 
+@pytest.mark.real_storage_init
 def test_expired_lease_replay_ack_fencing_and_archival():
     tid = dispatch("重投")
     subtasks.claim()

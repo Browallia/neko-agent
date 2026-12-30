@@ -40,6 +40,7 @@ def test_locale_settings_persist_independently(batch_a_client):
     asyncio.run(check())
 
 
+@pytest.mark.real_storage_init
 def test_fresh_database_uses_chinese_defaults(batch_a_home):
     storage.init()
     with storage.database() as db:
@@ -161,6 +162,7 @@ def test_inline_subtask_receipt_becomes_real_context_on_delivery(
         )
 
 
+@pytest.mark.real_storage_init
 def test_legacy_context_backfill_and_locale_defaults(batch_a_home):
     old_turns = [
         ("取消的旧请求", "已取消发送。", 0, "done"),

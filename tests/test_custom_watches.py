@@ -14,10 +14,10 @@ from backend.runtime import aux_llm, budget_guard, web_tools
 
 
 @pytest.fixture
-def db_root(monkeypatch, tmp_path):
+def db_root(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     monkeypatch.setattr(
         watches, "now_local", lambda: datetime(2026, 1, 2, 12, tzinfo=UTC)
     )
@@ -47,6 +47,7 @@ def state(sid):
     return next(job["watch"] for job in routines.schedules() if job["id"] == sid)
 
 
+@pytest.mark.real_storage_init
 def test_upgrade_keeps_system_unique_and_legacy_data(monkeypatch, tmp_path):
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -729,6 +730,7 @@ def test_approved_probe_runs_fixed_argv_without_shell(db_root, monkeypatch):
     assert last(sid)["tokens_used"] == 0
 
 
+@pytest.mark.real_storage_init
 def test_daily_watch_limit_is_creation_only(db_root):
     assert state(create())["max_llm_runs_per_day"] == 18
     sid = create(max_llm_runs_per_day=6)

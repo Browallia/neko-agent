@@ -20,7 +20,7 @@ SSE = {"Accept": "text/event-stream"}
 
 
 @pytest.fixture
-def agent_home(monkeypatch, tmp_path):
+def agent_home(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -31,7 +31,7 @@ def agent_home(monkeypatch, tmp_path):
     monkeypatch.setattr(organizer, "submit", lambda turn: None)
     monkeypatch.setattr(web.app.state, "chat_scheduler", None, raising=False)
     monkeypatch.setattr(web.app.state, "chat_execution", None, raising=False)
-    storage.init()
+    init_test_db()
 
 
 def _client():
@@ -733,6 +733,7 @@ def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monke
     asyncio.run(verify())
 
 
+@pytest.mark.real_storage_init
 def test_memory_search_backfills_legacy_rows_and_updates_reply(agent_home):
     import sqlite3
 
@@ -1713,6 +1714,7 @@ def test_multipart_turn_stream_history_download_and_interrupted_followup(agent_h
     assert observed == [[("image/png", PNG), ("image/jpeg", JPEG)]] * 2
 
 
+@pytest.mark.real_storage_init
 @pytest.mark.parametrize("has_file_path", [False, True])
 def test_legacy_attachments_migrate_in_place(agent_home, has_file_path):
     with storage.database() as db:

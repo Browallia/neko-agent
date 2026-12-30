@@ -25,11 +25,11 @@ from backend.runtime.web_tools import WEB_TOOLS, WebTools
 
 
 @pytest.fixture
-def settings_db(monkeypatch, tmp_path):
+def settings_db(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     return tmp_path
 
 

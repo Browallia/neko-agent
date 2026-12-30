@@ -16,7 +16,7 @@ from backend.runtime.adapters.base import RuntimeEvent, RuntimeTurn
 
 
 @pytest.fixture
-def home(monkeypatch, tmp_path):
+def home(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -24,7 +24,7 @@ def home(monkeypatch, tmp_path):
     monkeypatch.delenv("CODEX_CODE_AUTO_COMPACT_WINDOW", raising=False)
     monkeypatch.delenv("NEKO_CONTEXT_V2", raising=False)
     monkeypatch.delenv("NEKO_ASYNC_PRECOMPUTE", raising=False)
-    storage.init()
+    init_test_db()
     yield tmp_path
 
 

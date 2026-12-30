@@ -258,6 +258,7 @@ def test_routing_tool_and_dreaming_merge_preserve_source(
         dreaming.resolve(changes[-1]["id"], dreaming.Resolve(action="accept"))
 
 
+@pytest.mark.real_storage_init
 def test_existing_confirmation_table_migrates_without_losing_source(memory_trust_home):
     mid = _message("既有原话")
     with storage.database() as db:

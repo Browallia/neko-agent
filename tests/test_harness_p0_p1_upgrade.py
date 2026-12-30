@@ -222,13 +222,13 @@ def test_resolve_main_effort_prefers_explicit_setting_and_aligns(monkeypatch):
 
 
 @pytest.fixture()
-def isolated_env(monkeypatch, tmp_path):
+def isolated_env(monkeypatch, tmp_path, init_test_db):
     root = tmp_path / "pa_p0p1"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
     monkeypatch.setattr(storage, "MEM", root / "memory")
-    storage.init()
+    init_test_db()
     return root
 
 

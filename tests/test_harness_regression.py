@@ -37,13 +37,13 @@ from backend.runtime.web_routing import prepare_turn
 
 
 @pytest.fixture()
-def isolated_env(monkeypatch, tmp_path):
+def isolated_env(monkeypatch, tmp_path, init_test_db):
     root = tmp_path / "pa_harness"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
     monkeypatch.setattr(storage, "MEM", root / "memory")
-    storage.init()
+    init_test_db()
     return root
 
 

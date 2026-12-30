@@ -625,6 +625,7 @@ def test_proposal_feedback_api_and_prompt_isolation(batch_a_home, monkeypatch):
     assert dreaming.meta()["pending_proposals"] == []
 
 
+@pytest.mark.real_storage_init
 def test_legacy_feedback_is_preserved_but_not_a_signal(batch_a_home):
     with storage.database() as db:
         before = dreaming_schedule.watermarks(db, [])

@@ -34,6 +34,7 @@ def add_subtask(db, now, source, anchor, callback, result):
     ).lastrowid
 
 
+@pytest.mark.real_storage_init
 def test_topic_migration_is_idempotent_and_filters_callback(env_home):  # noqa: F811
     now = datetime.now().astimezone()
     with storage.database() as db:

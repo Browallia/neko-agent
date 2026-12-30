@@ -22,14 +22,14 @@ from scripts.build_release import RELEASE_PATHS
 
 
 @pytest.fixture
-def root(tmp_path, monkeypatch):
+def root(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.setattr(manager, "BUILTINS", tmp_path / "builtins")
     monkeypatch.delenv("NEKO_STRICT_PLUGIN_SDK", raising=False)
     monkeypatch.delenv("NEKO_PLUGIN_ALLOW_ENV_PROXY", raising=False)
-    storage.init()
+    init_test_db()
     return tmp_path
 
 

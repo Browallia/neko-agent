@@ -35,7 +35,7 @@ from backend.runtime.adapters.process import managed_process, run_async_stream
 
 
 @pytest.fixture
-def env_home(monkeypatch, tmp_path):
+def env_home(monkeypatch, tmp_path, init_test_db):
     root = tmp_path / "pa_home"
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
@@ -45,7 +45,7 @@ def env_home(monkeypatch, tmp_path):
     monkeypatch.setattr(web, "LAN", None)
     monkeypatch.setattr(preferences, "read", lambda: "")
     monkeypatch.setattr(organizer, "submit", lambda turn: None)
-    storage.init()
+    init_test_db()
     return root
 
 
@@ -761,6 +761,7 @@ def test_dreaming_queues_space_for_morning_and_accepts(client, env_home, monkeyp
         )
 
 
+@pytest.mark.real_storage_init
 def test_weighted_wiki_fts_rebuild_and_graph_expansion(env_home, client):
     from backend.knowledge import wiki
 

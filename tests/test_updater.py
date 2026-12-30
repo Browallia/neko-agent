@@ -922,6 +922,7 @@ def test_in_place_recovery_preserves_changed_registration(tmp_path, monkeypatch,
     assert updater.active_server(path) == replacement
 
 
+@pytest.mark.slow
 @posix_cutover
 @pytest.mark.parametrize(("deployment", "mode", "failure"), [
     ("slot", "standalone", None), ("slot", "standalone", "candidate"),

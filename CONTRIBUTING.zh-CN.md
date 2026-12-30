@@ -123,6 +123,9 @@ Neko 主仓库定位为**轻量、单栈的通用个人助手**。请把特定�
 
 ### 提 PR 前必跑的本地验证命令
 
+在虚拟环境中运行 `python -m pip install -r requirements.txt --group dev`
+安装后端开发依赖（需要 pip 25.1 或更新版本）。
+
 ```bash
 # 后端代码检查与边界校验
 .venv/bin/ruff check backend neko_plugin_sdk tests scripts
@@ -130,11 +133,22 @@ Neko 主仓库定位为**轻量、单栈的通用个人助手**。请把特定�
 
 # 后端定向测试（迭代期）与全量测试（提 PR 前）
 .venv/bin/python -m pytest -q tests/<target_test>.py
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -n auto -m "not slow"
+.venv/bin/python -m pytest -n auto
 
 # 前端边界校验、类型检查、单元测试与生产构建
 (cd frontend && npm ci && node scripts/check-plugin-ids.mjs && npx tsc --noEmit && npm test && npx vitest run && npm run build)
 ```
+
+`not slow` 仅用于日常迭代；CI 和提 PR 前的全量检查仍包含慢速集成测试。
+和 CI 一样，运行测试时请将 `PERSONAL_AGENT_HOME` 指向新建的临时目录。
+若容器有 CPU 配额且自动检测高估了可用核心数，可使用 `-n <workers>` 或设置
+`PYTEST_XDIST_AUTO_NUM_WORKERS`。Windows 上使用 `.venv\Scripts\python.exe`
+代替 `.venv/bin/python`。
+
+只需要当前 schema 干净数据库的夹具可使用 `init_test_db`。测试迁移、修复或权限时，
+请直接调用 `storage.init()`；如果共用了启用模板的夹具，给测试加上
+`@pytest.mark.real_storage_init`，让该夹具也执行真实初始化。
 
 如果改动涉及浏览器交互、文件上传、布局或主题，请一并运行 `(cd frontend && npm run test:browser)`。
 

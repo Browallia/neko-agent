@@ -53,6 +53,7 @@ def read_snapshot(pid):
         return json.loads(raw) if raw else None
 
 
+@pytest.mark.real_storage_init
 def test_migrate_existing_columns_only_once_without_rewriting_subtasks(source):
     old_tid = task(source, status="done")
     old = schedule(source, old_tid)
