@@ -352,6 +352,28 @@ def _write_matches(text, name, args, targets, *, confirmed=False):
                for value in _authorized_texts(unquoted, colloquial=True))
 
 
+def _explicit_behavior_write(text, args, targets):
+    """A named behavior.md edit authorizes only the literal operands in this turn."""
+    if not targets or not all(targets):
+        return False
+    clean = _normalize(clean_utterance(text, strip_quotes=False))
+    if _URL.search(text) or any(_revokes_write(_INLINE_QUOTE.sub(" ", clause))
+                               for clause, _ in _edit_clauses(clean)):
+        return False
+    filename = r"(?:behavior\.md|`behavior\.md`)"
+    action = args.get("action")
+    if action in ("remove", "replace"):
+        clean, named = re.subn(rf"^{_EDIT_PREFIX}(?:在\s*{filename}\s*(?:中|里)|in\s+{filename}\s*[:,])\s*", "", clean)
+        return bool(named and _edit_matches(clean, action, targets))
+    if action != "add" or len(_normalize(targets[0])) < 2:
+        return False
+    entry = _operand(targets[0])
+    return bool(entry and re.fullmatch(
+        rf"{_EDIT_PREFIX}(?:(?:写入|添加到|保存到|更新)\s*{filename}|"
+        rf"(?:add to|write to|update)\s+{filename})\s*:\s*{entry}[。. !]*", clean,
+    ))
+
+
 def _card_proposal(text):
     proposal = _CARD_QUESTION.sub("", unicodedata.normalize("NFKC", text).strip())
     proposal = proposal.rstrip("?").strip()
@@ -448,7 +470,11 @@ def guard(db, name, args, turn):
         raise Blocked("untrusted_source_guard", mismatch=True)
     sources = storage.turn_taint_sources(db, *ids, choice.get("source_id"))
     if sources:
-        if original and _write_matches(original["content"], name, args, targets):
+        if original and (
+            _write_matches(original["content"], name, args, targets)
+            or (name == "manage_behavior" and set(sources) <= taint_policy.INHERITED_TAINT
+                and _explicit_behavior_write(original["content"], args, targets))
+        ):
             storage.mark_turn_tainted(turn_id, taint_policy.USER_ANCHORED, db=db)
             return mid
         raise Blocked("untrusted_source_guard", proposal=preference_writes.from_tool(name, args))

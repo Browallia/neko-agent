@@ -305,3 +305,82 @@ def test_action_payload_digest_requires_finite_json():
     for value in (float("nan"), float("inf"), -float("inf")):
         with pytest.raises(ValueError):
             digest({"nested": [value]})
+
+
+def test_code_worker_system_temp_paths(memory_trust_home, tmp_path, monkeypatch):
+    import asyncio
+    import os
+    import tempfile
+
+    from backend.runtime.local_tools import LocalTools
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    scratch = tmp_path / "system-scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(scratch))
+    policy = get_policy_engine()
+    ctx = SafetyContext(scope_type="subtask", workdir=str(repo))
+    roots = [scratch]
+    if os.name != "nt":
+        from pathlib import Path
+
+        roots.append(Path("/tmp"))
+    with safety_context(ctx):
+        for root in roots:
+            target = (root / "neko-test" / "test_example.py").as_posix()
+            assert policy.evaluate("write_file", {"path": target}).level == "L0"
+            assert policy.evaluate("read_file", {"path": target}).level == "L0"
+            assert policy.evaluate("run_command", {"command": f'pytest "{target}"'}).level == "L0"
+            assert policy.evaluate("run_command", {"command": f'echo ok > "{target}"'}).level == "L0"
+        local = LocalTools(repo, {})
+        temp_file = scratch / "test_helper.py"
+        result = asyncio.run(local.execute({"function": {
+            "name": "write_file", "arguments": {"path": str(temp_file), "content": "# test helper"},
+        }}))
+        assert "已写入文件" in result
+        assert temp_file.read_text(encoding="utf8") == "# test helper"
+        credential = (scratch / ".env").as_posix()
+        denied = policy.evaluate("write_file", {"path": credential})
+        assert (denied.level, denied.category) == ("L3", "credential")
+        assert policy.evaluate("run_command", {"command": f'cat "{credential}"'}).level == "L3"
+        assert policy.evaluate("read_file", {"path": target}, sandbox="read-only").level == "L3"
+        assert policy.evaluate("read_file", {"path": target}, adapter="project").level == "L3"
+        assert policy.evaluate("read_file", {"path": "../outside.txt"}).level == "L3"
+
+
+def test_local_tools_full_access_files_and_credential_denials(memory_trust_home, tmp_path):
+    import asyncio
+    import os
+
+    from backend.runtime.local_tools import LocalTools
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    sibling = tmp_path / "other"
+    sibling.mkdir()
+    hidden = sibling / ".env"
+    hidden.write_text("unmodified", encoding="utf8")
+    alias = sibling / "public-alias"
+    os.link(hidden, alias)
+    ctx = SafetyContext(scope_type="subtask", workdir=str(repo), adapter="local")
+
+    def invoke(local, name, **args):
+        return asyncio.run(local.execute({"function": {"name": name, "arguments": args}}))
+
+    with safety_context(ctx):
+        standard = LocalTools(repo, {}, sandbox="danger-full-access")
+        assert "安全策略禁止" in invoke(standard, "write_file", path="../other/notes.txt", content="note")
+        storage.set_settings({"execution_permission_mode": "full_access"})
+        readonly = LocalTools(repo, {}, sandbox="read-only")
+        assert "安全策略禁止" in invoke(readonly, "read_file", path="../other/notes.txt")
+        for mode in ("execute", "review"):
+            ctx.task_mode = mode
+            local = LocalTools(repo, {}, sandbox="danger-full-access")
+            assert "已写入文件" in invoke(local, "write_file", path="../other/notes.txt", content="note")
+            assert "note" in invoke(local, "read_file", path="../other/notes.txt")
+            assert "安全策略禁止" in invoke(local, "read_file", path=str(hidden))
+            assert "Hard-linked file" in invoke(local, "write_file", path=str(alias), content="bad")
+            assert "安全策略禁止" in invoke(local, "write_file", path=str(hidden), content="bad")
+            assert "安全策略禁止" in invoke(local, "write_file", path=str(storage.MEM / "behavior.md"), content="bad")
+    assert hidden.read_text(encoding="utf8") == "unmodified"

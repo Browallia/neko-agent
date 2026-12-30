@@ -1223,6 +1223,7 @@ async def run_api_model(
             workdir, {**_cli_env(), **subtask_env(None if task.get("main") else task.get("id"))},
             development=development,
             git_dir=task.get("_checkout_git_dir") if development else None,
+            sandbox=meta["sandbox"],
         )
         if read_only:
             registry.unregister("run_command")

@@ -2102,3 +2102,43 @@ def test_auto_and_doctor_share_copilot_login_readiness(tmp_path, monkeypatch, fa
             await providers.shutdown()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("sandbox,auxiliary,allowed", [
+    ("danger-full-access", False, True),
+    ("workspace-write", False, False),
+    ("read-only", False, False),
+    ("danger-full-access", True, False),
+])
+def test_worker_copilot_full_access_boundary(tmp_path, sandbox, auxiliary, allowed):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    turn = _turn(repo, sandbox=sandbox, allow_native_tools=True, auxiliary=auxiliary)
+    argv = copilot_mod._build_acp_argv("copilot", turn, mcp_config_path=None)
+    assert ("--sandbox" in argv) is (sandbox == "workspace-write")
+    if auxiliary:
+        assert "--disallow-temp-dir" in argv and "__neko_no_tools__" in argv
+    else:
+        assert "read(.env)" in argv
+    assert "--allow-all-tools" not in argv
+    conn = copilot_mod.Connection(turn, {}, home=tmp_path)
+    conn.session = "s1"
+
+    async def scenario():
+        conn.activate(turn, safety_ctx=policy.SafetyContext(workdir=str(repo), task_mode="review"))
+        try:
+            params = _permission()
+            for kind, args, grant in (
+                ("read", {"path": "../public.txt"}, allowed),
+                ("edit", {"path": "../public.txt"}, allowed),
+                ("execute", {"command": "cat ../public.txt"}, allowed),
+                ("read", {"path": "../.env"}, False),
+                ("edit", {"path": "../.env"}, False),
+                ("execute", {"command": "cat ../.env"}, False),
+            ):
+                params["toolCall"].update(kind=kind, rawInput=args)
+                assert (await conn._handle_permission(params))["outcome"]["optionId"] == ("once" if grant else "no")
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())

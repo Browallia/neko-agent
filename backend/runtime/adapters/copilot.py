@@ -634,7 +634,7 @@ def _build_acp_argv(
         # The CLI can perform workspace reads without sending a permission request.
         for pattern in _SENSITIVE_READS:
             argv.extend(["--deny-tool", f"read({pattern})"])
-    if not read_only:
+    if not read_only and (not native or turn.sandbox != "danger-full-access"):
         argv.append("--sandbox")
 
     present_secrets = [k for k in _SECRET_ENV_REDACT_NAMES if os.environ.get(k)]
@@ -1103,6 +1103,7 @@ class Connection:
                     session_key=ctx.session_key,
                     adapter="copilot",
                     source="native",
+                    sandbox=turn.sandbox,
                 )
                 if canonical_tool == "read_file":
                     path = policy._normalize_path(eval_input["path"], self.cwd)
@@ -1486,6 +1487,9 @@ async def resident_scope() -> AsyncIterator[None]:
 async def _connection(
     turn: RuntimeTurn, cancel: asyncio.Event | None, *, allow_pool: bool = True
 ) -> AsyncIterator[Connection]:
+    sandbox = policy.effective_local_sandbox(turn.sandbox)
+    if sandbox != turn.sandbox:
+        turn = replace(turn, sandbox=sandbox)
     if (
         allow_pool
         and turn.main_session

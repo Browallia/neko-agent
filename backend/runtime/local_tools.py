@@ -37,6 +37,7 @@ from backend.runtime.tool_output import (
     format_tool_output,
     redact_output,
 )
+from backend.safety import policy as safety_policy
 from backend.safety.secret_detector import SECRET, redact_secrets
 
 TOOL_ERROR_PREFIX = "工具错误"
@@ -183,6 +184,7 @@ class ToolRegistry:
         self._sanitizers: list[Callable[[str], str]] = []
         self._workdir = str(Path(workdir).expanduser().resolve()) if workdir else None
         self._safety_enabled = safety_enabled
+        self._local_sandbox: str | None = None
         self.context_window = context_window
         if sanitizer is not None:
             self._sanitizers.append(sanitizer)
@@ -259,6 +261,10 @@ class ToolRegistry:
                 eff_cwd = self._workdir or ctx.workdir
                 eff_adapter = "mcp" if spec.source == "mcp" else (ctx.adapter or "local")
                 policy = get_policy_engine()
+                sandbox = self._local_sandbox if spec.source == "local" else None
+                if name == "run_command" and sandbox == "danger-full-access":
+                    # The API shell still runs in the credential-isolating jail.
+                    sandbox = "workspace-write"
                 decision = policy.evaluate(
                     name,
                     args,
@@ -266,6 +272,7 @@ class ToolRegistry:
                     session_key=ctx.session_key,
                     adapter=eff_adapter,
                     source=spec.source,
+                    sandbox=sandbox,
                     risk_hint=spec.risk_hint,  # type: ignore[arg-type]
                 )
                 if decision.level == "L3":
@@ -315,7 +322,8 @@ class ToolRegistry:
                             f"用户拒绝执行该操作：{grant.reason or '未获批准'}"
                         )
                     current = policy.evaluate(name, args, cwd=eff_cwd, session_key=ctx.session_key,
-                                              adapter=eff_adapter, source=spec.source, risk_hint=spec.risk_hint)
+                                              adapter=eff_adapter, source=spec.source, risk_hint=spec.risk_hint,
+                                              sandbox=sandbox)
                     if current.level == "L3" or not broker.verify_and_consume_token(
                         grant.token, current.fingerprint, action=name, payload=args, attempt=ctx.subtask_attempt,
                         resource=current.canonical_resource,
@@ -455,7 +463,11 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
 class LocalTools:
     """High-leverage local primitives with secret-file and dangerous-command guardrails."""
 
-    def __init__(self, workdir: str | Path, env: dict[str, str] | None = None, *, development=False, git_dir=None):
+    def __init__(
+        self, workdir: str | Path, env: dict[str, str] | None = None, *,
+        development=False, git_dir=None, sandbox="workspace-write",
+    ):
+        self.sandbox = safety_policy.effective_local_sandbox(sandbox)
         self.git_dir = Path(git_dir) if git_dir else None
         self.development = development
         self.base = Path(workdir).expanduser().resolve()
@@ -601,7 +613,7 @@ class LocalTools:
         return False
 
     def path(
-        self, name: str, *, writing: bool = False, content: str | None = None
+        self, name: str, *, writing: bool = False, content: str | None = None, command_cwd: bool = False
     ) -> Path:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("路径不能为空")
@@ -611,7 +623,17 @@ class LocalTools:
         if writing and self.git_dir and resolved == self.base / ".git":
             raise PermissionError("禁止修改任务工作树的 Git 注册文件")
         if not resolved.is_relative_to(self.base):
-            raise PermissionError("路径超出工作目录")
+            ctx = safety_policy.bound_safety_context()
+            full_access = ctx and ctx.adapter != "project" and self.sandbox == "danger-full-access"
+            temp_path = (safety_policy.allows_worker_temp(ctx, self.sandbox) and ctx.adapter != "project"
+                         and safety_policy.is_system_temp_path(name, resolved))
+            # Shell execution retains its physical credential isolation. Its
+            # private scratch filesystem is not the host's temporary directory.
+            if command_cwd or not (full_access or temp_path):
+                raise PermissionError("路径超出工作目录")
+            if (safety_policy._secret_l3_reason(resolved) or safety_policy._is_credential_config_path(resolved)
+                    or safety_policy._is_env_secret_file(candidate)):
+                raise PermissionError("禁止访问凭证文件")
         if self._is_sensitive(candidate, resolved):
             raise PermissionError("禁止访问凭证文件")
         env_file = _is_env_filename(candidate.name) or _is_env_filename(resolved.name)
@@ -626,9 +648,10 @@ class LocalTools:
 
     @contextmanager
     def _open_workspace_file(self, target: Path, *, writing: bool = False):
-        relative = target.relative_to(self.base)
+        outside = not target.is_relative_to(self.base)
+        root = Path(target.anchor) if outside else self.base
         with fs_security.open_confined_regular(
-            self.base, relative, writing=writing, create_parents=writing, mode=0o666
+            root, target.relative_to(root), writing=writing, create_parents=writing, mode=0o666, single_link=outside
         ) as stream:
             yield stream
 
@@ -805,7 +828,7 @@ class LocalTools:
             raise ValueError("timeout_sec 必须为有限数字")
         timeout = min(MAX_COMMAND_TIMEOUT, max(MIN_COMMAND_TIMEOUT, timeout_val))
 
-        directory = self.path(cwd or ".", writing=False)
+        directory = self.path(cwd or ".", command_cwd=True)
         if not directory.is_dir():
             raise ValueError("工作目录不存在")
         self._validate_command(command, directory)
@@ -1020,6 +1043,7 @@ class LocalTools:
     def register_into(self, registry: ToolRegistry) -> ToolRegistry:
         if registry._workdir is None:
             registry._workdir = str(self.base)
+        registry._local_sandbox = self.sandbox
         registry.add_sanitizer(self.clean)
         registry.register_many(self.specs())
         return registry
@@ -1037,10 +1061,11 @@ class LocalTools:
 
 
 def create_local_tool_registry(
-    workdir: str | Path, env: dict[str, str] | None = None, *, development=False, git_dir=None
+    workdir: str | Path, env: dict[str, str] | None = None, *,
+    development=False, git_dir=None, sandbox="workspace-write",
 ) -> ToolRegistry:
     """Create a ToolRegistry preloaded with the default local primitives."""
-    local = LocalTools(workdir, env, development=development, git_dir=git_dir)
+    local = LocalTools(workdir, env, development=development, git_dir=git_dir, sandbox=sandbox)
     return local.register_into(ToolRegistry())
 
 

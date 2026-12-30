@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shlex
+import tempfile
 import threading
 import tomllib
 from collections import Counter
@@ -481,6 +482,38 @@ def _is_system_critical_path(path: Path) -> bool:
     if path == ssh_dir or _is_under(path, ssh_dir):
         return True
     return False
+
+
+def is_system_temp_path(raw: str, target: Path) -> bool:
+    """An explicit temp path must remain inside the same temp root after resolution."""
+    path = Path(raw)
+    if not path.is_absolute():
+        return False
+    path = Path(os.path.normpath(path))
+    roots = [Path(tempfile.gettempdir())]
+    if os.name != "nt":
+        roots.extend((Path("/tmp"), Path("/var/tmp")))
+    for root in roots:
+        resolved = root.resolve()
+        if resolved != Path(resolved.anchor) and _is_under(target, resolved) and (
+            _is_under(path, root) or _is_under(path, resolved)
+        ):
+            return True
+    return False
+
+
+def allows_worker_temp(ctx: SafetyContext | None, sandbox: str | None) -> bool:
+    return bool(ctx and ctx.scope_type == "subtask" and ctx.task_mode == "execute" and sandbox != "read-only")
+
+
+def effective_local_sandbox(sandbox: str) -> str:
+    """The legacy CLI sandbox default is not a standard-mode local access grant."""
+    if sandbox == "danger-full-access":
+        from backend.core.storage import web_search_settings
+
+        if not web_search_settings().full_access:
+            return "workspace-write"
+    return sandbox
 
 
 def _is_cache_or_tmp_path(path: Path, cwd: str | None = None) -> bool:
@@ -1022,7 +1055,7 @@ class PolicyEngine:
     # --- Core Evaluation Entry Point ---
 
     def evaluate(self, tool_name, arguments=None, *, cwd=None, session_key="main", adapter="local",
-                 source="local", risk_hint=None):
+                 source="local", risk_hint=None, sandbox: str | None = None):
         args = arguments if isinstance(arguments, dict) else {}
         ctx = bound_safety_context()
         worker = ctx and ctx.scope_type == "subtask"
@@ -1038,6 +1071,9 @@ class PolicyEngine:
         if read or write:
             raw = args.get("path") or args.get("file_path")
             paths = ([raw] if raw else []) + self._extract_patch_paths(str(args.get("patch") or args.get("input") or ""))
+        local_files = adapter != "project" and source in ("local", "native")
+        full_files = bool(ctx and local_files and sandbox == "danger-full-access")
+        code_temp = local_files and allows_worker_temp(ctx, sandbox)
         ambiguous = False
         if shell:
             command = str(args.get("command") or args.get("cmd") or "")
@@ -1045,12 +1081,15 @@ class PolicyEngine:
                 lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
                 lexer.whitespace_split = True
                 lexer.commenters = ""
+                if os.name == "nt":
+                    # Windows native shell paths use backslashes as separators.
+                    lexer.escape = ""
                 words = list(lexer)
             except ValueError:
                 return PolicyDecision(level="L3", category="unsafe_shell", rule_id="shell.parse_error",
                                       summary="无法解析命令", preview=redact_preview(command),
                                       fingerprint=digest([tool_name, args]))
-            if worker:
+            if worker or full_files:
                 ambiguous |= bool(re.search(r"`|\$[('\"]|(?:^|[\s;/])(?:bash|dash|sh|zsh|ksh)\s+-\w*c", command))
                 ambiguous |= any(word in ("eval", "source") for word in words)
                 for word in words:
@@ -1061,58 +1100,78 @@ class PolicyEngine:
                     # Quoted prose may contain a slash without naming an absolute path.
                     # Known directory variables are resolved by _normalize_path; never
                     # treat an unresolved expansion as a safe workspace-relative file.
-                    known = re.match(r"^\$(?:\{(?:PERSONAL_AGENT_HOME|AGENT_HOME|HOME)\}|(?:PERSONAL_AGENT_HOME|AGENT_HOME|HOME))(?=/|$)", operand)
+                    known = re.match(r"^\$(?:\{(?:PERSONAL_AGENT_HOME|AGENT_HOME|HOME)\}|(?:PERSONAL_AGENT_HOME|AGENT_HOME|HOME))(?=[/\\]|$)", operand)
                     rest = operand[known.end():] if known else operand
                     if re.search(r"\$[a-zA-Z_{0-9@*]", rest):
                         ambiguous = True
-                    if known or operand.startswith(("/", "~")) or "/" in operand or operand == "..":
+                    if (known or operand.startswith("~") or "/" in operand or "\\" in operand
+                            or operand in ("..", "behavior.md") or Path(operand).name in _CREDENTIAL_FILENAMES
+                            or _is_env_secret_file(Path(operand))):
                         paths.append(operand)
         targets = [_normalize_path(path, str(base)) for path in paths]
         resource = json.dumps([str(base), *map(str, targets)], separators=(",", ":")) if shell or read or write else (
             tool_name + ":" + str(args.get("resource_key") or args.get("slug") or args.get("schedule_id") or ""))
         decision = self._evaluate(tool_name, args, cwd=cwd, session_key=session_key, adapter=adapter,
-                                  source=source, risk_hint=risk_hint)
+                                  source=source, risk_hint=risk_hint, code_temp=code_temp)
         payload = digest(args)
         result = replace(decision, canonical_resource=resource, payload_sha256=payload,
                          fingerprint=digest([tool_name, resource, payload]))
-        if ambiguous and result.level != "L3":
-            return replace(result, level="L3" if worker else "L2", rule_id="shell.unresolved",
+        if worker and ambiguous and result.level != "L3":
+            return replace(result, level="L3", rule_id="shell.unresolved",
                            suggested_rule=None, summary="无法可靠判定命令的访问边界")
         if (not ctx and result.level != "L1") or decision.level == "L3":
             return result
+        if sandbox == "read-only" and (write or shell):
+            return replace(result, level="L3", rule_id="matrix.read_only", suggested_rule=None,
+                           summary="只读任务不能修改文件或执行命令")
         # LocalTools runs commands with a private /tmp. Do not extend this exception
         # to file tools, project leads, plugin/MCP calls or the working directory.
         analysis_shell = False
         online = False
-        if actor == "review" and name == "run_command" and source == "local" and adapter != "project":
+        if (actor == "review" and name == "run_command" and source == "local"
+                and adapter != "project" and sandbox != "read-only"):
             from backend.core.storage import web_search_settings
 
             settings = web_search_settings()
             analysis_shell = settings.full_access
             online = settings.mode != "off"
         operation = None
+        if worker and (write or shell):
+            from backend.core.storage import MEM
+
+            if (MEM / "behavior.md").resolve() in targets:
+                return replace(result, level="L3", rule_id="matrix.worker.behavior_write", suggested_rule=None,
+                               summary="子任务不能直接修改长期交互规则")
         if worker and (read or write or shell):
             root = _normalize_path(ctx.workdir or config.SUBTASK_WORKDIR)
-            if not root or not base or not _is_under(base, root) or ((read or write) and not targets):
+            raw_base = str(args.get("cwd") or ".")
+            temp_base = bool(code_temp and base and is_system_temp_path(raw_base, base))
+            if (not root or not base or (not full_files and not temp_base and not _is_under(base, root))
+                    or ((read or write) and not targets)):
                 operation = "escape"
             else:
                 for raw, target in zip(paths, targets, strict=True):
-                    if target and _is_under(target, root):
+                    if target and (full_files or _is_under(target, root)):
+                        continue
+                    if target and code_temp and is_system_temp_path(str(base / raw) if temp_base else raw, target):
                         continue
                     if analysis_shell and target and raw.startswith("/tmp/") and _is_under(target, Path("/tmp").resolve()):
                         continue
                     operation = "escape"
                     break
-        if any(p and _is_credential_config_path(p) for p in targets):
+        if any(p and (_is_credential_config_path(p) or _secret_l3_reason(p)) for p in targets) or (
+            worker and shell and base and _secret_l3_reason(base)
+        ) or any(_is_env_secret_file(Path(raw)) for raw in paths if isinstance(raw, str)):
             operation = "credential"
         if operation in ("escape", "credential"):
             return replace(result, level="L3", rule_id=f"matrix.{actor}.{operation}", suggested_rule=None,
+                           category="credential" if operation == "credential" else result.category,
                            summary="禁止访问工作区外部路径或受保护凭证")
         if not operation and write:
             operation = "write"
         if not operation and shell:
             cmd = str(args.get("command") or args.get("cmd") or "").strip()
-            if actor == "review" and not analysis_shell and (not re.fullmatch(r"(?:git (?:status|diff|log|show)|ls|pwd)(?: [\w./-]+)*", cmd)
+            if actor == "review" and not (analysis_shell or full_files) and (not re.fullmatch(r"(?:git (?:status|diff|log|show)|ls|pwd)(?: [\w./-]+)*", cmd)
                                       or ".." in cmd or " /" in cmd):
                 operation = "write"
             elif re.search(r"\b(?:systemctl|launchctl|deploy|reboot)\b", cmd):
@@ -1136,8 +1195,11 @@ class PolicyEngine:
             operation = "outbound"
         if analysis_shell and operation == "new_domain" and online and result.level == "L0":
             return result
+        if (full_files and (read or write or shell) and operation in (None, "write")
+                and result.category in ("safe", "out_of_workspace")):
+            return replace(result, level="L0", suggested_rule=None)
         # Never relax intrinsic L3, worker containment, read-only roles or plugin grants.
-        if (ctx and actor != "review" and adapter != "project" and source != "mcp"
+        if (ctx and sandbox != "read-only" and actor != "review" and adapter != "project" and source != "mcp"
                 and operation not in ("escape", "credential") and (operation or result.level != "L0")
                 and result.category not in ("credential", "secret_access")):
             from backend.core.storage import web_search_settings
@@ -1173,6 +1235,7 @@ class PolicyEngine:
         adapter: str = "local",
         source: str = "local",
         risk_hint: RiskLevel | None = None,
+        code_temp: bool = False,
     ) -> PolicyDecision:
         """Deterministically evaluate a tool call and return L0/L1/L2/L3 PolicyDecision."""
         args = arguments if isinstance(arguments, dict) else {}
@@ -1181,8 +1244,9 @@ class PolicyEngine:
 
         if lower_tool in ("run_command", "bash", "shell", "exec_command", "command_execution", "terminal"):
             cmd = str(args.get("command") or args.get("cmd") or "")
-            eff_cwd = str(args.get("cwd") or cwd or config.PROJECT_ROOT)
-            return self._evaluate_shell(norm_tool, cmd, eff_cwd, adapter=adapter)
+            eff_cwd = _normalize_path(str(args.get("cwd") or "."), cwd)
+            return self._evaluate_shell(norm_tool, cmd, str(eff_cwd or cwd or config.PROJECT_ROOT),
+                                        adapter=adapter, code_temp=code_temp)
 
         if lower_tool in ("read_file", "read", "view_file", "cat"):
             raw_path = str(args.get("path") or args.get("file_path") or "")
@@ -1192,7 +1256,7 @@ class PolicyEngine:
             raw_path = str(args.get("path") or args.get("file_path") or "")
             patch_text = str(args.get("patch") or args.get("input") or "")
             paths = [raw_path] if raw_path else self._extract_patch_paths(patch_text)
-            return self._evaluate_file_writes(norm_tool, paths, cwd, adapter=adapter)
+            return self._evaluate_file_writes(norm_tool, paths, cwd, adapter=adapter, code_temp=code_temp)
 
         if source == "mcp" or lower_tool.startswith("mcp_"):
             return self._evaluate_mcp(norm_tool, args, adapter=adapter, risk_hint=risk_hint)
@@ -1243,7 +1307,7 @@ class PolicyEngine:
         return paths
 
     def _evaluate_file_writes(
-        self, tool_name: str, raw_paths: list[str], cwd: str | None, *, adapter: str
+        self, tool_name: str, raw_paths: list[str], cwd: str | None, *, adapter: str, code_temp: bool
     ) -> PolicyDecision:
         best = PolicyDecision(
             level="L0",
@@ -1302,7 +1366,7 @@ class PolicyEngine:
                 )
                 best = _pick_higher(best, cand)
                 continue
-            if not any(_is_under(norm, root) for root in roots):
+            if not any(_is_under(norm, root) for root in roots) and not (code_temp and is_system_temp_path(raw, norm)):
                 parent_str = str(norm.parent)
                 suggested = {
                     "kind": "path_prefix",
@@ -1328,7 +1392,7 @@ class PolicyEngine:
     # --- Shell Command Evaluator ---
 
     def _evaluate_shell(
-        self, tool_name: str, command: str, cwd: str | None, *, adapter: str
+        self, tool_name: str, command: str, cwd: str | None, *, adapter: str, code_temp: bool = False
     ) -> PolicyDecision:
         preview = redact_preview(command)
         fp_all = compute_fingerprint(tool_name, " ".join(command.split()))
@@ -1376,7 +1440,7 @@ class PolicyEngine:
         clauses = split_shell_clauses(command, sql_inputs=sql_inputs)
         for clause, sql_input in zip(clauses, sql_inputs, strict=True):
             cand = self._evaluate_shell_clause(
-                tool_name, clause, cwd, full_preview=preview, adapter=adapter, sql_input=sql_input
+                tool_name, clause, cwd, full_preview=preview, adapter=adapter, sql_input=sql_input, code_temp=code_temp
             )
             best = _pick_higher(best, cand)
             if best.level == "L3":
@@ -1392,6 +1456,7 @@ class PolicyEngine:
         full_preview: str,
         adapter: str,
         sql_input: bool = False,
+        code_temp: bool = False,
     ) -> PolicyDecision:
         fp = compute_fingerprint(tool_name, " ".join(clause.split()))
         default = PolicyDecision(
@@ -1407,7 +1472,7 @@ class PolicyEngine:
 
         # 1. Inspect redirection targets (> /etc/..., >> ~/.bashrc, > policy.toml)
         for target in _extract_redirection_targets(clause):
-            write_dec = self._evaluate_file_writes(tool_name, [target], cwd, adapter=adapter)
+            write_dec = self._evaluate_file_writes(tool_name, [target], cwd, adapter=adapter, code_temp=code_temp)
             if write_dec.level in ("L2", "L3"):
                 default = _pick_higher(
                     default,
@@ -1718,7 +1783,7 @@ class PolicyEngine:
         if cmd_name in {"tee", "cp", "mv"} and len(tokens) >= 2:
             target_tokens = [t for t in tokens[1:] if not t.startswith("-")]
             write_targets = target_tokens if cmd_name == "tee" else target_tokens[-1:]
-            write_dec = self._evaluate_file_writes(tool_name, write_targets, cwd, adapter=adapter)
+            write_dec = self._evaluate_file_writes(tool_name, write_targets, cwd, adapter=adapter, code_temp=code_temp)
             if write_dec.level in ("L2", "L3"):
                 return PolicyDecision(
                     level=write_dec.level,
@@ -1733,7 +1798,7 @@ class PolicyEngine:
         if cmd_name == "sed" and any(t == "-i" or t.startswith("-i") for t in tokens[1:]):
             file_tokens = [t for t in tokens[1:] if not t.startswith("-")]
             if len(file_tokens) >= 2:
-                write_dec = self._evaluate_file_writes(tool_name, file_tokens[1:], cwd, adapter=adapter)
+                write_dec = self._evaluate_file_writes(tool_name, file_tokens[1:], cwd, adapter=adapter, code_temp=code_temp)
                 if write_dec.level in ("L2", "L3"):
                     return PolicyDecision(
                         level=write_dec.level,
