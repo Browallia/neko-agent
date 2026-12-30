@@ -15,7 +15,8 @@ def message(db, text, topic=None):
 
 
 def task(db, text, *, mid=None, hours=0, status="done", owner="main", local=0, session="test-session", cwd=None):
-    finished = datetime.now(timezone.utc) - timedelta(hours=hours)
+    # Keep the fixture at whole-second precision so it cannot round ahead of SQLite now.
+    finished = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=hours)
     return db.execute(
         """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,finished_at,
                    status,native_session_id,owner,local_analysis,task_mode,workdir)
