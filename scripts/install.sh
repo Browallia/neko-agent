@@ -10,7 +10,6 @@ exec python3 - "$@" <<'PY'
 """Install a verified Neko Release into a per-user slot directory."""
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -269,6 +268,8 @@ def main():
         print(f"Source: {args.archive or manifest_url}\nInstall directory: {root}\nStart: {launch}")
         service_example(args.service, root)
         return
+
+    import fcntl
 
     os.umask(0o077)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)

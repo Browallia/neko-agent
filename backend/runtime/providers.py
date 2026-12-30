@@ -9,18 +9,19 @@ import secrets
 import shlex
 import subprocess
 import time
-from contextlib import suppress
+from concurrent.futures import Future
+from contextlib import AsyncExitStack, suppress
 from contextvars import Context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, SecretStr
 
-from backend.core import config, fs_security, process_control
+from backend.core import config, events, fs_security, process_control
 from backend.runtime import quotas, runners
 from backend.runtime.adapters import (
     claude_resident,
@@ -29,6 +30,7 @@ from backend.runtime.adapters import (
     dsh_config,
 )
 from backend.runtime.adapters import copilot as copilot_adapter
+from backend.runtime.adapters.process import managed_process
 
 api = APIRouter(prefix="/api/providers")
 
@@ -38,10 +40,6 @@ _credentials = Lock()
 _LOGIN_TIMEOUT = 180
 _COPILOT_PANEL_WAIT = 1.5
 _COPILOT_PROBE_TTL = 30.0
-_copilot_probe_task: asyncio.Task[dict] | None = None
-_copilot_probe_key: tuple | None = None
-_copilot_probe_until = 0.0
-_copilot_last_check: tuple[tuple, str, float] | None = None
 _PROBE_ERRORS = (
     OSError,
     httpx.HTTPError,
@@ -162,13 +160,13 @@ def cli_env():
     return env
 
 
-def _copilot_login_command(exe: str, home: Path) -> str:
+def _copilot_login_command(prefix: list[str], home: Path) -> str:
     if process_control.IS_WINDOWS:
         def quote(value: str) -> str:
             return "'" + value.replace("'", "''") + "'"
 
-        return f"$env:COPILOT_HOME={quote(str(home))}; & {quote(exe)} login"
-    return f"COPILOT_HOME={shlex.quote(str(home))} {shlex.quote(exe)} login"
+        return f"$env:COPILOT_HOME={quote(str(home))}; & {' '.join(map(quote, prefix))} login"
+    return f"COPILOT_HOME={shlex.quote(str(home))} {shlex.join(prefix)} login"
 
 
 def _copilot_account_key(exe: str, home: Path) -> tuple:
@@ -209,68 +207,142 @@ def _copilot_config_auth(home: Path) -> dict:
     }
 
 
+@dataclass
+class _CopilotProbe:
+    key: tuple
+    loop: asyncio.AbstractEventLoop | None
+    future: Future[dict] = field(default_factory=Future)
+    task: asyncio.Task | None = None
+
+    def reusable(self, key: tuple) -> bool:
+        if key != self.key or self.future.cancelled():
+            return False
+        if self.future.done():
+            return time.monotonic() < _copilot_probe_until
+        # A temporary CLI loop may have closed before its callback ran.
+        return self.loop is None or self.loop.is_running()
+
+    def cancel(self) -> None:
+        self.future.cancel()
+        task = self.task
+        if task and not task.done():
+            with suppress(RuntimeError):
+                task.get_loop().call_soon_threadsafe(task.cancel)
+
+
+_copilot_probe_lock = Lock()
+_copilot_probe: _CopilotProbe | None = None
+_copilot_probe_until = 0.0
+_copilot_last_check: tuple[tuple, str, float] | None = None
+
+
+def _current_copilot_key() -> tuple | None:
+    exe = binary("copilot")
+    return _copilot_account_key(exe, config.resolve_copilot_home()) if exe else None
+
+
 async def _invalidate_copilot_probe() -> None:
-    global _copilot_probe_task, _copilot_probe_key, _copilot_last_check
-    _copilot_last_check = None
-    task, _copilot_probe_task = _copilot_probe_task, None
-    _copilot_probe_key = None
-    if task and not task.done() and task.get_loop() is asyncio.get_running_loop():
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+    global _copilot_probe, _copilot_last_check
+    with _copilot_probe_lock:
+        _copilot_last_check = None
+        probe, _copilot_probe = _copilot_probe, None
+    if probe:
+        probe.cancel()
+        if probe.task and probe.task.get_loop() is asyncio.get_running_loop():
+            await asyncio.gather(probe.task, return_exceptions=True)
 
 
-async def _probe_copilot(exe: str, home: Path, budget_sec: float = 25.0) -> dict:
+async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False) -> None:
     global _copilot_probe_until, _copilot_last_check
-    status = {"command": _copilot_login_command(exe, home)}
+    exe, home, _ = probe.key
+    probe.task = asyncio.current_task()
+    if probe.future.cancelled() or events.is_shutting_down() or "copilot" in _sessions:
+        probe.future.cancel()
+        return
+    status = {}
     try:
-        health = await copilot_adapter.probe_isolated_health(timeout=budget_sec)
+        async with asyncio.timeout(30):
+            resolve = copilot_adapter._copilot_launch_prefix
+            prefix = resolve(exe) if dedicated_thread else await asyncio.to_thread(resolve, exe)
+            status["command"] = _copilot_login_command(prefix, home)
+            health = await copilot_adapter.probe_isolated_health(timeout=25, dedicated_thread=dedicated_thread)
         if health.available:
             status["status"] = "ready"
         elif health.status == "not_logged_in":
             status.update(status="logged_out", notice=health.detail)
         else:
             status.update(status="unavailable", notice=health.detail)
-    except (OSError, ValueError, RuntimeError, TypeError):
+    except asyncio.CancelledError:
+        probe.future.cancel()
+        raise
+    except copilot_adapter.CopilotFailure as exc:
+        status.update(status="unavailable", notice=exc.user_message())
+        if exc.message_key == "copilot.wrapper":
+            status["requires_native_cli"] = True
+    except (*_PROBE_ERRORS, RuntimeError):
         status.update(status="unavailable", notice="未能完成检测，请稍后重试")
-    if _copilot_probe_task is asyncio.current_task():
-        key = _copilot_account_key(exe, home)
-        if _copilot_probe_key != key or (key[-1] is None and status["status"] == "ready"):
+    key = _current_copilot_key() if dedicated_thread else await asyncio.to_thread(_current_copilot_key)
+    with _copilot_probe_lock:
+        if _copilot_probe is not probe:
+            return
+        if key is None or probe.key != key or (key[-1] is None and status["status"] == "ready"):
             # Never attest a changed account or one whose config could not be read.
-            return {**status, "status": "unavailable"}
-        _copilot_probe_until = time.monotonic() + _COPILOT_PROBE_TTL
-        _copilot_last_check = (key, status["status"], _copilot_probe_until + _COPILOT_PROBE_TTL)
-    return status
+            status["status"] = "unavailable"
+            _copilot_probe_until = 0
+            _copilot_last_check = None
+        else:
+            _copilot_probe_until = time.monotonic() + _COPILOT_PROBE_TTL
+            _copilot_last_check = (key, status["status"], _copilot_probe_until + _COPILOT_PROBE_TTL)
+        probe.future.set_result(status)
 
 
-def _start_copilot_probe(exe, home, key) -> asyncio.Task[dict]:
-    global _copilot_probe_task, _copilot_probe_key
-    task = _copilot_probe_task
-    loop = asyncio.get_running_loop()
-    if (
-        task is None or task.cancelled() or _copilot_probe_key != key
-        or task.done() and time.monotonic() >= _copilot_probe_until
-        or not task.done() and task.get_loop() is not loop
-    ):
-        if task is not None and not task.done() and task.get_loop() is loop:
-            task.cancel()
-        _copilot_probe_key = key
-        task = _copilot_probe_task = loop.create_task(_probe_copilot(exe, home), context=Context())
-    return task
+def _start_copilot_probe(key: tuple) -> _CopilotProbe:
+    global _copilot_probe
+    loop = copilot_adapter.main_loop()
+    if loop is None or not loop.is_running():
+        loop = None
+        with suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+    # Reserve before posting to the server loop so a burst of worker calls
+    # shares one refresh, even before the first callback starts.
+    with _copilot_probe_lock:
+        previous = _copilot_probe
+        if previous and previous.reusable(key):
+            return previous
+        _copilot_probe = probe = _CopilotProbe(key, loop)
+    if previous:
+        previous.cancel()
+
+    def start():
+        if not probe.future.cancelled():
+            probe.task = asyncio.create_task(_probe_copilot(probe), context=Context())
+            probe.task.add_done_callback(lambda _: probe.future.cancel())
+
+    def worker():
+        try:
+            with suppress(asyncio.CancelledError):
+                asyncio.run(_probe_copilot(probe, dedicated_thread=True))
+        finally:
+            probe.future.cancel()
+
+    try:
+        if loop is not None:
+            loop.call_soon_threadsafe(start, context=Context())
+        else:
+            Thread(target=worker, name="copilot-probe", daemon=True).start()
+    except RuntimeError:
+        probe.future.cancel()
+    return probe
 
 
 def copilot_ready() -> bool:
     """Use account-scoped readiness without waiting for a subprocess on the hot path."""
-    exe = binary("copilot")
-    if not exe or "copilot" in _sessions:
+    if "copilot" in _sessions or events.is_shutting_down():
         return False
-    home = config.resolve_copilot_home()
-    key = _copilot_account_key(exe, home)
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass  # A synchronous worker can read readiness, not launch an async probe.
-    else:
-        _start_copilot_probe(exe, home, key)
+    key = _current_copilot_key()
+    if not key:
+        return False
+    _start_copilot_probe(key)
     # Keep a fresh attestation for the same account during the bounded refresh.
     last = _copilot_last_check
     return bool(last and last[0] == key and last[1] == "ready" and time.monotonic() < last[2])
@@ -278,18 +350,17 @@ def copilot_ready() -> bool:
 
 async def probe_copilot_async(*, budget_sec: float = 25.0) -> dict:
     """Share one probe; a short panel wait must not cancel it for other callers."""
-    exe = binary("copilot")
-    if not exe:
+    if login := _sessions.get("copilot"):
+        return {"command": login.command, "status": "logged_out"}
+    key = await asyncio.to_thread(_current_copilot_key)
+    if not key:
         return {"status": "not_installed"}
-    home = config.resolve_copilot_home()
-    if "copilot" in _sessions:
-        return {"command": _copilot_login_command(exe, home), "status": "logged_out"}
-    task = _start_copilot_probe(exe, home, _copilot_account_key(exe, home))
-    if not task.done():
-        await asyncio.wait((task,), timeout=budget_sec)
-    if not task.done() or task.cancelled() or task is not _copilot_probe_task:
+    probe = _start_copilot_probe(key)
+    if not probe.future.done():
+        await asyncio.wait((asyncio.wrap_future(probe.future),), timeout=budget_sec)
+    if not probe.future.done() or probe.future.cancelled() or probe is not _copilot_probe:
         return {"status": "unavailable", "probing": True}
-    return dict(task.result())
+    return dict(probe.future.result())
 
 
 def probe(provider, *, timeout=5, check_app_server=True):
@@ -299,7 +370,7 @@ def probe(provider, *, timeout=5, check_app_server=True):
         return status
     if provider == "copilot":
         try:
-            return asyncio.run(_probe_copilot(exe, config.resolve_copilot_home(), min(float(timeout), 30.0)))
+            return asyncio.run(probe_copilot_async(budget_sec=min(float(timeout), 30.0)))
         except (OSError, ValueError, RuntimeError):
             status.update(status="unavailable", notice="未能完成检测，请稍后重试")
             return status
@@ -340,33 +411,13 @@ def probe(provider, *, timeout=5, check_app_server=True):
 class Session:
     proc: asyncio.subprocess.Process
     session_id: str
+    command: str
+    stack: AsyncExitStack
     waiter: asyncio.Task | None = None
 
 
 _sessions: dict[str, Session] = {}
 _locks = {name: asyncio.Lock() for name in ("agy", "codex", "copilot")}
-
-
-async def stop(proc):
-    if process_control.IS_WINDOWS:
-        job = getattr(proc, "_neko_job", None)
-        try:
-            if job is not None or proc.returncode is None:
-                process_control.terminate_process_tree(proc.pid, job=job, force=True)
-        finally:
-            if job is not None:
-                job.close()
-                proc._neko_job = None
-            proc._transport.close()
-        with suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), 1.5)
-        return
-    if proc.returncode is None:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-    await proc.wait()
 
 
 async def watch(provider, session):
@@ -380,7 +431,7 @@ async def watch(provider, session):
     except (TimeoutError, OSError):
         pass
     finally:
-        await stop(session.proc)
+        await session.stack.aclose()
         if _sessions.get(provider) is session:
             del _sessions[provider]
             if provider == "copilot":
@@ -393,10 +444,14 @@ async def shutdown():
     await _invalidate_copilot_probe()
     sessions = list(_sessions.values())
     for session in sessions:
-        await stop(session.proc)
+        if session.waiter:
+            session.waiter.cancel()
     await asyncio.gather(
         *(s.waiter for s in sessions if s.waiter), return_exceptions=True
     )
+    # A watcher cancelled before its first instruction never enters finally.
+    for session in sessions:
+        await session.stack.aclose()
     _sessions.clear()
 
 
@@ -468,10 +523,45 @@ async def submit_code(session, body):
         session.proc.stdin.close()
         await asyncio.wait_for(asyncio.shield(session.waiter), timeout=15)
     except (OSError, TimeoutError):
-        await stop(session.proc)
+        await session.stack.aclose()
         raise HTTPException(502, "授权未完成，请重新登录") from None
     if session.proc.returncode:
         raise HTTPException(400, "授权码无效或已过期，请重新登录")
+
+
+async def _launch_login(provider: Provider, exe: str, *, manual: bool) -> dict:
+    async with AsyncExitStack() as stack:
+        command = provider + " login"
+        prefix = [exe]
+        try:
+            if provider == "copilot":
+                home = await asyncio.to_thread(config.resolve_copilot_home)
+                prefix = await asyncio.to_thread(copilot_adapter._copilot_launch_prefix, exe)
+                env = await asyncio.to_thread(copilot_adapter.copilot_env, home=home, interactive_auth=True)
+                command = _copilot_login_command(prefix, home)
+                await _invalidate_copilot_probe()
+            else:
+                env = cli_env()
+            proc = await stack.enter_async_context(managed_process(
+                [*prefix, "login", *(["--no-browser"] if manual else [])],
+                os.getcwd(), env,
+                stdin=subprocess.PIPE if manual else subprocess.DEVNULL,
+                stdout=subprocess.PIPE if manual else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+            ))
+        except (OSError, ValueError) as exc:
+            detail = exc.user_message() if isinstance(exc, copilot_adapter.CopilotFailure) else "无法启动登录，请检查 CLI"
+            raise HTTPException(502, detail) from None
+        session_id = secrets.token_hex(16)
+        result = {"pending": True, "command": command}
+        if manual:
+            try:
+                result.update(auth_url=await read_url(proc), session_id=session_id)
+            except (TimeoutError, ValueError, OSError):
+                raise HTTPException(502, "未获取到授权链接，请尝试终端登录") from None
+        session = _sessions[provider] = Session(proc, session_id, command, stack.pop_all())
+        session.waiter = asyncio.create_task(watch(provider, session))
+        return result
 
 
 @api.post("/{provider}/login")
@@ -496,64 +586,7 @@ async def login(provider: Provider, body: Login, response: Response):
         elif body.mode == "api_key":
             await asyncio.to_thread(codex_key, checked(body.api_key))
         else:
-            manual = body.mode == "code"
-            try:
-                command = provider + " login"
-                prefix = [exe]
-                if provider == "copilot":
-                    home = config.resolve_copilot_home()
-                    env = await asyncio.to_thread(copilot_adapter.copilot_env, home=home)
-                    command = _copilot_login_command(exe, home)
-                    prefix = copilot_adapter._copilot_launch_prefix(exe)
-                    await _invalidate_copilot_probe()
-                else:
-                    env = cli_env()
-                proc = await asyncio.create_subprocess_exec(
-                    *prefix,
-                    "login",
-                    *(["--no-browser"] if manual else []),
-                    stdin=subprocess.PIPE if manual else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE if manual else subprocess.DEVNULL,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    **process_control.subprocess_isolation_kwargs(suspended=process_control.IS_WINDOWS),
-                )
-                if process_control.IS_WINDOWS:
-                    try:
-                        proc._neko_job = process_control.ProcessJob()
-                        proc._neko_job.start_suspended(proc.pid)
-                    except OSError:
-                        await stop(proc)
-                        raise
-            except (OSError, ValueError, copilot_adapter.RuntimeFailure) as exc:
-                detail = (
-                    exc.user_message()
-                    if isinstance(exc, copilot_adapter.CopilotFailure)
-                    else "无法启动登录，请检查 CLI"
-                )
-                raise HTTPException(502, detail) from None
-            session = Session(proc, secrets.token_hex(16))
-            result = {"pending": True, "command": command}
-            if manual:
-                try:
-                    result.update(
-                        auth_url=await read_url(proc), session_id=session.session_id
-                    )
-                except (
-                    TimeoutError,
-                    ValueError,
-                    OSError,
-                    asyncio.CancelledError,
-                ) as exc:
-                    await stop(proc)
-                    if isinstance(exc, asyncio.CancelledError):
-                        raise
-                    raise HTTPException(
-                        502, "未获取到授权链接，请尝试终端登录"
-                    ) from None
-            _sessions[provider] = session
-            session.waiter = asyncio.create_task(watch(provider, session))
-            return result
+            return await _launch_login(provider, exe, manual=body.mode == "code")
         await asyncio.to_thread(quotas.invalidate)
         return await asyncio.to_thread(probe, provider)
 

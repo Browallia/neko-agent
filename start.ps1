@@ -11,12 +11,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8 = '1'
-$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Root = $PSScriptRoot
 Set-Location -LiteralPath $Root
 
 $venvScripts = Join-Path $Root '.venv\Scripts'
 $toolsBin = Join-Path $Root '.tools\bin'
-$extraPaths = @($venvScripts, $toolsBin) | Where-Object { Test-Path $_ }
+$extraPaths = @($venvScripts, $toolsBin) | Where-Object { Test-Path -LiteralPath $_ }
 if ($extraPaths.Count -gt 0) {
     $env:PATH = (($extraPaths -join ';') + ';' + $env:PATH)
 }
@@ -24,8 +24,8 @@ if ($extraPaths.Count -gt 0) {
 $venvPython = Join-Path $venvScripts 'python.exe'
 $distIndex = Join-Path $Root 'frontend\dist\index.html'
 
-if (Test-Path (Join-Path $Root 'RELEASE_META.json')) {
-    if (-not (Test-Path $distIndex) -or -not (Test-Path $venvPython)) {
+if (Test-Path -LiteralPath (Join-Path $Root 'RELEASE_META.json')) {
+    if (-not (Test-Path -LiteralPath $distIndex) -or -not (Test-Path -LiteralPath $venvPython)) {
         [Console]::Error.WriteLine('Incomplete Neko Release: reinstall the archive with scripts\install.ps1.')
         exit 1
     }
@@ -35,21 +35,21 @@ if (Test-Path (Join-Path $Root 'RELEASE_META.json')) {
 
 $releaseMeta = Join-Path $Root 'frontend\dist\.neko-release-meta.json'
 $releasePython = Join-Path $Root 'frontend\dist\.neko-venv\Scripts\python.exe'
-if ((Test-Path $releaseMeta) -and (Test-Path $releasePython)) {
+if ((Test-Path -LiteralPath $releaseMeta) -and (Test-Path -LiteralPath $releasePython)) {
     & $releasePython -m backend.ops.server_runner @RunnerArgs
     exit $LASTEXITCODE
 }
 
-$needsBuild = -not (Test-Path $distIndex)
+$needsBuild = -not (Test-Path -LiteralPath $distIndex)
 if (-not $needsBuild) {
-    $distTime = (Get-Item $distIndex).LastWriteTimeUtc
+    $distTime = (Get-Item -LiteralPath $distIndex).LastWriteTimeUtc
     $frontendIndex = Join-Path $Root 'frontend\index.html'
-    if ((Test-Path $frontendIndex) -and ((Get-Item $frontendIndex).LastWriteTimeUtc -gt $distTime)) {
+    if ((Test-Path -LiteralPath $frontendIndex) -and ((Get-Item -LiteralPath $frontendIndex).LastWriteTimeUtc -gt $distTime)) {
         $needsBuild = $true
     } else {
         $srcDir = Join-Path $Root 'frontend\src'
-        if (Test-Path $srcDir) {
-            $newer = Get-ChildItem -Path $srcDir -File -Recurse |
+        if (Test-Path -LiteralPath $srcDir) {
+            $newer = Get-ChildItem -LiteralPath $srcDir -File -Recurse |
                 Where-Object { $_.LastWriteTimeUtc -gt $distTime } |
                 Select-Object -First 1
             if ($null -ne $newer) {
@@ -60,9 +60,9 @@ if (-not $needsBuild) {
 }
 
 if ($needsBuild) {
-    Push-Location (Join-Path $Root 'frontend')
+    Push-Location -LiteralPath (Join-Path $Root 'frontend')
     try {
-        if (-not (Test-Path 'node_modules')) {
+        if (-not (Test-Path -LiteralPath 'node_modules')) {
             npm ci
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
@@ -73,6 +73,6 @@ if ($needsBuild) {
     }
 }
 
-$python = if (Test-Path $venvPython) { $venvPython } else { 'python' }
+$python = if (Test-Path -LiteralPath $venvPython) { $venvPython } else { 'python' }
 & $python -m backend.ops.server_runner @RunnerArgs
 exit $LASTEXITCODE

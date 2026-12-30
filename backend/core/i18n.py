@@ -222,6 +222,14 @@ MESSAGES = {
         "请先安装或更新 GitHub Copilot。",
         "Install or update GitHub Copilot to continue.",
     ),
+    "copilot.wrapper": (
+        "无法安全启动此 Windows 脚本。请安装官方 @github/copilot，或将 [runtimes.copilot] 的 bin 设为原生 copilot.exe 路径。",
+        "This Windows launcher can’t run safely. Install the official @github/copilot package or set bin in [runtimes.copilot] to the native copilot.exe.",
+    ),
+    "copilot.context_tier": (
+        "GitHub Copilot 未接受长上下文设置。请更新 Copilot 或切换回默认上下文后重试。",
+        "GitHub Copilot didn’t accept the longer context. Update Copilot or switch to the default context and try again.",
+    ),
     "copilot.sign_in": (
         "请在 Neko 中重新登录 GitHub Copilot。",
         "Sign in to GitHub Copilot again in Neko.",

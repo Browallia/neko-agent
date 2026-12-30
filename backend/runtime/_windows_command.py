@@ -12,7 +12,8 @@ from time import sleep
 from backend.core import fs_security, process_control
 from backend.runtime.development import TOOL_ROOTS
 
-_PREAMBLE = """$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+_PREAMBLE = """$ProgressPreference = 'SilentlyContinue'
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 try { [Console]::OutputEncoding = $OutputEncoding } catch {}
 $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'
 """

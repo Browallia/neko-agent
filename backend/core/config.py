@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+from backend.core.storage_acl import ensure_data_directory
 from backend.safety.secret_detector import contains_secret
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -100,6 +101,21 @@ def _detect_binary(env_name: str, fallback_names: tuple[str, ...]) -> str:
     return ""
 
 
+def detect_copilot_binary() -> str:
+    if os.name == "nt":
+        candidates = ["copilot"]
+        if local := os.getenv("LOCALAPPDATA"):
+            candidates.extend(
+                str(Path(local) / "Programs" / folder / "copilot.exe")
+                for folder in ("GitHub Copilot", "GitHub Copilot CLI", "Copilot")
+            )
+        if roaming := os.getenv("APPDATA"):
+            candidates.append(str(Path(roaming) / "npm" / "copilot.cmd"))
+    else:
+        candidates = ["~/.local/bin/copilot", "copilot", "/opt/homebrew/bin/copilot", "/usr/local/bin/copilot"]
+    return _detect_binary("COPILOT_BIN", tuple(candidates))
+
+
 AGY_BIN = _detect_binary("AGY_BIN", ("~/.local/bin/agy", "agy"))
 CODEX_BIN = _detect_binary(
     "CODEX_BIN",
@@ -110,7 +126,7 @@ CODEX_BIN = _detect_binary(
     ),
 )
 CLAUDE_BIN = _detect_binary("CLAUDE_BIN", ("~/.local/bin/claude", "claude"))
-COPILOT_BIN = _detect_binary("COPILOT_BIN", ("~/.local/bin/copilot", "copilot"))
+COPILOT_BIN = detect_copilot_binary()
 DSH_DEFAULT_MODEL = os.getenv("DSH_DEFAULT_MODEL", "deepseek-chat").strip() or "deepseek-chat"
 AGY_DEFAULT_MODEL = os.getenv("AGY_DEFAULT_MODEL", "default").strip() or "default"
 CODEX_DEFAULT_MODEL = os.getenv("CODEX_DEFAULT_MODEL", "default").strip() or "default"
@@ -170,14 +186,19 @@ SUBTASK_CONCURRENCY = max(1, min(16, int(os.getenv("SUBTASK_CONCURRENCY", "16") 
 def router_workspace() -> Path:
     """Return the persistent, stable workspace directory for main-chat CLI sessions."""
     ws = ROOT / "router_workspace"
-    ws.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_data_directory(ws)
     for target_name in ("memory", "uploads"):
         target = ROOT / target_name
-        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ensure_data_directory(target)
         link = ws / target_name
         if not link.exists() and not link.is_symlink():
             try:
-                link.symlink_to(target)
+                if os.name == "nt":
+                    from backend.ops.win_junction import create_junction
+
+                    create_junction(link, target)
+                else:
+                    link.symlink_to(target)
             except OSError:
                 pass
     return ws

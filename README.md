@@ -158,7 +158,9 @@ python -m venv .venv
 
 Visit `http://127.0.0.1:8000`. Windows supports confined workspace file tools and native PowerShell `run_command`. Standard permissions require confirmation of the specific command. Commands start in the workspace with a private temporary profile and a Windows Job Object, but do **not** run in a filesystem sandbox. See the [deployment guide](docs/deployment-and-ops.md#原生-windows-执行边界).
 
-**Manual upgrades only** — version checks and graceful restart remain available. Stop Neko first and back up the data directory. From the Release installation root run `.\current\scripts\install.ps1 -InstallDir .`; for source, run `git pull --ff-only`, `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`, `npm --prefix frontend ci` and `npm --prefix frontend run build` in order. Restart with the same data directory or service manager after all steps succeed.
+**Upgrades** — managed Windows Release installations support in-app updates and rollback when the restart policy allows them. Source checkouts and unmanaged copies require manual updates. For a manual upgrade, stop Neko and back up the data directory. From the Release installation root run `.\current\scripts\install.ps1 -InstallDir .`; for source, run `git pull --ff-only`, `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`, `npm --prefix frontend ci` and `npm --prefix frontend run build` in order. Restart with the same data directory or service manager after all steps succeed.
+
+The Windows installer prefers `py -3`, skips Microsoft Store aliases, and checks Python before reusing a cached environment. If you replace Python, rerun the installer to prepare an environment for the new interpreter.
 
 Windows requires a private NTFS data directory. Neko creates a missing data directory with access for the running account. An existing directory must be owned by that account, block inheritance from its parent, and grant the account full control inherited by files and folders. SYSTEM and Administrators may also have access. Neko refuses to start if it finds broad access on the data root or managed data such as SQLite files and uploads. Keep the parent directory trusted; do not recursively reset ACLs. With Neko stopped, review the affected files or migrate to a new private directory under the service account.
 
@@ -172,6 +174,8 @@ Windows requires a private NTFS data directory. Neko creates a missing data dire
 ```
 
 `-Apply` prompts through WinSW and starts the service; without it the XML is a preview with an empty password placeholder. Never store a password in source control. `Restart-Service neko-agent` and `Stop-Service neko-agent` use an authenticated graceful shutdown; the service manager owns the next instance. Alternatively, use `-Manager startup-task -TaskXml` to inspect an unattended task, or `-Apply` to register it with the account prompt.
+
+For parallel WinSW or NSSM installations, pass `-ServiceName` to `install-service.ps1` (default `neko-agent`, 1–64 ASCII letters, digits, `.`, `_` or `-`). Give each instance a separate port, data directory and configuration file. Scheduled tasks use `-TaskName` instead.
 
 `-Manager nssm` and `scripts\install.ps1 -Service nssm` only preview commands. Supply the same non-System `-ServiceUser`, restrict checkout or installation write access to that account and Administrators, and replace the password placeholder locally. Do not start the service unless `ObjectName` was set successfully.
 
@@ -256,7 +260,7 @@ Click the version number at the bottom of the sidebar or open **Models & Quota �
 | Release (`current/start.sh`) | Switches release slots while keeping persistent data outside the slot; supports rollback. |
 | Git source (`./start.sh`) | Fast-forwards to the target release tag when tracking upstream with a clean working tree. If source is already on the target commit while the process runs an older build, rebuilds artifacts/dependencies and switches in place (no prior source slot for automatic rollback). |
 | Managed services & containers | `systemd` defaults to read-only checks in the web UI—run updates from a terminal outside the service. Container images and externally managed deploys should upgrade through their normal deployment flow. |
-| Windows (`.\start.ps1` / `.\current\start.ps1`) | Manual upgrades only; version checks and graceful restart remain available (see the Windows section above). |
+| Windows (`.\start.ps1` / `.\current\start.ps1`) | Managed Release slots support updates and rollback; update other installations manually (see the Windows section above). |
 
 Web-triggered updates require direct localhost access (when loopback passwordless mode is enabled) or the master token; paired device tokens cannot trigger updates. You can also run the CLI from your install directory:
 

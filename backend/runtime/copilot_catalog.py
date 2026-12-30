@@ -4,24 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any
 
 from backend.core import config, fs_security
-from backend.safety.secret_detector import redact_secrets
+from backend.safety.secret_detector import redact_peer_text, safe_identifier
 
-DEFAULT_MODELS: tuple[str, ...] = (
-    "auto",
-    "gpt-6.3-astra",
-    "gpt-6.2-sol",
-    "gpt-6.1-sol",
-    "gpt-5.3-codex",
-    "gemini-4-neon",
-    "gemini-4-carbon",
-    "grok-4.7",
-    "mai-code-2",
-)
+DEFAULT_MODELS = ("auto",)
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 ALL_REASONING_EFFORTS: tuple[str, ...] = (
     "none",
@@ -48,6 +40,12 @@ _CACHED_MODELS: list[str] = []
 _CACHED_EFFORTS: dict[str, tuple[str, ...]] = {}
 _CACHED_META: dict[str, dict[str, Any]] = {}
 _CACHED_CONTEXT_TIERS: tuple[str, ...] = CONTEXT_TIERS
+_PROMPT_IMAGES: bool | None = None
+
+
+def _model_id(value: Any) -> str:
+    mid = safe_identifier(value)
+    return mid if _MODEL_ID.fullmatch(mid) else ""
 
 
 def options() -> dict[str, Any]:
@@ -113,6 +111,7 @@ def _vision_flag(item: dict[str, Any]) -> bool | None:
 
 def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None = None) -> None:
     """Persist live model catalog and config options discovered from ACP session/new."""
+    global _PROMPT_IMAGES, _CACHED_CONTEXT_TIERS
     if not isinstance(payload, dict):
         return
     models_out: list[str] = []
@@ -122,23 +121,21 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
         for item in models_block.get("availableModels") or ():
             if not isinstance(item, dict):
                 continue
-            mid = str(item.get("modelId") or "").strip()
+            mid = _model_id(item.get("modelId"))
             if not mid:
                 continue
             models_out.append(mid)
             entry_meta: dict[str, Any] = {}
             if isinstance(item.get("name"), str):
-                entry_meta["name"] = redact_secrets(item["name"], "[已隐藏]")
+                entry_meta["name"] = redact_peer_text(item["name"])
             if isinstance(item.get("description"), str):
-                entry_meta["description"] = redact_secrets(item["description"], "[已隐藏]")
+                entry_meta["description"] = redact_peer_text(item["description"])
             raw_meta = item.get("_meta")
             if isinstance(raw_meta, dict):
                 if isinstance(raw_meta.get("copilotUsage"), str):
-                    entry_meta["usage"] = redact_secrets(raw_meta["copilotUsage"], "[已隐藏]")
+                    entry_meta["usage"] = redact_peer_text(raw_meta["copilotUsage"])
                 if isinstance(raw_meta.get("copilotPriceCategory"), str):
-                    entry_meta["price_category"] = redact_secrets(
-                        raw_meta["copilotPriceCategory"], "[已隐藏]"
-                    )
+                    entry_meta["price_category"] = redact_peer_text(raw_meta["copilotPriceCategory"])
             if (vision := _vision_flag(item)) is not None:
                 entry_meta["supports_vision"] = vision
             meta_out[mid] = entry_meta
@@ -153,7 +150,7 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
             from_options = not models_out
             for choice in opt.get("options") or ():
                 if isinstance(choice, dict) and isinstance(choice.get("value"), str):
-                    mid = choice["value"].strip()
+                    mid = _model_id(choice["value"])
                     if from_options and mid:
                         models_out.append(mid)
                     if mid in models_out and (vision := _vision_flag(choice)) is not None:
@@ -169,26 +166,24 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
                 if isinstance(val, str) and val.strip() in CONTEXT_TIERS:
                     tiers_list.append(val.strip())
 
-    if not models_out and not efforts_list and not tiers_list:
-        return
-    if prompt_images is False:
-        for mid in models_out:
-            meta_out.setdefault(mid, {})["supports_vision"] = False
-
     with _LOCK:
+        if prompt_images is not None:
+            _PROMPT_IMAGES = prompt_images
+        if not models_out and not efforts_list and not tiers_list:
+            return
         if models_out:
             _CACHED_MODELS[:] = list(dict.fromkeys(models_out))
+            _CACHED_META.clear()
             _CACHED_META.update(meta_out)
         if efforts_list:
             efforts_tuple = tuple(dict.fromkeys(efforts_list))
             _CACHED_EFFORTS["*"] = efforts_tuple
             current_model = ""
-            if isinstance(models_block, dict) and isinstance(models_block.get("currentModelId"), str):
-                current_model = models_block["currentModelId"].strip()
+            if isinstance(models_block, dict):
+                current_model = _model_id(models_block.get("currentModelId"))
             if current_model:
                 _CACHED_EFFORTS[current_model] = efforts_tuple
         if tiers_list:
-            global _CACHED_CONTEXT_TIERS
             _CACHED_CONTEXT_TIERS = tuple(dict.fromkeys(tiers_list))
         snapshot = {
             "models": list(_CACHED_MODELS),
@@ -209,18 +204,17 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
 
 def choices() -> list[str]:
     settings = options()
-    default = str(settings.get("model") or config.COPILOT_DEFAULT_MODEL or "auto").strip()
+    default = _model_id(settings.get("model") or config.COPILOT_DEFAULT_MODEL) or "auto"
     configured = settings.get("models")
-    if isinstance(configured, list) and any(isinstance(m, str) and m.strip() for m in configured):
-        base = [m.strip() for m in configured if isinstance(m, str) and m.strip()]
-    else:
+    base = [mid for m in configured if (mid := _model_id(m))] if isinstance(configured, list) else []
+    if not base:
         with _LOCK:
             cached = list(_CACHED_MODELS)
         if not cached:
             disk = _load_disk_cache()
             disk_models = disk.get("models")
             if isinstance(disk_models, list):
-                cached = [m.strip() for m in disk_models if isinstance(m, str) and m.strip()]
+                cached = [mid for m in disk_models if (mid := _model_id(m))]
                 with _LOCK:
                     if cached and not _CACHED_MODELS:
                         _CACHED_MODELS[:] = cached
@@ -243,10 +237,6 @@ def efforts(model: str) -> tuple[str, ...]:
         selected = disk_efforts.get(m) or disk_efforts.get("*")
         if isinstance(selected, list) and selected:
             return tuple(str(x) for x in selected if str(x) in ALL_REASONING_EFFORTS)
-    if "carbon" in m:
-        return ("low", "medium", "high")
-    if "5.3-codex" in m or "neon" in m or "hydrogen" in m or "grok" in m:
-        return ("low", "medium", "high", "xhigh")
     return DEFAULT_REASONING_EFFORTS
 
 
@@ -261,18 +251,22 @@ def model_meta() -> dict[str, dict[str, Any]]:
             return dict(_CACHED_META)
     disk = _load_disk_cache()
     raw = disk.get("meta")
-    return dict(raw) if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if _model_id(k) and isinstance(v, dict)}
 
 
 def supports_vision(model: str = "") -> bool:
     mid = (model or "").strip()
     if mid in ("", "default"):
         mid = choices()[0]
+    with _LOCK:
+        if _PROMPT_IMAGES is False:
+            return False
+        if mid == "auto":
+            return _PROMPT_IMAGES is True and _vision_flag(_CACHED_META.get(mid, {})) is not False
     entry = model_meta().get(mid)
-    if isinstance(entry, dict) and (flag := _vision_flag(entry)) is not None:
-        return flag
-    # Older ACP catalogs only list models. The live handshake still has the final veto.
-    return mid in DEFAULT_MODELS or mid in choices()
+    return isinstance(entry, dict) and _vision_flag(entry) is True
 
 
 def record_usage_sample(sample: dict[str, Any]) -> None:
@@ -307,8 +301,8 @@ def record_usage_sample(sample: dict[str, Any]) -> None:
             if isinstance(val, (int, float)) and val > 0:
                 current[key] = round(float(current.get(key, 0.0)) + float(val), 4)
         current["turns"] = int(current.get("turns", 0)) + 1
-        if isinstance(sample.get("model"), str) and sample["model"]:
-            current["last_model"] = sample["model"]
+        if model := _model_id(sample.get("model")):
+            current["last_model"] = model
 
         try:
             fs_security.ensure_private_dir(path.parent)

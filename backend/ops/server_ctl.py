@@ -169,21 +169,44 @@ def _read_control_secret(secret_file: str) -> str:
     return secret
 
 
+def _live_service_registration(server):
+    if not runtime.has_identity(server) or not server.get("control_port"):
+        return False
+    if "control_identity" not in server:  # Older registrations still authenticate started_at.
+        return process_control.process_alive(server["pid"])
+    identity = server["control_identity"]
+    return bool(identity and process_control.process_identity(server["pid"]) == identity)
+
+
 def _request_service_stop(path):
     # SCM can request a stop immediately after WinSW starts, before the
     # runner has published its authenticated control endpoint.
     deadline = time.monotonic() + 15
-    while True:
+    while time.monotonic() < deadline:
         with runtime.private_config(path / "server.json") as source:
             server = json.load(source) if source else None
-        if runtime.has_identity(server) and server.get("control_port"):
-            return request(server, {"action": "service_stop"})
-        if time.monotonic() >= deadline:
-            raise RestartError("missing WinSW server registration")
-        time.sleep(POLL)
+        if _live_service_registration(server):
+            try:
+                return request(server, {"action": "service_stop"}, deadline=deadline)
+            except (ConnectionRefusedError, FileNotFoundError):
+                # An old registration or its secret can outlive the listener.
+                # Never retry a rejected or already transmitted stop request.
+                pass
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(POLL, remaining))
+    raise RestartError("missing WinSW server registration")
 
 
-def request(server, payload):
+def request(server, payload, *, deadline=None):
+    def remaining():
+        if deadline is None:
+            return 5
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise RestartError("WinSW service stop deadline expired")
+        return min(5, budget)
+
     if server.get("control_port"):
         host = str(server.get("control_host") or "127.0.0.1")
         port = server.get("control_port")
@@ -197,8 +220,8 @@ def request(server, payload):
         ):
             raise RestartError("invalid loopback control endpoint")
         secret = _read_control_secret(secret_file)
-        with socket.create_connection((host, port), timeout=5) as connection:
-            connection.settimeout(5)
+        with socket.create_connection((host, port), timeout=remaining()) as connection:
+            connection.settimeout(remaining())
             body = {**payload, "started_at": server["started_at"], "control_secret": secret}
             connection.sendall(json.dumps(body).encode() + b"\n")
             with connection.makefile("rb") as stream:

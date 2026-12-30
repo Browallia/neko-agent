@@ -7,14 +7,16 @@ import json
 import os
 import sys
 import threading
+import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import Response
+from fastapi import HTTPException, Response
 
-from backend.core import config, file_lock, i18n, storage
+from backend.core import config, file_lock, i18n, process_control, storage
 from backend.runtime import (
     adapters,
     app_mcp,
@@ -52,12 +54,14 @@ def _isolate_agent_root(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ROOT", tmp_path / "agent_root")
     monkeypatch.setattr(copilot_catalog, "_CACHED_MODELS", [])
     monkeypatch.setattr(copilot_catalog, "_CACHED_META", {})
+    monkeypatch.setattr(copilot_catalog, "_CACHED_EFFORTS", {})
+    monkeypatch.setattr(copilot_catalog, "_PROMPT_IMAGES", None)
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.delenv(key, raising=False)
 
 
-def _write_fake_copilot(tmp_path: Path, mode: str, record_file: Path) -> str:
-    """Create a cross-platform fake `copilot` executable (.cmd wrapper on Windows, script on POSIX)."""
+def _write_fake_copilot(tmp_path: Path, mode: str, record_file: Path, monkeypatch) -> str:
+    """Launch the ACP test peer through Python directly, without any shell shims."""
     header = (
         f"MODE = {mode!r}\n"
         f"RECORD_FILE = {str(record_file)!r}\n"
@@ -65,15 +69,9 @@ def _write_fake_copilot(tmp_path: Path, mode: str, record_file: Path) -> str:
     script_body = header + FAKE_ACP_SERVER
     py_script = tmp_path / f"fake_copilot_{mode}.py"
     py_script.write_text(script_body, encoding="utf-8")
-    if sys.platform == "win32":
-        wrapper = tmp_path / f"copilot_{mode}.cmd"
-        python = getattr(sys, "_base_executable", sys.executable)
-        wrapper.write_text(f'@echo off\r\n"{python}" "{py_script}" %*\r\n', encoding="utf-8", newline="")
-        return str(wrapper)
-    wrapper = tmp_path / f"copilot_{mode}"
-    wrapper.write_text(f"#!{sys.executable}\n" + script_body, encoding="utf-8")
-    wrapper.chmod(0o755)
-    return str(wrapper)
+    resolve = copilot_mod._copilot_launch_prefix
+    monkeypatch.setattr(copilot_mod, "_copilot_launch_prefix", lambda exe: [*resolve(exe), str(py_script)])
+    return getattr(sys, "_base_executable", sys.executable) if sys.platform == "win32" else sys.executable
 
 
 FAKE_ACP_SERVER = r'''
@@ -89,6 +87,11 @@ mode = MODE
 rec = Path(RECORD_FILE)
 rec.write_text(json.dumps({"argv": args, "copilot_home": os.environ.get("COPILOT_HOME", "")}), encoding="utf-8")
 if args == ["login"]:
+    if mode == "login_tree":
+        import subprocess, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(40)"])
+        rec.with_suffix(".child").write_text(str(child.pid))
+        time.sleep(40)
     sys.exit(0)
 
 def receive():
@@ -126,6 +129,9 @@ while True:
     rid = pkt.get("id")
     method = pkt.get("method")
     params = pkt.get("params") or {}
+
+    if mode == "silent_" + method.removeprefix("session/"):
+        continue
 
     if method == "initialize":
         steering_ok = mode != "no_steering"
@@ -171,9 +177,9 @@ while True:
                 "models": {
                     "availableModels": [
                         {"modelId": "auto", "name": "Auto"},
-                        {"modelId": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "_meta": {"copilotUsage": "1x"}},
+                        {"modelId": "copilot-test-model", "name": "Test model", "vision": True, "_meta": {"copilotUsage": "1x"}},
                     ],
-                    "currentModelId": "gpt-6.2-sol",
+                    "currentModelId": "copilot-test-model",
                 },
                 "configOptions": [
                     {
@@ -197,11 +203,16 @@ while True:
             send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": session_id}})
 
     elif method == "session/set_config_option":
+        if mode == "reject_tier":
+            reject(rid)
+            continue
         (rec.parent / "config_option.json").write_text(json.dumps(params), encoding="utf-8")
         send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
 
     elif method == "session/prompt":
         turn_count += 1
+        if mode == "config_update":
+            update(sessionUpdate="config_option_update", configOptions=[{"id":"model","options":[{"value":"copilot-pro"}]}])
         prompt_text = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
         if mode == "reject_prompt":
             reject(rid)
@@ -373,7 +384,7 @@ while True:
 
 def _fake(tmp_path, monkeypatch, mode):
     record = tmp_path / "copilot.json"
-    monkeypatch.setattr(config, "COPILOT_BIN", _write_fake_copilot(tmp_path, mode, record))
+    monkeypatch.setattr(config, "COPILOT_BIN", _write_fake_copilot(tmp_path, mode, record, monkeypatch))
     return record
 
 
@@ -433,9 +444,75 @@ def test_elicitation_form_maps_to_neko_decision_card_and_back():
     }
 
 
+def test_unsolicited_form_is_declined_without_a_dead_card(tmp_path, monkeypatch, caplog):
+    turn = _turn(tmp_path, main_session=True)
+    conn = copilot_mod.Connection(turn, {}, home=tmp_path)
+    conn.activate(turn)
+    conn.context = tmp_path / "context.json"
+    conn.context.write_text("{}", encoding="utf-8")
+    conn.request_lock = tmp_path / "requests.lock"
+    conn.request_lock.touch()
+    monkeypatch.setattr(app_mcp, "execute_mcp_call", lambda *a: pytest.fail("unexpected decision card"))
+    packet = {"method": "elicitation/create", "params": {
+        "mode": "form", "requestedSchema": {"properties": {"answer": {"type": "boolean"}}},
+    }}
+    with caplog.at_level("INFO", logger=copilot_mod.__name__):
+        assert asyncio.run(conn._handle_server_request(packet)) == {"action": "decline"}
+    assert "no interactive responder" in caplog.text
+
+
+@pytest.mark.parametrize("method", ["new", "load", "set_config_option"])
+def test_silent_session_setup_is_bounded_even_without_a_turn_deadline(tmp_path, monkeypatch, method):
+    record = _fake(tmp_path, monkeypatch, "silent_" + method)
+    monkeypatch.setattr(copilot_mod, "SETUP_SECONDS", 0.25)
+    if method == "set_config_option":
+        monkeypatch.setenv("COPILOT_CONTEXT_TIER", "long_context")
+    turn = replace(_turn(tmp_path, session_id="saved" if method == "load" else ""), timeout=0)
+    with pytest.raises(copilot_mod.CopilotFailure) as error:
+        asyncio.run(asyncio.wait_for(_collect(adapters.get_adapter("copilot").stream(turn)), 5))
+    assert error.value.message_key == "chat.timeout"
+    assert "session/" + method in [p["method"] for p in _wire(record)]
+    assert not _prompts(record)
+
+
+def test_rejected_long_context_never_runs_a_default_tier_prompt(tmp_path, monkeypatch):
+    record = _fake(tmp_path, monkeypatch, "reject_tier")
+    monkeypatch.setenv("COPILOT_CONTEXT_TIER", "long_context")
+    with pytest.raises(copilot_mod.CopilotFailure) as failure:
+        asyncio.run(_collect(adapters.get_adapter("copilot").stream(_turn(tmp_path))))
+    assert "context" in failure.value.user_message("en") and "长上下文" in failure.value.user_message("zh")
+    assert not _prompts(record)
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_home_and_catalog_writes_stay_off_the_loop(tmp_path, monkeypatch, resident):
+    _fake(tmp_path, monkeypatch, "config_update")
+    observed = []
+    home = copilot_mod.ensure_isolated_home
+    update = copilot_catalog.update_from_session
+
+    def observe(fn):
+        def run(*args, **kwargs):
+            observed.append((fn, threading.get_ident()))
+            return fn(*args, **kwargs)
+        return run
+
+    monkeypatch.setattr(copilot_mod, "ensure_isolated_home", observe(home))
+    monkeypatch.setattr(copilot_catalog, "update_from_session", observe(update))
+
+    async def scenario():
+        async with copilot_mod.resident_scope():
+            await _collect(adapters.get_adapter("copilot").stream(_turn(tmp_path, main_session=resident)))
+
+    asyncio.run(scenario())
+    assert [fn for fn, _ in observed] == [home, update, update]
+    assert all(worker != threading.get_ident() for _, worker in observed)
+    assert "copilot-pro" in copilot_catalog.choices()
+
+
 def test_copilot_acp_handshake_queue_subagent_isolation_and_catalog(tmp_path, monkeypatch):
     record_file = tmp_path / "record.json"
-    fake_bin = _write_fake_copilot(tmp_path, "normal", record_file)
+    fake_bin = _write_fake_copilot(tmp_path, "normal", record_file, monkeypatch)
     monkeypatch.setattr(config, "COPILOT_BIN", fake_bin)
     monkeypatch.setenv("COPILOT_CONTEXT_TIER", "long_context")
 
@@ -458,7 +535,7 @@ def test_copilot_acp_handshake_queue_subagent_isolation_and_catalog(tmp_path, mo
     assert adapter is not None
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": "Hello Copilot"}],
-        model="gpt-6.2-sol",
+        model="copilot-test-model",
         effort="high",
         workdir=str(tmp_path),
         sandbox="read-only",
@@ -496,13 +573,13 @@ def test_copilot_acp_handshake_queue_subagent_isolation_and_catalog(tmp_path, mo
     cfg_opt = json.loads((tmp_path / "config_option.json").read_text(encoding="utf-8"))
     assert cfg_opt["configId"] == "contextTier"
     assert cfg_opt["value"] == "long_context"
-    assert "gpt-6.2-sol" in copilot_catalog.choices()
+    assert "copilot-test-model" in copilot_catalog.choices()
 
 
 @pytest.mark.parametrize("mode", ["steering_injected", "steering_prompt_required"])
 def test_copilot_acp_in_place_steering_and_prompt_required_fallback(tmp_path, monkeypatch, mode):
     record_file = tmp_path / "record.json"
-    fake_bin = _write_fake_copilot(tmp_path, mode, record_file)
+    fake_bin = _write_fake_copilot(tmp_path, mode, record_file, monkeypatch)
     monkeypatch.setattr(config, "COPILOT_BIN", fake_bin)
 
     pending = [SteerMessage(id=99, text="Change direction now")]
@@ -542,11 +619,12 @@ def test_copilot_acp_in_place_steering_and_prompt_required_fallback(tmp_path, mo
     assert "--disable-builtin-mcps" in rec["argv"]
     init_params = json.loads((tmp_path / "init_params.json").read_text(encoding="utf-8"))
     assert init_params["clientCapabilities"]["_meta"]["github.com/copilot"]["interactive"] is True
+    assert "elicitation" not in init_params["clientCapabilities"]
 
 
 def test_copilot_acp_session_load_and_stale_fallback(tmp_path, monkeypatch):
     record_file = tmp_path / "record.json"
-    fake_bin = _write_fake_copilot(tmp_path, "normal", record_file)
+    fake_bin = _write_fake_copilot(tmp_path, "normal", record_file, monkeypatch)
     monkeypatch.setattr(config, "COPILOT_BIN", fake_bin)
 
     adapter = adapters.get_adapter("copilot")
@@ -579,9 +657,9 @@ def test_copilot_acp_session_load_and_stale_fallback(tmp_path, monkeypatch):
     assert "--allow-all-tools" not in rec["argv"]
 
 
-def test_windows_npm_loader_unwraps_official_shim_only(tmp_path, monkeypatch):
+def test_windows_npm_loader_passes_literal_arguments_without_a_shell(tmp_path, monkeypatch):
     monkeypatch.setattr(copilot_mod.process_control, "IS_WINDOWS", True)
-    npm_dir = tmp_path / "npm"
+    npm_dir = tmp_path / "A&B" / "npm"
     loader = npm_dir / "node_modules" / "@github" / "copilot" / "npm-loader.js"
     loader.parent.mkdir(parents=True)
     loader.write_text("// stub loader\n", encoding="utf-8")
@@ -591,14 +669,109 @@ def test_windows_npm_loader_unwraps_official_shim_only(tmp_path, monkeypatch):
     official_cmd.write_text("@echo off\n", encoding="utf-8")
 
     # Official npm shim unwraps directly to [node.exe, npm-loader.js]
-    assert copilot_mod._copilot_launch_prefix(str(official_cmd)) == [str(node_exe), str(loader)]
+    prefix = [str(node_exe), str(loader)]
+    assert copilot_mod._copilot_launch_prefix(str(official_cmd)) == prefix
+    config_path = npm_dir / "A&B ^100%!.json"
+    argv = copilot_mod._build_acp_argv(str(official_cmd), _turn(tmp_path), mcp_config_path=config_path)
+    assert argv[:2] == prefix and argv[argv.index("--additional-mcp-config") + 1] == f"@{config_path}"
+    launches = []
 
-    # Custom/test .cmd without sibling loader or known wrapper markers is NOT hijacked
-    custom_dir = tmp_path / "custom"
-    custom_dir.mkdir()
-    custom_cmd = custom_dir / "fake_copilot.cmd"
-    custom_cmd.write_text("@echo off\npython fake.py %*\n", encoding="utf-8")
-    assert copilot_mod._copilot_launch_prefix(str(custom_cmd)) == [str(custom_cmd)]
+    @asynccontextmanager
+    async def capture(argv, *args, **kwargs):
+        launches.append(argv)
+        yield SimpleNamespace(stdout=None, wait=lambda: asyncio.sleep(0))
+
+    async def login():
+        try:
+            result = await providers.login("copilot", providers.Login(), Response())
+            await providers._sessions["copilot"].waiter
+            assert str(official_cmd) not in result["command"]
+            assert str(loader) in result["command"]
+        finally:
+            await providers.shutdown()
+
+    monkeypatch.setattr(config, "COPILOT_BIN", str(official_cmd))
+    monkeypatch.setattr(providers, "managed_process", capture)
+    asyncio.run(login())
+    assert launches == [[*prefix, "login"]]
+    assert quotas.fetch("copilot")["cumulative"]
+    monkeypatch.setattr(copilot_mod.fs_security, "is_owned_by_current_user", lambda **kw: False)
+    with pytest.raises(copilot_mod.CopilotAcpUnavailable):
+        copilot_mod._copilot_launch_prefix(str(official_cmd))
+
+
+def test_local_npm_bin_is_confined_to_a_verified_package(tmp_path, monkeypatch):
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    modules = tmp_path / "node_modules"
+    shim = modules / ".bin" / "copilot.cmd"
+    shim.parent.mkdir(parents=True)
+    shim.write_text("@echo off\n", encoding="utf-8")
+    node = shim.parent / "node.exe"
+    node.touch()
+    package = modules / "@github" / "copilot"
+    entry = package / "bin" / "cli.mjs"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    manifest = package / "package.json"
+    manifest.write_text('{"name":"@github/copilot","bin":{"copilot":"./bin/cli.mjs"}}', encoding="utf-8")
+    assert copilot_mod._copilot_launch_prefix(str(shim)) == [str(node), str(entry)]
+    other = tmp_path / "other"
+    entry.parent.rename(other)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(other), str(entry.parent))
+    else:
+        entry.parent.symlink_to(other, target_is_directory=True)
+    with pytest.raises(copilot_mod.CopilotAcpUnavailable):
+        copilot_mod._copilot_launch_prefix(str(shim))
+
+
+@pytest.mark.parametrize("target", ["entry.mjs", "entry.cjs", "copilot.exe"])
+def test_windows_static_shim_accepts_only_confined_targets(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    root = tmp_path / "bin"
+    root.mkdir()
+    node = root / "node.exe"
+    node.touch()
+    shim = root / "copilot.bat"
+    entry = root / "app" / target
+    entry.parent.mkdir()
+    entry.touch()
+    command = "node " if target != "copilot.exe" else ""
+    shim.write_text(f'@echo off\n{command}"%~dp0app\\{target}" %*\n', encoding="utf-8")
+    assert copilot_mod._copilot_launch_prefix(str(shim)) == ([str(node)] if command else []) + [str(entry)]
+    (tmp_path / target).touch()
+    shim.write_text(f'{command}"%~dp0..\\{target}" %*', encoding="utf-8")
+    with pytest.raises(copilot_mod.CopilotAcpUnavailable):
+        copilot_mod._copilot_launch_prefix(str(shim))
+
+
+@pytest.mark.parametrize("suffix", [".cmd", ".BAT"])
+def test_windows_unknown_wrapper_is_never_executed(tmp_path, monkeypatch, suffix):
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    wrapper = tmp_path / ("copilot" + suffix)
+    wrapper.write_text("@echo off\npython fake.py %*\n", encoding="utf-8")
+    monkeypatch.setattr(config, "COPILOT_BIN", str(wrapper))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *a, **kw: pytest.fail("spawned batch file"))
+    with pytest.raises(copilot_mod.CopilotAcpUnavailable) as failure:
+        copilot_mod._build_acp_argv(str(wrapper), _turn(tmp_path), mcp_config_path=None)
+    assert "copilot.exe" in failure.value.user_message("en")
+    assert "copilot.exe" in quotas.fetch("copilot")["notice"]
+
+    async def scenario():
+        try:
+            assert not (await copilot_mod.probe_isolated_health()).available
+            status = await providers.probe_copilot_async()
+            assert status["status"] == "unavailable" and "command" not in status
+            assert status["requires_native_cli"]
+            with pytest.raises(HTTPException) as error:
+                await providers.login("copilot", providers.Login(), Response())
+            assert "copilot.exe" in error.value.detail
+        finally:
+            await providers.shutdown()
+
+    asyncio.run(scenario())
 
 
 def test_isolated_copilot_home_never_imports_personal_credentials(tmp_path, monkeypatch):
@@ -639,22 +812,66 @@ def test_stray_mcp_config_prevents_launch_even_during_probe(tmp_path, monkeypatc
 
 
 def test_vision_uses_model_metadata_and_live_capabilities(tmp_path, monkeypatch):
+    assert copilot_catalog.choices() == ["auto"]
+    assert not registry.supports_vision("copilot", "auto")
     copilot_catalog.update_from_session({"models": {"availableModels": [
-        {"modelId": "gpt-6.2-sol", "_meta": {"copilotSupportsVision": False}},
+        {"modelId": "copilot-test-model", "_meta": {"copilotSupportsVision": False}},
+        {"modelId": "no-capabilities"},
         {"modelId": "byok", "capabilities": {"supports": {"vision": True}}},
         {"modelId": "legacy", "input_modalities": ["text"]},
     ]}}, prompt_images=True)
     assert registry.supports_vision("copilot", "auto")
     assert registry.supports_vision("copilot", "byok")
-    assert not registry.supports_vision("copilot", "gpt-6.2-sol")
+    assert not registry.supports_vision("copilot", "copilot-test-model")
+    assert not registry.supports_vision("copilot", "no-capabilities")
     assert not registry.supports_vision("copilot", "legacy")
     assert not registry.supports_vision("copilot", "unlisted")
     monkeypatch.setattr(copilot_catalog, "_CACHED_META", {})
-    assert not registry.supports_vision("copilot", "gpt-6.2-sol")  # Persisted cache.
+    assert not registry.supports_vision("copilot", "copilot-test-model")  # Persisted cache.
     copilot_catalog.update_from_session({"configOptions": [
         {"id": "model", "options": [{"value": "auto", "_meta": {"supportsVision": True}}]},
     ]}, prompt_images=False)
     assert not registry.supports_vision("copilot", "default")
+
+
+def test_unknown_model_cannot_receive_images_despite_live_image_capability(tmp_path, monkeypatch):
+    record = _fake(tmp_path, monkeypatch, "normal")
+    turn = _turn(tmp_path, model="unlisted", images=[("image/png", b"image")])
+    with pytest.raises(copilot_mod.CopilotFailure) as error:
+        asyncio.run(_collect(adapters.get_adapter("copilot").stream(turn)))
+    assert error.value.message_key == "chat.no_vision" and not _prompts(record)
+
+
+def test_late_cli_install_is_discovered_unless_explicitly_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("COPILOT_BIN")
+    binary = tmp_path / "copilot.exe" if os.name == "nt" else tmp_path / ".local" / "bin" / "copilot"
+    binary.parent.mkdir(exist_ok=True, parents=True)
+    binary.touch(mode=0o755)
+    assert Path(copilot_mod.copilot_binary()) == binary
+    monkeypatch.setattr(config, "COPILOT_BIN", str(tmp_path / "removed"))
+    assert Path(copilot_mod.copilot_binary()) == binary
+    monkeypatch.setenv("COPILOT_BIN", "")
+    assert not copilot_mod.copilot_binary()
+
+
+def test_only_linux_interactive_auth_receives_the_local_session_bus(tmp_path, monkeypatch):
+    monkeypatch.setattr(process_control, "IS_WINDOWS", False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    runtime = "/run/test-session"
+    bus = f"unix:path={runtime}/bus"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", runtime)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", bus)
+    assert "DBUS_SESSION_BUS_ADDRESS" not in cli_env()
+    assert "DBUS_SESSION_BUS_ADDRESS" not in copilot_mod.copilot_env()
+    login = copilot_mod.copilot_env(interactive_auth=True)
+    assert login["DBUS_SESSION_BUS_ADDRESS"] == bus and login["XDG_RUNTIME_DIR"] == runtime
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", bus + ";tcp:host=example.invalid")
+    assert "DBUS_SESSION_BUS_ADDRESS" not in cli_env(interactive_auth=True)
 
 
 def test_copilot_rpc_channel_buffers_unsolicited_notifications_in_queued_packets():
@@ -846,7 +1063,7 @@ def test_permission_gate_canonical_mapping_rejects_spoofed_title_and_unmapped_to
 
 def test_async_probe_isolated_health_succeeds_and_cleans_up(tmp_path, monkeypatch):
     record_file = tmp_path / "probe_rec.json"
-    fake_bin = _write_fake_copilot(tmp_path, "normal", record_file)
+    fake_bin = _write_fake_copilot(tmp_path, "normal", record_file, monkeypatch)
     monkeypatch.setattr(config, "COPILOT_BIN", fake_bin)
     health = asyncio.run(copilot_mod.probe_isolated_health(timeout=15.0))
     assert health.available is True
@@ -1060,7 +1277,7 @@ def test_tools_disabled_restricts_visibility_and_rejects_native_reads(tmp_path, 
     conn.activate(turn)
     if attach_mcp:
         conn.mcp_config_path = tmp_path / "server.json"
-    argv = copilot_mod._build_acp_argv("copilot", turn, mcp_config_path=conn.mcp_config_path)
+    argv = copilot_mod._build_acp_argv(sys.executable, turn, mcp_config_path=conn.mcp_config_path)
     assert "--disable-builtin-mcps" in argv and "--trust-folder" not in argv
     assert {"read", "write", "shell", "url"} <= {argv[i + 1] for i, v in enumerate(argv) if v == "--deny-tool"}
     allowed = argv[argv.index("--available-tools") + 1]
@@ -1083,7 +1300,7 @@ def test_native_reads_always_use_policy_and_reject_external_servers(tmp_path, mo
     conn.session = "s1"
     conn.activate(turn)
     conn.mcp_config_path = tmp_path / "server.json"
-    argv = copilot_mod._build_acp_argv("copilot", turn, mcp_config_path=conn.mcp_config_path)
+    argv = copilot_mod._build_acp_argv(sys.executable, turn, mcp_config_path=conn.mcp_config_path)
     denied = {argv[i + 1] for i, v in enumerate(argv) if v == "--deny-tool"}
     assert {"write", "shell", "read(.env)", "read(.ssh/**)"} <= denied and "read" not in denied
     engine = policy.PolicyEngine()
@@ -1365,7 +1582,7 @@ def test_image_only_steer_sends_bytes_not_local_hints(tmp_path, monkeypatch):
     record = _fake(tmp_path, monkeypatch, "steering_injected")
     pending = [SteerMessage(2, "", (("image/png", b"image"),), image_hints=("local attachment path",))]
     hook = MidLoopSteerHook(lambda: list(pending), lambda ids: pending.clear(), lambda: 2)
-    turn = _turn(tmp_path, main_session=True, midloop_steer=hook, model="gpt-6.2-sol")
+    turn = _turn(tmp_path, main_session=True, midloop_steer=hook, model="copilot-test-model")
     events = asyncio.run(_collect(adapters.get_adapter("copilot").stream(turn)))
     steer, = [p["params"]["prompt"] for p in _wire(record) if p.get("method") == "_session/steering"]
     assert steer == [{"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="}]
@@ -1793,6 +2010,66 @@ def test_panel_probe_coalesces_waiters_and_finishes_in_background(tmp_path, monk
     asyncio.run(scenario())
 
 
+def test_worker_readiness_schedules_one_server_probe_when_cold_or_expired(tmp_path, monkeypatch):
+    _fake(tmp_path, monkeypatch, "normal")
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(providers, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    async def scenario():
+        calls = []
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def health(**kwargs):
+            calls.append(asyncio.get_running_loop())
+            started.set()
+            await finish.wait()
+            return RuntimeHealth(True, "ready")
+
+        monkeypatch.setattr(copilot_mod, "probe_isolated_health", health)
+        async with copilot_mod.resident_scope(), asyncio.timeout(5):
+            try:
+                for attempt in (1, 2):
+                    started.clear()
+                    finish.clear()
+                    cold = await asyncio.gather(*(asyncio.to_thread(providers.copilot_ready) for _ in range(8)))
+                    assert not any(cold)
+                    await started.wait()
+                    assert calls == [asyncio.get_running_loop()] * attempt
+                    finish.set()
+                    await asyncio.wrap_future(providers._copilot_probe.future)
+                    assert await asyncio.to_thread(providers.copilot_ready)
+                    clock.now += 61
+            finally:
+                await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_standalone_readiness_shares_a_daemon_without_an_executor(tmp_path, monkeypatch):
+    _fake(tmp_path, monkeypatch, "normal")
+    started, release = threading.Event(), threading.Event()
+    workers = []
+
+    async def health(**kwargs):
+        workers.append(threading.current_thread())
+        started.set()
+        assert release.wait(4)
+        return RuntimeHealth(True, "ready")
+
+    monkeypatch.setattr(copilot_mod, "probe_isolated_health", health)
+    monkeypatch.setattr(asyncio, "to_thread", lambda *a, **kw: pytest.fail("created an executor"))
+    try:
+        assert not providers.copilot_ready()
+        assert started.wait(3)
+        assert not any(providers.copilot_ready() for _ in range(8))
+        release.set()
+        assert providers._copilot_probe.future.result(timeout=3)["status"] == "ready"
+        assert len(workers) == 1 and workers[0].daemon and providers.copilot_ready()
+    finally:
+        release.set()
+        asyncio.run(providers.shutdown())
+
+
 @pytest.mark.parametrize("changed, expected", [(False, "ready"), (True, "unavailable")])
 def test_probe_ignores_config_housekeeping_but_rejects_changed_account(tmp_path, monkeypatch, changed, expected):
     mode = "probe_config_account_change" if changed else "probe_config_rewrite"
@@ -1865,8 +2142,46 @@ def test_login_probe_and_execution_share_configured_home(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("end", ["timeout", "cancel", "shutdown"])
+def test_copilot_login_reaps_its_descendants(tmp_path, monkeypatch, end):
+    child_file = _fake(tmp_path, monkeypatch, "login_tree").with_suffix(".child")
+    if end == "timeout":
+        monkeypatch.setattr(providers, "_LOGIN_TIMEOUT", 2)
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.03)
+        pytest.fail("login child did not reach the expected state")
+
+    async def scenario():
+        try:
+            await providers.login("copilot", providers.Login(), Response())
+            session = providers._sessions["copilot"]
+            await asyncio.to_thread(wait_for, lambda: child_file.exists() and child_file.stat().st_size)
+            child_pid = int(child_file.read_text())
+            identity = process_control.process_identity(child_pid)
+            assert identity
+            if end == "shutdown":
+                await providers.shutdown()
+            elif end == "cancel":
+                session.waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await session.waiter
+            else:
+                await asyncio.wait_for(session.waiter, 6)
+            assert session.proc.returncode is not None and "copilot" not in providers._sessions
+            await asyncio.to_thread(wait_for, lambda: process_control.process_identity(child_pid) != identity)
+        finally:
+            await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_toml_only_binary_and_cumulative_usage_do_not_imply_quota(tmp_path, monkeypatch):
-    exe = _write_fake_copilot(tmp_path, "normal", tmp_path / "record.json")
+    exe = _write_fake_copilot(tmp_path, "normal", tmp_path / "record.json", monkeypatch)
     config.ROOT.mkdir()
     (config.ROOT / "config.toml").write_text(
         f"[runtimes.copilot]\nbin = {json.dumps(exe)}\n", encoding="utf-8"
@@ -1958,6 +2273,54 @@ def test_copilot_redacts_peer_metadata_before_truncation_or_persistence(tmp_path
     )
     cache_text = (config.resolve_copilot_home() / "catalog_cache.json").read_text(encoding="utf-8")
     assert secret not in cache_text and "[已隐藏]" in cache_text
+
+
+@pytest.mark.parametrize("prefix", ["ghp_", "sk-"])
+def test_peer_identifiers_never_reach_catalog_or_decision_journals(memory_trust_home, prefix):
+    secret = prefix + "A1b2C3d4E5f6" * 3
+    copilot_catalog.update_from_session({
+        "models": {
+            "availableModels": [
+                {"modelId": secret}, {"modelId": f"sample{secret}"}, {"modelId": "with\ncontrol"},
+                {"modelId": "task-research-summary-model"},
+            ],
+            "currentModelId": f"prefix-{secret}-suffix",
+        },
+        "configOptions": [{"id": "reasoning_effort", "options": ["low"]}],
+    })
+    cache = config.resolve_copilot_home() / "catalog_cache.json"
+    assert json.loads(cache.read_bytes())["models"] == ["task-research-summary-model"]
+    copilot_catalog.update_from_session({"configOptions": [
+        {"id": "model", "options": [{"value": secret}, {"value": "bad\n"}, {"value": "safe-2"}]},
+    ]})
+    assert copilot_catalog.choices() == ["auto", "safe-2"]
+    assert prefix not in cache.read_text(encoding="utf-8")
+    spec = {"type": "string", "oneOf": [{"const": secret, "title": f"Select id{secret}"}, {"const": "skip"}],
+            "default": secret}
+    fields = {secret: spec}
+    params = {"message": f"Question {secret}", "requestedSchema": {"properties": fields}}
+    card = copilot_mod.elicitation_to_decision_card(params)
+    assert [item["id"] for item in card["options"]] == ["opt_0", "opt_1"]
+    assert prefix not in json.dumps(card)
+    placeholder = prefix + "x" * 36
+    fields["other"] = {"type": "string", "enum": [placeholder, "safe"], "default": placeholder}
+    assert prefix not in json.dumps(copilot_mod.elicitation_to_decision_card(params))
+
+    journal = memory_trust_home / "card.jsonl"
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived) VALUES ('test','',datetime('now'),0)"
+        ).lastrowid
+    ctx = {"turn": {"id": mid}, "events_file": str(journal)}
+    args = {"id": secret, "question": "Choose", "options": [
+        {"id": secret, "label": "First"}, {"value": secret, "label": "Second"},
+    ]}
+    assert app_mcp.execute_mcp_call("present_options", args, ctx)["delivered"]
+    assert prefix not in journal.read_text(encoding="utf-8")
+    with storage.database() as db:
+        decision = db.execute("SELECT decision FROM messages WHERE id=?", (mid,)).fetchone()[0]
+    assert decision and prefix not in decision
+
 
 @pytest.mark.parametrize("mode", ["rpc_internal", "rpc_internal_after_tool", "rpc_invalid_after_tool", "reject_prompt"])
 def test_prompt_rpc_error_cannot_replay_side_effects(memory_trust_home, monkeypatch, mode):
@@ -2119,7 +2482,7 @@ def test_worker_copilot_full_access_boundary(tmp_path, sandbox, auxiliary, allow
     repo = tmp_path / "repo"
     repo.mkdir()
     turn = _turn(repo, sandbox=sandbox, allow_native_tools=True, auxiliary=auxiliary)
-    argv = copilot_mod._build_acp_argv("copilot", turn, mcp_config_path=None)
+    argv = copilot_mod._build_acp_argv(sys.executable, turn, mcp_config_path=None)
     assert ("--sandbox" in argv) is (sandbox == "workspace-write")
     if auxiliary:
         assert "--disallow-temp-dir" in argv and "__neko_no_tools__" in argv

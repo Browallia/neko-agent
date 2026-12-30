@@ -628,18 +628,24 @@ def sealed_cache(venvs, deps):
     return cache
 
 
-@posix_cutover
 def test_stage_publish_switch_and_reuse_dependencies(tmp_path, monkeypatch):
     root = tmp_path / "releases" / f"v{VERSION}"
     root.mkdir(parents=True)
     (root / "RELEASE_META.json").write_text("{}")
     current = tmp_path / "current"
-    current.symlink_to(root)
     deps = b"test dependencies"
-    cache = sealed_cache(tmp_path / "venvs", deps)
+    if sys.platform == "win32":
+        (root / "start.ps1").touch()
+        (root / "requirements.txt").write_bytes(deps)
+        cache = sealed_cache(tmp_path / "venvs", deps + b"interpreter identity")
+        win_junction.create_junction(root / ".venv", cache)
+        win_junction.create_junction(current, root)
+    else:
+        current.symlink_to(root)
+        cache = sealed_cache(tmp_path / "venvs", deps)
     manifest, metadata = manifest_for(deps=deps)
     package = archive_bytes({
-        "start.sh": b"#!/bin/sh", "frontend/dist/index.html": b"<html>test</html>",
+        "start.sh": b"#!/bin/sh", "start.ps1": b"exit 0", "frontend/dist/index.html": b"<html>test</html>",
         "RELEASE_META.json": json.dumps(metadata).encode(), "requirements.txt": deps,
     })
     monkeypatch.setattr(release, "artifact_bytes", lambda _: package)

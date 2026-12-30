@@ -37,15 +37,15 @@ const referenced = { ...turn, id: 2, created_at: today, content: "帮我梳理�
   { kind: "profile", text: profile, source_message_id: 1 }, { kind: "wiki", title: current.title, page_id: 18, as_of: sha },
 ] };
 
-const daytime = '**日间模型路由习惯**：编写或修改代码（`task_kind="code"`）默认使用 `agent-plan`（`gpt-6-2-sol`），设计评审走 `gemini-4-neon`，简单杂活走 `codex`。';
-const nighttime = '**凌晨之后自动切夜间通道**：过了 `00:00` 将 `task_kind="code"` 与设计评审统一切换到 `ies` 系列模型；涉及界面改动时，先出桌面与手机高保真预览图给用户拍板，再进入编码。';
+const daytime = '**日间模型路由习惯**：编写或修改代码（`task_kind="code"`）默认使用 `example-dev`（`sample-code`），设计评审走 `sample-review`，简单杂活走 `codex`。';
+const nighttime = '**凌晨之后自动切夜间通道**：过了 `00:00` 将 `task_kind="code"` 与设计评审统一切换到 `sample` 系列模型；涉及界面改动时，先出桌面与手机高保真预览图给用户拍板，再进入编码。';
 const review = '**评审与上线节奏**：较大改动完成后自动挂接只读评审，评审确认后一站式完成合入、构建核验与平滑重启。';
 const isolate = '**工程隔离要求**：统一基于主仓库开独立 feature 分支与 `git worktree`，绝不直接改动主运行目录，较大改动自动挂接只读评审。';
-const sceneTurn = { ...referenced, reply: "如果现在按你的习惯派一个新任务，日间写代码会优先走 **agent-plan**，过了凌晨自动切 **ies** 系列，并统一开独立 worktree。", memory_refs: [
+const sceneTurn = { ...referenced, reply: "如果现在按你的习惯派一个新任务，日间写代码会优先走 **example-dev**，过了凌晨自动切 **sample** 系列，并统一开独立 worktree。", memory_refs: [
   { kind: "behavior", text: daytime, source_message_id: 1 }, { kind: "behavior", text: nighttime, source_message_id: 1 },
   { kind: "profile", text: isolate }, { kind: "wiki", title: "任务派发与评审上线清单", page_id: 18, as_of: sha },
 ] };
-const sceneExcerpt = "以后过了凌晨十二点帮我自动切到 ies 系列，涉及界面改动都先出预览图给我拍板。";
+const sceneExcerpt = "以后过了凌晨十二点帮我自动切到 sample 系列，涉及界面改动都先出预览图给我拍板。";
 
 async function setup(t, theme, width, scene = false) {
   const mobile = width === 390;

@@ -551,6 +551,12 @@ def test_c1_dynamic_step_drives_main_chat_boundary_and_audit(
 
     runtime, _ = setup(handle)
     original = runtime.stream
+    # A checkout under a user profile must not import its ancestor MCP servers.
+    read_config = codex_catalog._read_codex_toml
+    monkeypatch.setattr(
+        codex_catalog, "_read_codex_toml",
+        lambda path: read_config(path) if path.is_relative_to(memory_trust_home.parent) else {},
+    )
 
     async def capture(turn, cancel):
         ctx.update(json.loads(await asyncio.to_thread(Path(turn.app_mcp_context).read_text)))

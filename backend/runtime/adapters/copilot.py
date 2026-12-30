@@ -2,10 +2,10 @@
 
 Supports:
 - Isolated COPILOT_HOME ($AGENT_HOME/native/copilot) so Neko never pollutes ~/.copilot/session-state
-- ACP v1 initialize handshake with elicitation form capability & github.com/copilot events
+- ACP v1 initialize handshake with github.com/copilot events
 - Native Queue (TurnControl.pop_next) & in-place `_session/steering` (with session/cancel fallback)
 - Session resume via ACP `session/load` only
-- Bidirectional `elicitation/create` (mode="form") -> Neko `present_options` card mapping
+- `elicitation/create` (mode="form") only when an interactive responder is bound
 - `session/request_permission` gated fail-closed through Neko L0-L3 safety policy & ApprovalBroker
 - `session/set_config_option` for `contextTier` (`default` / `long_context`), `model`, `reasoning_effort`
 - `--additional-mcp-config`, `--disable-builtin-mcps`, `--secret-env-vars`, per-prompt usage events
@@ -59,12 +59,15 @@ from backend.runtime.step_summary import (
     summarize_step,
 )
 from backend.safety import policy
+from backend.safety.secret_detector import redact_peer_text, safe_identifier
 from backend.version import VERSION
 
 logger = logging.getLogger(__name__)
 
 IDLE_SECONDS = 90
 CANCEL_SECONDS = 5
+SETUP_SECONDS = 30
+_SETUP_METHODS = {"session/new", "session/load", "session/close", "session/set_model", "session/set_config_option"}
 _PRE_EXECUTION_REJECTIONS = frozenset({-32600, -32601, -32602})
 _AUTH_ENV_KEYS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 _SECRET_ENV_REDACT_NAMES = (
@@ -136,7 +139,7 @@ def _validate_initialize(result: dict[str, Any]) -> None:
 
 
 def _new_session_id(result: dict[str, Any]) -> str:
-    sid = _text(result.get("sessionId"))
+    sid = _text(safe_identifier(result.get("sessionId")))
     if not sid:
         raise CopilotAcpUnavailable()
     return sid
@@ -156,14 +159,14 @@ def copilot_binary() -> str:
     opts = copilot_catalog.options()
     if isinstance(opts.get("bin"), str) and opts["bin"].strip():
         raw = opts["bin"].strip()
-    else:
-        raw = str(config.COPILOT_BIN or "").strip()
-    if not raw:
-        return ""
-    candidate = Path(raw).expanduser()
-    if candidate.is_file():
-        return str(candidate)
-    return shutil.which(raw, path=cli_env().get("PATH")) or ""
+        candidate = Path(raw).expanduser()
+        if candidate.is_file():
+            return str(candidate.absolute())
+        return shutil.which(raw, path=cli_env().get("PATH")) or ""
+    cached = config.COPILOT_BIN
+    if cached and Path(cached).is_file():
+        return str(Path(cached).absolute())
+    return config.detect_copilot_binary()
 
 
 def check_isolated_home_path(home: Path) -> None:
@@ -213,10 +216,11 @@ def copilot_env(
     home: Path | None = None,
     subtask_id: int | None = None,
     extra: dict[str, str] | None = None,
+    interactive_auth: bool = False,
 ) -> dict[str, str]:
     """Build sanitized child environment with isolated COPILOT_HOME and auth pass-through."""
     isolated = ensure_isolated_home(home)
-    env = cli_env(subtask_env(subtask_id))
+    env = cli_env(subtask_env(subtask_id), interactive_auth=interactive_auth)
     for key in _AUTH_ENV_KEYS:
         val = os.environ.get(key, "").strip()
         if val:
@@ -257,9 +261,13 @@ def parse_usage(raw: Any) -> dict[str, Any]:
     return out
 
 
+def _form_text(text: str) -> str:
+    return redact_sensitive(redact_peer_text(text))
+
+
 def elicitation_to_decision_card(params: dict[str, Any]) -> dict[str, Any]:
     """Map an ACP `elicitation/create` (`mode: "form"`) request into a Neko `present_options` card."""
-    message = redact_sensitive(_text(params.get("message"))) or "请确认以下选项以继续："
+    message = _form_text(_text(params.get("message"))) or "请确认以下选项以继续："
     schema = _record(params.get("requestedSchema"))
     props = _record(schema.get("properties"))
     questions: list[dict[str, Any]] = []
@@ -274,30 +282,38 @@ def elicitation_to_decision_card(params: dict[str, Any]) -> dict[str, Any]:
             for idx, (val, label) in enumerate(choices[:6]):
                 options.append(
                     {
-                        "id": str(val),
-                        "label": redact_sensitive(label),
-                        "value": str(val),
+                        "id": f"opt_{idx}",
+                        "label": _form_text(label),
+                        "value": _form_text(str(val)),
                         "recommended": (default_val == val) if default_val is not None else idx == 0,
                     }
                 )
             return {
                 "body": message,
-                "field": field_name,
+                "field": _form_text(field_name),
                 "options": options,
                 "allow_freeform": spec.get("type") == "string" and not spec.get("enum"),
             }
 
-    for field_name, raw_spec in props.items():
+    for idx, (field_name, raw_spec) in enumerate(props.items()):
         spec = _record(raw_spec)
-        q_title = redact_sensitive(_text(spec.get("title")) or _text(spec.get("description")) or field_name)
+        q_title = _form_text(_text(spec.get("title")) or _text(spec.get("description")) or field_name)
         choices = _schema_choices(spec)
+        default = spec.get("default")
+        if isinstance(default, str):
+            default = _form_text(default)
+        elif type(default) not in (bool, int, float):
+            default = None
         questions.append(
             {
-                "id": field_name,
+                "id": f"field_{idx}",
                 "title": q_title,
-                "type": str(spec.get("type") or "string"),
-                "default": spec.get("default"),
-                "options": [{"id": str(v), "label": redact_sensitive(lbl)} for v, lbl in choices[:6]],
+                "type": _form_text(_text(spec.get("type"))) or "string",
+                "default": default,
+                "options": [
+                    {"id": f"opt_{i}", "label": _form_text(label)}
+                    for i, (_, label) in enumerate(choices[:6])
+                ],
             }
         )
     return {
@@ -508,10 +524,11 @@ class _CopilotRpcChannel(JsonRpcChannel):
         if on_notification is not None:
             self._notif_callbacks.append(on_notification)
         try:
-            await self._send(
-                {**self.version, "id": seq, "method": method, "params": params or {}}, on_sent
-            )
-            packet = await wait_or_cancel(fut, cancel_event)
+            async with asyncio.timeout(SETUP_SECONDS if method in _SETUP_METHODS else None):
+                await self._send(
+                    {**self.version, "id": seq, "method": method, "params": params or {}}, on_sent
+                )
+                packet = await wait_or_cancel(fut, cancel_event)
         finally:
             self._pending.pop(seq, None)
             if self.prompt_id == seq:
@@ -543,41 +560,21 @@ class _CopilotRpcChannel(JsonRpcChannel):
         await super().close()
 
 
-def _resolve_windows_npm_loader(exe: str) -> list[str] | None:
-    """Bypass Windows `.cmd`/`.bat` shims by resolving to a sibling `[node.exe, npm-loader.js]`.
-
-    Launching `copilot.cmd` through `cmd.exe` breaks arguments containing shell metacharacters
-    and injects wrapper stderr noise. Only unwraps a direct sibling `@github/copilot/npm-loader.js`
-    owned by the current user (never follows third-party wrapper pointers).
-    """
-    if not process_control.IS_WINDOWS:
-        return None
-    exe_path = Path(exe)
-    if (
-        exe_path.suffix.lower() not in {".cmd", ".bat"}
-        or not exe_path.is_file()
-        or fs_security.is_symlink_or_reparse(exe_path)
-    ):
-        return None
-    env_path = cli_env().get("PATH", "")
-    base = exe_path.parent
-    loader = base / "node_modules" / "@github" / "copilot" / "npm-loader.js"
-    if not loader.is_file() or fs_security.is_symlink_or_reparse(loader):
-        return None
-    if not fs_security.is_owned_by_current_user(path=loader):
-        return None
-    sibling_node = base / "node.exe"
-    if sibling_node.is_file() and not fs_security.is_symlink_or_reparse(sibling_node):
-        node_exe = str(sibling_node)
-    else:
-        node_exe = shutil.which("node", path=env_path) or ""
-    if not node_exe or fs_security.is_symlink_or_reparse(Path(node_exe)):
-        return None
-    return [node_exe, str(loader)]
-
-
 def _copilot_launch_prefix(exe: str) -> list[str]:
-    return _resolve_windows_npm_loader(exe) or [exe]
+    if not process_control.IS_WINDOWS:
+        return [exe]
+    from backend.runtime.adapters.copilot_windows import resolve_shim
+
+    path = Path(exe)
+    try:
+        if (path.suffix.lower() == ".exe" and path.name.lower() != "cmd.exe"
+                and path.is_file() and not fs_security.is_symlink_or_reparse(path)):
+            return [str(path.absolute())]
+        if path.suffix.lower() in (".cmd", ".bat"):
+            return resolve_shim(path, cli_env().get("PATH", ""))
+    except (OSError, ValueError):
+        pass
+    raise CopilotAcpUnavailable("copilot.wrapper")
 
 
 _SENSITIVE_READS = (
@@ -673,7 +670,7 @@ class _Projection:
             return None
         self.chunks.append(text)
         if message_id:
-            self.message_id = message_id
+            self.message_id = safe_identifier(message_id)
         meta = {"message_id": self.message_id} if self.message_id else {}
         return RuntimeEvent("delta", text, meta)
 
@@ -687,7 +684,7 @@ class _Projection:
         agent_id: str = "",
         identity: tuple[str, bool, bool] | None = None,
     ) -> RuntimeEvent:
-        call_id = _text(tool_id)
+        call_id = _text(safe_identifier(tool_id))
         tid = call_id or "copilot-tool"
         key = (agent_id, call_id)
         safe_title = redact_sensitive(title, self.workdir) if title else ""
@@ -1013,31 +1010,15 @@ class Connection:
         mode = _text(params.get("mode")) or "form"
         if mode != "form" or not self.interactive or self._is_cancelled():
             return {"action": "decline"}
-        if self.elicitation_handler is not None:
-            result = self.elicitation_handler(params)
-            if asyncio.iscoroutine(result):
-                result = await result
-            if isinstance(result, dict) and result.get("action") in ("accept", "decline", "cancel"):
-                return result
-        # Fallback: convert to Neko present_options decision card via app_mcp if context is active.
-        if self.context is not None and self.request_lock is not None:
-            try:
-                card = elicitation_to_decision_card(params)
-                if card.get("options"):
-                    await asyncio.to_thread(self._present_options, card, self._turn_nonce)
-            except Exception:
-                logger.warning("无法将 Copilot elicitation 转换为决策卡")
+        if self.elicitation_handler is None:
+            logger.info("Declined unsolicited Copilot form: no interactive responder is bound")
+            return {"action": "decline"}
+        result = self.elicitation_handler(params)
+        if asyncio.iscoroutine(result):
+            result = await result
+        if isinstance(result, dict) and result.get("action") in ("accept", "decline", "cancel"):
+            return result
         return {"action": "decline"}
-
-    def _present_options(self, card: dict[str, Any], nonce: str) -> None:
-        assert self.request_lock is not None and self.context is not None
-        with self.request_lock.open("rb") as lock, file_lock.locked_fd(lock.fileno(), shared=True):
-            if self._turn_nonce == nonce and not self._is_cancelled():
-                app_mcp.execute_mcp_call(
-                    "present_options",
-                    {"body": card["body"], "options": card["options"]},
-                    json.loads(app_mcp._read_secure_file(self.context)),
-                )
 
     async def _handle_permission(self, params: dict[str, Any]) -> dict[str, Any]:
         """Only a live, structured call can receive a single-use authorization."""
@@ -1147,10 +1128,11 @@ class Connection:
             return _permission_cancelled() if expired() else deny
 
     async def open(self, turn: RuntimeTurn, cancel: asyncio.Event | None) -> None:
-        exe = copilot_binary()
+        exe = await asyncio.to_thread(copilot_binary)
         if not exe:
             raise CopilotAcpUnavailable("copilot.install")
-        argv = _build_acp_argv(
+        argv = await asyncio.to_thread(
+            _build_acp_argv,
             exe,
             turn,
             mcp_config_path=self.mcp_config_path,
@@ -1238,7 +1220,7 @@ class Connection:
             res = await self.channel.request("session/new", params, cancel_event=cancel)
             self.session = _new_session_id(res)
 
-        copilot_catalog.update_from_session(res, prompt_images=self.images)
+        await asyncio.to_thread(copilot_catalog.update_from_session, res, prompt_images=self.images)
         self.context_tier = next((
             value for item in res.get("configOptions") or ()
             if _record(item).get("id") == "contextTier"
@@ -1250,7 +1232,7 @@ class Connection:
         return self.session
 
     async def _apply_context_tier(self, cancel: asyncio.Event | None) -> None:
-        tier = copilot_catalog.default_context_tier()
+        tier = await asyncio.to_thread(copilot_catalog.default_context_tier)
         if tier == self.context_tier:
             return
         try:
@@ -1259,7 +1241,7 @@ class Connection:
             if tier == "default":
                 # Do not run a default-tier turn in a session that could not be reset.
                 raise CopilotResumeRejected("copilot.resume") from None
-            # Older ACP builds may not expose the optional long-context setting.
+            raise CopilotFailure("copilot.context_tier") from None
 
     async def set_config_option(
         self, config_id: str, value: str, cancel: asyncio.Event | None = None
@@ -1273,6 +1255,11 @@ class Connection:
             cancel_event=cancel,
         )
         if config_id == "contextTier":
+            if result.get("ok") is False or any(
+                _record(opt).get("id") == config_id and opt.get("currentValue", value) != value
+                for opt in result.get("configOptions") or ()
+            ):
+                raise CopilotFailure("copilot.context_tier" if value != "default" else "copilot.resume")
             self.context_tier = value
         return result
 
@@ -1357,8 +1344,8 @@ class MainConnection:
     async def lease(
         self, turn: RuntimeTurn, cancel: asyncio.Event | None
     ) -> AsyncIterator[Connection]:
-        home = config.resolve_copilot_home()
-        env = copilot_env(home=home, subtask_id=turn.subtask_id)
+        home = await asyncio.to_thread(config.resolve_copilot_home)
+        env = await asyncio.to_thread(copilot_env, home=home, subtask_id=turn.subtask_id)
         cwd = str(await asyncio.to_thread(Path(turn.workdir).resolve))
         schemas: tuple[Any, ...] = ()
         if turn.app_mcp_context:
@@ -1375,7 +1362,7 @@ class MainConnection:
             except (OSError, ValueError):
                 schemas = ()
         identity = (
-            copilot_binary(),
+            await asyncio.to_thread(copilot_binary),
             cwd,
             str(home),
             turn.model,
@@ -1499,10 +1486,10 @@ async def _connection(
         async with _main_connection.lease(turn, cancel) as current:
             yield current
         return
-    home = config.resolve_copilot_home()
+    home = await asyncio.to_thread(config.resolve_copilot_home)
     current = Connection(
         turn,
-        copilot_env(home=home, subtask_id=turn.subtask_id),
+        await asyncio.to_thread(copilot_env, home=home, subtask_id=turn.subtask_id),
         home=home,
     )
     try:
@@ -1557,10 +1544,6 @@ def _translate_notification(
     agent_id = _text(params.get("agentId"))
     update = _record(params.get("update"))
     kind = update.get("sessionUpdate")
-
-    if kind == "config_option_update":
-        copilot_catalog.update_from_session({"configOptions": update.get("configOptions")})
-        return None
 
     if kind == "agent_message_chunk":
         if agent_id:
@@ -1951,9 +1934,17 @@ async def _run_prompt_with_steering(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # noqa: ASYNC109 - bounded subprocess probe
+async def probe_isolated_health(
+    *, timeout: float = 25.0, dedicated_thread: bool = False  # noqa: ASYNC109 - bounded subprocess probe
+) -> RuntimeHealth:
     """Use a scratch working directory but exactly the runtime's account and ACP checks."""
-    exe = copilot_binary()
+    async def io(fn, *args, **kwargs):
+        # A standalone daemon must not start executor threads joined at exit.
+        if dedicated_thread:
+            return fn(*args, **kwargs)
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    exe = await io(copilot_binary)
     if not exe:
         return RuntimeHealth(
             available=False,
@@ -1963,8 +1954,8 @@ async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # n
         )
 
     try:
-        env = await asyncio.to_thread(copilot_env, home=config.resolve_copilot_home())
-        argv = _build_acp_argv(exe, RuntimeTurn(messages=[], auxiliary=True), mcp_config_path=None)
+        env = await io(copilot_env)
+        argv = await io(_build_acp_argv, exe, RuntimeTurn(messages=[], auxiliary=True), mcp_config_path=None)
         with tempfile.TemporaryDirectory(prefix="neko-copilot-probe-") as cwd:
             async with asyncio.timeout(timeout), AsyncExitStack() as stack:
                 proc = await stack.enter_async_context(managed_process(argv, cwd, env, capture_stderr=True))
@@ -1986,7 +1977,7 @@ async def probe_isolated_health(*, timeout: float = 25.0) -> RuntimeHealth:  # n
                 with suppress(JsonRpcError):
                     await rpc.request("session/close", {"sessionId": sid})
                 caps = _record(init.get("agentCapabilities"))
-                await asyncio.to_thread(
+                await io(
                     copilot_catalog.update_from_session, res,
                     prompt_images=_record(caps.get("promptCapabilities")).get("image") is True,
                 )
@@ -2032,6 +2023,12 @@ async def _stream_prompts(
             ) as stream:
                 async for kind, payload in stream:
                     if kind == "frame":
+                        update = _record(_record(payload.get("params")).get("update"))
+                        if payload.get("method") == "session/update" and update.get("sessionUpdate") == "config_option_update":
+                            await asyncio.to_thread(
+                                copilot_catalog.update_from_session, {"configOptions": update.get("configOptions")}
+                            )
+                            continue
                         event = _translate_notification(payload, current.session, projection)
                         if event is not None:
                             yield event

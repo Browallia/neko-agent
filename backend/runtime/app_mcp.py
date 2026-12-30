@@ -31,6 +31,7 @@ from backend.core import config, file_lock, fs_security, retrieval, telemetry
 from backend.knowledge.router import SECRET
 from backend.runtime import app_task_tools
 from backend.runtime.tool_output import POLICIES, encode, format_tool_output
+from backend.safety.secret_detector import redact_secret_fields
 
 APP_MCP_NAME = "neko_app"
 APP_MCP_ADAPTER = "app_mcp"
@@ -200,7 +201,7 @@ def _append_event(events_file: str, record: dict[str, Any]) -> bool:
         return False
     try:
         with open(events_file, "a", encoding="utf-8") as fh:
-            data = json.dumps(record, ensure_ascii=False) + "\n"
+            data = json.dumps(redact_secret_fields(record), ensure_ascii=False) + "\n"
             if fh.write(data) != len(data):
                 return False
             fh.flush()
@@ -473,7 +474,7 @@ def execute_mcp_call(
             except ValueError as exc:
                 return delivery.failure(str(exc))
         record = {"id": call_id, "kind": "reply_user", "name": "reply_user",
-                  "arguments": args, "ok": True, "summary": "已生成回复",
+                  "arguments": {"body": body}, "ok": True, "summary": "已生成回复",
                   "body": body, "decision": decision_card, "subtask": None}
         return delivery.deliver(
             turn.get("id"), decision_card, body,
@@ -621,6 +622,7 @@ def execute_mcp_call(
         **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
     }
     if name == "present_options":
+        record["arguments"] = {"body": body_text} if args.get("body") else {}
         if ok and decision_card:
             result_obj = delivery.deliver(
                 turn.get("id"), decision_card, body_text,

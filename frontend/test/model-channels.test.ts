@@ -19,6 +19,7 @@ after(() => server.close());
 const { ModelPicker } = await server.ssrLoadModule("/src/components/model-picker.tsx");
 const { CustomSelect } = await server.ssrLoadModule("/src/components/ui-select.tsx");
 const { Gauges } = await server.ssrLoadModule("/src/components/insights.tsx");
+const { Connection } = await server.ssrLoadModule("/src/components/connections.tsx");
 const { QuotaRingsWidget } = await server.ssrLoadModule("/src/components/quota-rings.tsx");
 const id = "api-abcdef123456--gemini-2.5-flash";
 const channel = { kind: "api", channel: "Test API", base_model: "gpt-4.1" } as const;
@@ -112,5 +113,22 @@ test("Copilot background checks and usage totals never look like a login prompt 
   const hover = document.querySelector(".qr-hover-list").textContent;
   assert.match(hover, /本地累计用量.*累计 AI Credits12\.5/);
   assert.doesNotMatch(hover, /余额/);
+  act(() => root.unmount());
+});
+
+test("blocked Copilot launchers show localized repair instructions, not a login command", async () => {
+  const { setLanguages } = await server.ssrLoadModule("/src/i18n/index.ts");
+  const root = createRoot(document.body);
+  const state = { status: "unavailable", requires_native_cli: true, notice: "private error", command: "bad.cmd" };
+  const accounts = { auth: { copilot: state } };
+  for (const locale of ["en", "zh-CN"]) {
+    await setLanguages({ ui_locale: locale, reply_language: locale }, false);
+    act(() => root.render(createElement(Connection, { service: "copilot", accounts })));
+    assert.match(document.body.textContent, locale === "en" ? /Windows launcher/ : /Windows 脚本/);
+    assert.match(document.body.textContent, /@github\/copilot.*copilot\.exe/);
+    assert.doesNotMatch(document.body.textContent, /private error|bad\.cmd/);
+    assert.equal(document.querySelectorAll("button").length, 1);
+    assert.ok(document.querySelector(".auth-check"));
+  }
   act(() => root.unmount());
 });

@@ -103,6 +103,8 @@ def registration(root, launch, started_at):
         return
     path = runtime_dir(root) / "server.json"
     record = {**launch, "pid": os.getpid(), "started_at": started_at}
+    if process_control.IS_WINDOWS and record.get("control_port"):
+        record["control_identity"] = process_control.process_identity(record["pid"])
     write_json(path, record)
     try:
         yield

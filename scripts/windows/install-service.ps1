@@ -16,7 +16,7 @@
 param(
     [ValidateSet('winsw', 'nssm', 'startup-task')]
     [string]$Manager = 'winsw',
-    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path,
+    [string]$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path,
     [string]$AgentHome = (Join-Path $env:USERPROFILE '.myagent'),
     [ValidatePattern('^[a-zA-Z0-9.:-]+$')]
     [string]$BindHost = '0.0.0.0',
@@ -26,7 +26,9 @@ param(
     [string]$TaskName = 'NekoAgentStartupService',
     [string]$OutputPath = '',
     [switch]$TaskXml,
-    [switch]$Apply
+    [switch]$Apply,
+    [ValidatePattern('^[a-zA-Z0-9._-]{1,64}\z', Options = 'None')]
+    [string]$ServiceName = 'neko-agent'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,6 +68,12 @@ if ($Manager -eq 'winsw') {
     $xml.XmlResolver = $null
     $xml.Load((Join-Path $PSScriptRoot 'neko-agent.winsw.xml'))
     $service = $xml.DocumentElement
+    if ($ServiceName -cne 'neko-agent') {
+        $service.SelectSingleNode('id').InnerText = $ServiceName
+        $service.SelectSingleNode('name').InnerText = "Neko Agent ($ServiceName)"
+        $restart = $service.SelectSingleNode("env[@name='NEKO_RESTART_CMD']")
+        $restart.SetAttribute('value', $restart.GetAttribute('value').Replace('neko-agent', "'$ServiceName'"))
+    }
     $service.SelectSingleNode('executable').InnerText = $pythonExe
     $service.SelectSingleNode('stopexecutable').InnerText = $pythonExe
     $service.SelectSingleNode('startarguments').InnerText = "-m backend.ops.server_runner --host $BindHost --port $Port"
@@ -101,18 +109,18 @@ if ($Manager -eq 'winsw') {
 } elseif ($Manager -eq 'nssm') {
     $cmds = @(
         "# Preview only. Never use LocalSystem. Restrict checkout write access to the service account and Administrators.",
-        "nssm install neko-agent `"$pythonExe`" -m backend.ops.server_runner --host $BindHost --port $Port",
+        "nssm install $ServiceName `"$pythonExe`" -m backend.ops.server_runner --host $BindHost --port $Port",
         'if ($LASTEXITCODE) { throw "NSSM installation failed." }',
-        "nssm set neko-agent ObjectName `"$ServiceUser`" `"<REPLACE_WITH_SERVICE_PASSWORD>`"",
+        "nssm set $ServiceName ObjectName `"$ServiceUser`" `"<REPLACE_WITH_SERVICE_PASSWORD>`"",
         'if ($LASTEXITCODE) { throw "Account setup failed. Remove the incomplete service before reboot." }',
-        "nssm set neko-agent AppDirectory `"$RepoRoot`"",
-        "nssm set neko-agent AppEnvironmentExtra `"PERSONAL_AGENT_HOME=$AgentHome`" `"PYTHONUTF8=1`" `"NEKO_RESTART_MODE=supervised`" `"NEKO_NO_BANNER=1`"",
-        "nssm set neko-agent AppExit Default Restart",
-        "nssm set neko-agent AppRestartDelay 3000",
-        "nssm start neko-agent"
+        "nssm set $ServiceName AppDirectory `"$RepoRoot`"",
+        "nssm set $ServiceName AppEnvironmentExtra `"PERSONAL_AGENT_HOME=$AgentHome`" `"PYTHONUTF8=1`" `"NEKO_RESTART_MODE=supervised`" `"NEKO_NO_BANNER=1`"",
+        "nssm set $ServiceName AppExit Default Restart",
+        "nssm set $ServiceName AppRestartDelay 3000",
+        "nssm start $ServiceName"
     ) -join "`n"
     if ($OutputPath) {
-        Set-Content -Path $OutputPath -Value $cmds -Encoding UTF8
+        Set-Content -LiteralPath $OutputPath -Value $cmds -Encoding UTF8
         Write-Host "Wrote NSSM setup commands to $OutputPath"
     } else {
         Write-Output $cmds
@@ -131,7 +139,7 @@ if ($Manager -eq 'winsw') {
 `$env:NEKO_RESTART_MODE = 'supervised'
 `$env:NEKO_NO_BANNER = '1'
 `$binDir = Join-Path `$env:PERSONAL_AGENT_HOME 'bin'
-if (Test-Path `$binDir) { `$env:PATH = "`$binDir;`$env:PATH" }
+if (Test-Path -LiteralPath `$binDir) { `$env:PATH = "`$binDir;`$env:PATH" }
 while (`$true) {
     Set-Location -LiteralPath '$rootLiteral'
     & '$pythonLiteral' -m backend.ops.server_runner --host $BindHost --port $Port
@@ -142,9 +150,9 @@ while (`$true) {
     # Relaunch after a clean supervised restart when restart_status.json indicates an active handoff.
     `$statusFile = Join-Path `$env:PERSONAL_AGENT_HOME 'runtime\restart_status.json'
     `$restarting = `$false
-    if (Test-Path `$statusFile) {
+    if (Test-Path -LiteralPath `$statusFile) {
         try {
-            `$st = (Get-Content -Raw -Path `$statusFile | ConvertFrom-Json).status
+            `$st = (Get-Content -Raw -LiteralPath `$statusFile | ConvertFrom-Json).status
             if (`$st -in @('stopping', 'verifying', 'restarting', 'scheduled', 'rolling_back')) { `$restarting = `$true }
         } catch {}
     }
@@ -198,7 +206,7 @@ while (`$true) {
             ".\scripts\windows\install-service.ps1 -Manager startup-task -RepoRoot `"$RepoRoot`" -AgentHome `"$AgentHome`" -BindHost `"$BindHost`" -Port $Port -ServiceUser `"$ServiceUser`" -TaskName `"$TaskName`" -Apply"
         ) -join "`n"
         if ($OutputPath) {
-            Set-Content -Path $OutputPath -Value $preview -Encoding UTF8
+            Set-Content -LiteralPath $OutputPath -Value $preview -Encoding UTF8
             Write-Host "Wrote startup-task setup script to $OutputPath"
         } else {
             Write-Output $preview

@@ -1216,7 +1216,7 @@ def test_terminate_process_tree_falls_back_when_job_not_assigned(monkeypatch):
 def _windows_installer():
     ps1 = (runtime.PROJECT_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
     start = ps1.index("$script = @'\n") + len("$script = @'\n")
-    end = ps1.index("\n'@\n\n$script | & $pythonCmd.Source")
+    end = ps1.index("\n'@\n", start)
     ns: dict = {}
     exec(compile(ps1[start:end], "install.ps1", "exec"), ns)
     return ns
@@ -1235,6 +1235,60 @@ def _powershell(command, *args, check=True):
     if check:
         assert result.returncode == 0, result.stderr
     return result
+
+
+@windows
+def test_start_ps1_treats_brackets_spaces_and_unicode_literally(tmp_path, monkeypatch):
+    root = tmp_path / "work[1] 本地"
+    for directory in ("backend/ops", "frontend/src", "frontend/dist", ".tools/bin"):
+        (root / directory).mkdir(parents=True)
+    (root / "frontend" / "dist" / "index.html").touch()
+    (root / "start.ps1").write_bytes((runtime.PROJECT_ROOT / "start.ps1").read_bytes())
+    (root / "backend" / "__init__.py").touch()
+    (root / "backend" / "ops" / "server_runner.py").write_text(
+        "import os, pathlib\n"
+        "root = pathlib.Path.cwd()\n"
+        "assert pathlib.Path(os.environ['PATH'].split(os.pathsep)[0]) == root / '.tools' / 'bin'\n"
+        "(root / 'started').touch()\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("NEKO_TEST_ROOT", str(root))
+    _powershell("-Command", r"""
+$ErrorActionPreference = 'Stop'
+function npm { throw 'Unexpected frontend build' }
+& (Join-Path $env:NEKO_TEST_ROOT 'start.ps1')
+exit $LASTEXITCODE
+""")
+    assert (root / "started").is_file()
+
+
+@windows
+def test_install_ps1_skips_store_alias_and_broken_python(tmp_path, monkeypatch):
+    alias = tmp_path / "WindowsApps"
+    broken = tmp_path / "broken"
+    for directory in (alias, broken):
+        directory.mkdir()
+        (directory / "python.exe").touch()
+    root = tmp_path / "work[1] 🐈"
+    monkeypatch.setenv("NEKO_TEST_ROOT", str(root))
+    monkeypatch.setenv("NEKO_TEST_PATH", os.pathsep.join(map(str, (alias, broken, Path(sys.executable).parent))))
+    result = _powershell("-Command", r"""
+$env:PATH = $env:NEKO_TEST_PATH
+& .\scripts\install.ps1 -DryRun -InstallDir $env:NEKO_TEST_ROOT
+exit $LASTEXITCODE
+""")
+    assert f"Install directory: {root}" in result.stdout
+
+
+def test_install_venv_cache_tracks_interpreter_path_and_version(tmp_path, monkeypatch):
+    ns = _windows_installer()
+    interpreter = SimpleNamespace(executable=str(tmp_path / "python.exe"), version_info=(3, 11, 0))
+    monkeypatch.setitem(ns, "sys", interpreter)
+    key = ns["venv_cache_key"]
+    first = key("deps")
+    interpreter.version_info = (3, 11, 1)
+    upgraded = key("deps")
+    interpreter.executable = str(tmp_path / "second" / "python.exe")
+    assert len({first, upgraded, key("deps"), key("other-deps")}) == 4
 
 
 def test_install_ps1_rejects_windows_path_traversal_and_reserved_names(tmp_path):
@@ -1326,6 +1380,14 @@ def test_powershell_offline_install_lock_and_interrupted_swap_recovery(tmp_path,
     _powershell(*install)
     assert ready.is_file() and not sentinel.exists()
     subprocess.run([python, "-I", "-c", "import sys; assert sys.prefix != sys.base_prefix"], check=True, timeout=10)
+
+    # A complete marker is insufficient when the base installation disappeared.
+    (venv / "pyvenv.cfg").write_text(f"home = {root / 'missing'}\n", encoding="utf-8")
+    assert not ns["_venv_runs"](venv)
+    _powershell(*install)
+    repaired = (slot / ".venv").resolve()
+    assert repaired != venv and ns["_venv_runs"](repaired)
+    assert ready.exists()  # No in-place deletion of a published environment.
 
 
 @windows
@@ -1460,6 +1522,37 @@ $launcher = & $installer -Manager startup-task @params
     assert "'rolling_back'" in launcher
 
 
+@windows
+def test_service_name_applies_to_winsw_restart_and_every_nssm_command(tmp_path, monkeypatch):
+    python = tmp_path / ".venv" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    monkeypatch.setenv("NEKO_TEST_ROOT", str(tmp_path))
+    result = _powershell("-Command", r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$installer = '.\scripts\windows\install-service.ps1'
+$params = @{RepoRoot=$env:NEKO_TEST_ROOT; ServiceUser=[Security.Principal.WindowsIdentity]::GetCurrent().Name}
+foreach ($bad in @('', 'invalid name', 'bad&name', ('x' * 65), "bad`n")) {
+    try { & $installer -Manager winsw @params -ServiceName $bad | Out-Null }
+    catch [System.Management.Automation.ParameterBindingException] { continue }
+    throw 'Unsafe service name accepted'
+}
+$name = 'Neko.test_2-b'
+[xml]$service = & $installer -Manager winsw @params -ServiceName $name
+$nssm = & $installer -Manager nssm @params -ServiceName $name
+@{service=$service.OuterXml; nssm=$nssm} | ConvertTo-Json -Compress
+""")
+    data = json.loads(result.stdout)
+    service = ET.fromstring(data["service"])
+    name = "Neko.test_2-b"
+    assert service.findtext("id") == name and name in service.findtext("name")
+    restart = service.find("env[@name='NEKO_RESTART_CMD']").attrib["value"]
+    assert f"Restart-Service -Name '{name}' -ErrorAction Stop" in restart
+    commands = [line for line in data["nssm"].splitlines() if line.startswith("nssm ")]
+    assert commands and all(line.split()[2] == name for line in commands)
+
+
 @pytest.mark.parametrize("layout,policy,readonly,can_apply", [
     ("slot", "standalone", False, True),
     ("slot", "requires_policy", False, False),
@@ -1573,10 +1666,10 @@ def test_windows_live_junction_switch_recovery_and_shared_venv(tmp_path, monkeyp
 
 
 @windows
-def test_windows_dependency_cache_uses_base_python(tmp_path, monkeypatch):
+def test_windows_dependency_cache_uses_base_python(short_install_root, monkeypatch):
     assert sys.prefix != sys.base_prefix  # The Windows CI job runs in its native venv.
-    cache = tmp_path / "venvs" / ("a" * 64)
-    requirements = tmp_path / "requirements.txt"
+    cache = short_install_root / "venvs" / ("a" * 64)
+    requirements = short_install_root / "requirements.txt"
     requirements.touch()
     monkeypatch.setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
     python = release.prepare_venv(cache, requirements)
@@ -1887,16 +1980,18 @@ def test_windows_data_paths_fail_closed_before_startup(tmp_path, monkeypatch, un
 
 @windows
 def test_windows_database_wal_and_attachments_inherit_private_dacl(tmp_path, monkeypatch):
-    from backend.core import storage
+    from backend.core import config, storage
 
     root = tmp_path / "data"
     # The parent's inheritable Users ACE must not reach the service data tree.
     subprocess.run(["icacls.exe", str(tmp_path), "/grant", "*S-1-5-32-545:(OI)(CI)R"],
                    check=True, capture_output=True)
     runtime.runtime_dir(root)
+    monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
     monkeypatch.setattr(storage, "MEM", root / "memory")
     storage.init()
+    config.router_workspace()
     with storage.database() as db:
         db.execute("CREATE TABLE test_acl (value TEXT)")
         db.execute("INSERT INTO test_acl VALUES ('private')")
@@ -1906,6 +2001,7 @@ def test_windows_database_wal_and_attachments_inherit_private_dacl(tmp_path, mon
         for path in (root / "agent.sqlite3", root / "agent.sqlite3-wal", root / "agent.sqlite3-shm", upload):
             owner, aces = fs_security._inspect_windows_acl(path, None, data=True)
             assert owner and {sid for sid, mask, _ in aces if mask} == {user}
+    storage.init()  # Freshly created notes and upload directories must pass the next startup.
 
 
 def test_windows_reaper_closes_job_and_transport_when_wait_is_cancelled(monkeypatch):

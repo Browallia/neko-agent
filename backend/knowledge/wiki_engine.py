@@ -21,6 +21,7 @@ from typing import Any
 
 from backend.core import retrieval, storage
 from backend.core.retrieval import tokenize as tokenize
+from backend.core.storage_acl import ensure_data_directory
 
 logger = logging.getLogger(__name__)
 
@@ -674,7 +675,7 @@ def compact_index(
 def export_notes_index(db: sqlite3.Connection, *, limit: int = 80) -> Path:
     """Export compact pointer index to memory/notes/index.md for native CLI按需 reading."""
     notes_dir = storage.MEM / "notes"
-    notes_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_data_directory(notes_dir)
     index_path = notes_dir / "index.md"
     rows = db.execute(
         """SELECT space_slug, slug, title, summary, discipline_rule, updated_at

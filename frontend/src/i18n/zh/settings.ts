@@ -446,6 +446,8 @@ export default [
   "本机运行 · 适合对话和处理任务",
   "本机运行 · 原生 Copilot ACP 协议与实时纠偏",
   "暂时无法检测 Copilot，请检查安装和登录状态。",
+  "无法安全启动此 Windows 脚本。请安装官方 @github/copilot，或将 [runtimes.copilot] 的 bin 设为原生 copilot.exe 路径。",
+  "请在 Neko 所在设备安装 @github/copilot，然后重新检测。",
   "Neko 使用独立的 Copilot 账号目录，不会导入个人登录信息。本机有浏览器时可直接登录。",
   "远程使用时，在 Neko 所在设备的终端运行下方命令，再在浏览器中输入设备码。",
   "无人值守时，为 Neko 服务设置 COPILOT_GITHUB_TOKEN、GH_TOKEN 或 GITHUB_TOKEN，然后重启服务。",

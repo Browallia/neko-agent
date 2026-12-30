@@ -345,7 +345,7 @@ class Backend:
     def __init__(self, tmp_path):
         self.cwd = tmp_path
         self.home = tmp_path / "home"
-        self.home.mkdir()
+        fs_security.ensure_private_dir(self.home)
         self.runtime = self.home / "runtime"
         with socket.socket() as port:
             port.bind(("127.0.0.1", 0))
@@ -494,6 +494,43 @@ def test_sigterm_releases_real_sse_connection(backend):
         assert time.monotonic() - start < 2
     assert not (backend.runtime / "server.json").exists()
     assert "timeout graceful shutdown exceeded" not in (backend.cwd / "initial.log").read_text()
+
+
+def test_service_stop_waits_for_live_registration_and_never_retries_denial(tmp_path, monkeypatch):
+    path = tmp_path / "server.json"
+    old = {"pid": 11, "started_at": "stale", "control_port": 101}
+    new = {"pid": 12, "started_at": "fresh", "control_port": 102, "control_identity": "live"}
+    runtime.write_json(path, old)
+    waits, attempts = [], []
+
+    def sleep(duration):
+        waits.append(duration)
+        if len(waits) == 2:
+            runtime.write_json(path, {**new, "control_identity": "reused-pid"})
+        elif len(waits) == 3:
+            runtime.write_json(path, new)
+
+    def request(record, payload, *, deadline):
+        attempts.append(record)
+        assert payload == {"action": "service_stop"} and deadline == 15
+        if record == old:
+            raise ConnectionRefusedError
+        return {"status": "stopping"}
+
+    monkeypatch.setattr(server_ctl, "time", SimpleNamespace(monotonic=lambda: sum(waits), sleep=sleep))
+    monkeypatch.setattr(process_control, "process_alive", lambda pid: pid == 12 or not waits)
+    monkeypatch.setattr(process_control, "process_identity", lambda pid: "live" if pid == 12 else None)
+    monkeypatch.setattr(server_ctl, "request", request)
+    assert server_ctl._request_service_stop(tmp_path) == {"status": "stopping"}
+    assert attempts == [old, new] and len(waits) == 3
+
+    def denied(*args, **kwargs):
+        raise server_ctl.RestartError("unauthorized")
+
+    monkeypatch.setattr(server_ctl, "request", denied)
+    with pytest.raises(server_ctl.RestartError, match="unauthorized"):
+        server_ctl._request_service_stop(tmp_path)
+    assert len(waits) == 3
 
 
 def test_missing_registration_pid_prevents_restart_and_is_cleaned_on_shutdown(backend):
@@ -909,8 +946,8 @@ def test_failed_replacement_preserves_log_and_can_roll_back(backend):
     ]))
     assert backend.ctl("restart", "--delay", "1", "--force", "--detach").returncode == 0
     if process_control.IS_WINDOWS:
-        config.unlink()
-        config.write_text(content)  # Inherit the broader parent ACL.
+        # The test data root is private, so explicitly add a non-owner reader.
+        subprocess.run(["icacls.exe", str(config), "/grant", "*S-1-5-18:R"], check=True, capture_output=True)
     else:
         config.chmod(0o644)
     status = backend.phase("rolled_back", "failed")

@@ -13,14 +13,16 @@ _PEM = re.compile(
     r"-----BEGIN (?P<kind>[A-Z0-9 ]*PRIVATE KEY)-----"
     r"[\s\S]*?(?:-----END (?P=kind)-----|\Z)"
 )
-_PREFIX = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
+_PREFIX_BODY = (
+    r"(?:"
     r"sk-(?:(?:proj|ant(?:-api\d+)?|live)-)?(?P<sk>[A-Za-z0-9_-]{16,})"
     r"|gh[posur]_(?P<gh>[A-Za-z0-9]{36})|github_pat_(?P<pat>[A-Za-z0-9_]{30,})"
     r"|glpat-(?P<gl>[A-Za-z0-9_-]{20,})|(?:AKIA|ASIA)(?P<aws>[A-Z0-9]{16})"
     r"|neko_dev_(?P<device>[A-Za-z0-9_-]{24,})"
-    r"|xox[baprs]-(?P<slack>[A-Za-z0-9-]{16,}))(?![A-Za-z0-9_-])"
+    r"|xox[baprs]-(?P<slack>[A-Za-z0-9-]{16,}))"
 )
+_PREFIX = re.compile(r"(?<![A-Za-z0-9_])" + _PREFIX_BODY + r"(?![A-Za-z0-9_-])")
+_EMBEDDED_PREFIX = re.compile(_PREFIX_BODY + r"[A-Za-z0-9_-]*")
 _JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])")
 _URL = re.compile(
     r"\b(?:https?|ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ssh)://"
@@ -184,6 +186,27 @@ def redact_secrets(text: str, replacement: str = "[已脱敏]", *, preserve_line
         cursor, start, end = end, next_start, next_end
     parts.extend((text[cursor:start], mask(start, end), text[end:]))
     return "".join(parts)
+
+
+def redact_peer_text(text: str) -> str:
+    """Peer fields are not prose: also mask credential-shaped placeholders and embedded tokens."""
+    cleaned = redact_secrets(text, "[已隐藏]")
+
+    def mask(match):
+        # The short prefix can also be the end of an ordinary word, e.g. "task-".
+        if (match.lastgroup == "sk" and match.start() and cleaned[match.start() - 1].isalpha()
+                and not looks_like_secret_value(match["sk"])):
+            return match[0]
+        return "[已隐藏]"
+
+    return _EMBEDDED_PREFIX.sub(mask, cleaned)
+
+
+def safe_identifier(value: object) -> str:
+    """Discard a whole identifier rather than keeping part of a credential."""
+    if not isinstance(value, str) or redact_peer_text(value) != value:
+        return ""
+    return value
 
 
 def redact_secret_fields(value):

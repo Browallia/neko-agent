@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import signal
+import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import aclosing, asynccontextmanager, suppress
@@ -79,7 +80,7 @@ _SAFE_ENV_KEYS = {
 _SAFE_ENV_KEYS_UPPER = {k.upper() for k in _SAFE_ENV_KEYS}
 
 
-def cli_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def cli_env(extra: dict[str, str] | None = None, *, interactive_auth: bool = False) -> dict[str, str]:
     """Return a sanitized child environment that never leaks host secrets."""
     if process_control.IS_WINDOWS:
         env = {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV_KEYS_UPPER}
@@ -87,6 +88,13 @@ def cli_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     else:
         env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}
         path_key = "PATH"
+        # Desktop keyring access is for interactive sign-in only, never for
+        # agent tools. Do not forward remote or multi-address session buses.
+        if interactive_auth and sys.platform == "linux" and (runtime := env.get("XDG_RUNTIME_DIR")):
+            bus = os.getenv("DBUS_SESSION_BUS_ADDRESS")
+            if (runtime.startswith("/") and ";" not in runtime and "," not in runtime
+                    and bus == f"unix:path={runtime}/bus"):
+                env["DBUS_SESSION_BUS_ADDRESS"] = bus
     local_bin = str(Path.home() / ".local" / "bin")
     path = env.get(path_key, "")
     if local_bin not in path.split(os.pathsep):
@@ -202,6 +210,7 @@ async def managed_process(
     cwd: str,
     env: dict[str, str] | None = None,
     *,
+    stdin: int = asyncio.subprocess.PIPE,
     stdout: int = asyncio.subprocess.PIPE,
     stderr: int = asyncio.subprocess.DEVNULL,
     capture_stderr: bool = False,
@@ -214,7 +223,7 @@ async def managed_process(
         *argv,
         cwd=cwd,
         env=env,
-        stdin=asyncio.subprocess.PIPE,
+        stdin=stdin,
         stdout=stdout,
         stderr=asyncio.subprocess.PIPE if capture_stderr else stderr,
         limit=limit,

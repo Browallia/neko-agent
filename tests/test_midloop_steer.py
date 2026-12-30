@@ -204,6 +204,7 @@ def test_copilot_main_chat_steered_image_is_not_replayed_after_disconnect(home, 
     enable_coalescing()
     storage.set_settings({"ui_locale": "en", "reply_language": "en"})
     monkeypatch.setattr(web.subtasks, "routes", lambda: {"copilot": ["auto"]})
+    monkeypatch.setattr(copilot_catalog, "_PROMPT_IMAGES", True)
     active, release = threading.Event(), threading.Event()
     calls = []
 

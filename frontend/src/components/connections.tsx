@@ -16,6 +16,7 @@ type State = {
   status: "not_installed" | "ready" | "logged_out" | "unconfigured" | "unavailable";
   pending?: boolean;
   probing?: boolean;
+  requires_native_cli?: boolean;
   masked_key?: string;
   saved?: boolean;
   command?: string;
@@ -199,6 +200,7 @@ export function Connection({
     if (state && !state.pending && !accounts.checking) setManual(undefined);
   }, [state, accounts.checking]);
   if (!state || state.probing) return null;
+  const blockedLauncher = copilot && state.requires_native_cli;
   async function submit(
     mode: "browser" | "api_key" | "code" | "remove",
     secret?: string,
@@ -270,13 +272,17 @@ export function Connection({
         </button>
       )}
       {state.notice && !copilot && <p>{state.notice}</p>}
-      {copilot && state.status === "unavailable" && (
+      {copilot && state.status === "unavailable" && !blockedLauncher && (
         <p>{tr("暂时无法检测 Copilot，请检查安装和登录状态。")}</p>
       )}
       {visible &&
-        (state.status === "not_installed" ? (
+        (blockedLauncher ? (
+          <p>{tr("无法安全启动此 Windows 脚本。请安装官方 @github/copilot，或将 [runtimes.copilot] 的 bin 设为原生 copilot.exe 路径。")}</p>
+        ) : state.status === "not_installed" ? (
           <p>
-            {tr("请在 Neko 所在设备安装 {0}，然后重新启动 Neko。", service)}
+            {copilot
+              ? tr("请在 Neko 所在设备安装 @github/copilot，然后重新检测。")
+              : tr("请在 Neko 所在设备安装 {0}，然后重新启动 Neko。", service)}
           </p>
         ) : ds ? (
           <>

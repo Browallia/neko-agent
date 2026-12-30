@@ -103,6 +103,7 @@ jobs:
           export PERSONAL_AGENT_HOME="$RUNNER_TEMP/neko-macos"
           python -m pytest -p no:asyncio -q -rs \
             tests/test_storage_template.py \
+            tests/test_copilot_adapter.py \
             tests/test_windows_platform.py::test_file_lock_non_blocking_contention_and_release \
             tests/test_windows_platform.py::test_private_dir_and_file_fail_closed_verification \
             tests/test_windows_platform.py::test_confined_regular_read_create_and_reject_directory_link \
