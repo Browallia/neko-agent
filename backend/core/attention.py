@@ -178,7 +178,11 @@ class AttentionInbox:
                 or type(revision) is not int or revision < 1 or (facts is not None and not isinstance(facts, dict))):
             raise ValueError("无效的事件标识或内容")
         title, summary, facts = clean([title, summary, facts or {}])
-        encoded = json.dumps({"facts": facts, "review_only": bool(review_only)}, ensure_ascii=False, allow_nan=False)
+        payload = {"facts": facts, "review_only": bool(review_only)}
+        if not review_only and facts.get("review_context"):
+            # Stamp the emitting code version here, not from facts or a later plugin installation.
+            payload["fingerprint"] = package.fingerprint
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
         if not (isinstance(title, str) and title.strip() and len(title) <= 256
                 and isinstance(summary, str) and len(summary) <= 2000 and len(encoded.encode()) <= 65536
                 and clean(item_key) == item_key):

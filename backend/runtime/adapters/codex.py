@@ -677,7 +677,7 @@ class CodexAppServerAdapter:
             argv.extend(self._project_overrides(turn.workdir))
         app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
         if turn.web_mcp and not app_web:
-            argv.extend(codex_mcp_args(turn.trust_turn_id))
+            argv.extend(codex_mcp_args(turn.trust_turn_id, public_only=turn.isolated_auxiliary))
         development = bool(turn.development and turn.subtask_id and allow_native_tools
                            and turn.sandbox == "workspace-write")
         base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)

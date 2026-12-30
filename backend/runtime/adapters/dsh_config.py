@@ -7,7 +7,6 @@ import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -20,7 +19,7 @@ from backend.runtime import app_mcp, dsh_catalog
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeHealth, RuntimeTurn
 from backend.runtime.adapters.process import cli_env, subtask_env
 from backend.runtime.development import environment
-from backend.runtime.web_cli import MCP_NAME
+from backend.runtime.web_cli import MCP_NAME, mcp_server
 
 INSTALL = "npm i -g @deepseek-ai/dsh"
 NODE_RANGE = "^24.22.3 || >=26.13.1"
@@ -322,17 +321,6 @@ def _probe(exe: str, key: str, endpoint: str, provider: str, *, check=None) -> R
     return RuntimeHealth(True, "ready", f"dsh {dsh_version.group()}")
 
 
-def _web_server() -> dict:
-    return {
-        "command": sys.executable,
-        "args": ["-m", "backend.runtime.web_mcp"],
-        "env": {
-            "PYTHONPATH": str(config.PROJECT_ROOT),
-            "PERSONAL_AGENT_HOME": str(config.ROOT),
-        },
-    }
-
-
 def patch(
     turn: RuntimeTurn, profile: str, *, app_context: str = "", secret_file: str = ""
 ) -> list[dict]:
@@ -441,9 +429,7 @@ def patch(
         if app_context:
             servers[app_mcp.APP_MCP_NAME]["env"]["NEKO_APP_RELOAD_CONTEXT"] = "1"
     if turn.web_mcp and not (turn.app_mcp_web and servers):
-        servers[MCP_NAME] = _web_server()
-        if turn.trust_turn_id:
-            servers[MCP_NAME]["env"]["NEKO_TURN_MESSAGE_ID"] = str(turn.trust_turn_id)
+        servers[MCP_NAME] = mcp_server(turn.trust_turn_id, public_only=turn.isolated_auxiliary)
     if servers:
         rows.append(
             {

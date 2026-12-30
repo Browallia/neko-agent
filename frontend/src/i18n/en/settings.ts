@@ -1,6 +1,12 @@
 import type keys from "../zh/settings.ts";
 
 export default {
+  "可信 PR 的只读联网评审": "Read-only web tools for trusted PRs",
+  "默认关闭。仅对所选插件版本报告的 GitHub.com PR 生效。来源仓库或作者精确匹配时，允许用内置联网工具查资料；不会开放本机命令。搜索词可能发送给搜索服务。": "Off by default. Only GitHub.com PRs reported by the selected plugin version are eligible. An exact source repository or author match allows built-in web tools, not local commands. Search terms may be sent to the search provider.",
+  "评审来源": "Review source",
+  "来源已更改，请重新选择": "Source changed; select it again",
+  "可信来源仓库（逗号分隔）": "Trusted source repositories (comma-separated)",
+  "可信 PR 作者（逗号分隔）": "Trusted PR authors (comma-separated)",
   "模型与额度快捷入口": "Settings shortcuts",
   "执行权限模式": "Execution permissions",
   "标准模式": "Standard",

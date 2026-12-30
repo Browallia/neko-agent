@@ -3,6 +3,10 @@ import { tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 
 export type WebSearchPreferences = {
+  trusted_event_source?: string;
+  trusted_event_repos?: string;
+  trusted_event_authors?: string;
+  event_review_sources?: Record<string, string>;
   execution_permission_mode?: string;
   intranet_access?: string;
   intranet_allowlist?: string;
@@ -27,6 +31,14 @@ export function WebSearchSettings({
   const [access, setAccess] = useState(initialAccess);
   const [local, setLocal] = useState(initialLocal);
   const [hosts, setHosts] = useState(settings?.intranet_allowlist || "");
+  const [source, setSource] = useState(settings?.trusted_event_source || "");
+  const [repos, setRepos] = useState(settings?.trusted_event_repos || "");
+  const [authors, setAuthors] = useState(settings?.trusted_event_authors || "");
+  useEffect(() => {
+    setSource(settings?.trusted_event_source || "");
+    setRepos(settings?.trusted_event_repos || "");
+    setAuthors(settings?.trusted_event_authors || "");
+  }, [settings?.trusted_event_source, settings?.trusted_event_repos, settings?.trusted_event_authors]);
   const [mode, setMode] = useState(settings?.web_search_mode ?? "auto");
   const [provider, setProvider] = useState(settings?.web_search_provider ?? "duckduckgo");
   const [url, setUrl] = useState(settings?.web_search_searxng_base_url ?? "");
@@ -59,6 +71,11 @@ export function WebSearchSettings({
       patch.execution_permission_mode = access;
       patch.intranet_access = local;
       patch.intranet_allowlist = hosts;
+    }
+    if (!clearKey) {
+      if (source !== (settings?.trusted_event_source || "")) patch.trusted_event_source = source;
+      if (repos !== (settings?.trusted_event_repos || "")) patch.trusted_event_repos = repos;
+      if (authors !== (settings?.trusted_event_authors || "")) patch.trusted_event_authors = authors;
     }
     if (editable && provider === "searxng") patch.web_search_searxng_base_url = url.trim();
     if (editable && usesKey && (key.trim() || clearKey)) patch[keyField] = clearKey ? "" : key.trim();
@@ -137,6 +154,17 @@ export function WebSearchSettings({
             target="_blank" rel="noopener noreferrer">{tr("前往")} {provider === "tavily" ? "Tavily" : "Brave"} {tr("官网获取密钥 ↗")}</a>
         </>}
       </>}
+      <details>
+        <summary>{tr("可信 PR 的只读联网评审")}</summary>
+        <p>{tr("默认关闭。仅对所选插件版本报告的 GitHub.com PR 生效。来源仓库或作者精确匹配时，允许用内置联网工具查资料；不会开放本机命令。搜索词可能发送给搜索服务。")}</p>
+        <label><span>{tr("评审来源")}</span><select value={source} onChange={e => setSource(e.target.value)}>
+          <option value="">{tr("关闭")}</option>
+          {source && !settings?.event_review_sources?.[source] && <option value={source}>{tr("来源已更改，请重新选择")}</option>}
+          {Object.entries(settings?.event_review_sources || {}).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+        </select></label>
+        <label><span>{tr("可信来源仓库（逗号分隔）")}</span><input value={repos} maxLength={4096} placeholder="owner/repo" onChange={e => setRepos(e.target.value)} /></label>
+        <label><span>{tr("可信 PR 作者（逗号分隔）")}</span><input value={authors} maxLength={4096} onChange={e => setAuthors(e.target.value)} /></label>
+      </details>
       <div className="web-search-actions">
         <button type="submit" className="primary" disabled={busy}>{tr("保存联网设置")}</button>
         {editable && usesKey && hasKey &&

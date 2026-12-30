@@ -63,7 +63,7 @@ test("web settings follow a remote snapshot without resetting drafts on unrelate
     intranet_allowlist: "[::1]", web_search_mode: "builtin", web_search_provider: "searxng",
     web_search_searxng_base_url: "https://search.example" };
   render(<WebSearchSettings busy={false} settings={settings} save={save} />);
-  expect([...el.querySelectorAll("select")].map(s => s.value)).toEqual(["full_access", "allowlist", "builtin", "searxng"]);
+  expect([...el.querySelectorAll("select")].map(s => s.value)).toEqual(["full_access", "allowlist", "builtin", "searxng", ""]);
   const hosts = el.querySelector("input")!;
   expect(hosts.value).toBe("[::1]");
   expect(el.querySelector<HTMLInputElement>("input[type=url]")!.value).toBe("https://search.example");
@@ -74,6 +74,13 @@ test("web settings follow a remote snapshot without resetting drafts on unrelate
   click(summary);
   render(<WebSearchSettings busy={false} settings={{ ...settings }} save={save} />);
   expect(hosts.value).toBe("trusted.example");
+  const review = section.querySelector("details")!;
+  expect(review.open).toBe(false);
+  click(review.querySelector("summary"));
+  edit(review.querySelector("input")!, "example/app");
+  click(button(el, "保存联网设置"));
+  expect(save).toHaveBeenCalledWith(expect.objectContaining({ trusted_event_repos: "example/app" }));
+  expect(save.mock.calls[0][0]).not.toHaveProperty("trusted_event_source");
 });
 
 test("settings sections toggle independently and save automatic rotation without losing drafts", async () => {

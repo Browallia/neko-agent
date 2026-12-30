@@ -1,22 +1,25 @@
 """Hand one durable plugin batch to the ordinary main chat scheduler."""
 
 import asyncio
+import inspect
 import json
 import logging
 import re
+from dataclasses import dataclass
+from functools import partial
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, RootModel, StringConstraints
 
-from backend.core import attention, i18n, storage
+from backend.core import attention, event_review, i18n, storage
 from backend.plugins import continuation, manager, secrets
 from backend.plugins.models import PluginError
 from backend.runtime import aux_llm, budget_guard
 from backend.runtime.adapters.process import wait_or_cancel
 
 logger = logging.getLogger(__name__)
-MAX_CONTEXT_BYTES = 32 * 1024
+MAX_CONTEXT_BYTES = 256 * 1024
 
 
 class Action(BaseModel):
@@ -111,13 +114,13 @@ def choose_reference(source, requested):
         if requested not in refs:
             raise ValueError("event_ref must match a reference in this event")
         return requested
-    return refs[0] if len(refs) == 1 else None
+    return next(iter(refs)) if len(refs) == 1 else None
 
 
 def _task_source(task):
     with storage.database() as db:
         return db.execute(
-            """SELECT plugin_id, reference FROM subtasks AS task
+            """SELECT plugin_id, reference, refs_json, task.message_id, task.task_mode, task.dispatch_key FROM subtasks AS task
             JOIN event_context_sources ON event_context_sources.message_id=task.message_id
             JOIN event_context_selections ON event_context_selections.subtask_id=task.id
             WHERE task.id=? AND task.owner='main' AND task.dispatch_key=? AND task.task_mode IN ('review','research')""",
@@ -129,7 +132,73 @@ def _prepare_evidence(data, extra_secrets):
     # Do not persist raw plugin results, errors, credentials, or arbitrary paths.
     data = attention.clean(secrets.redact_data(data, extra_secrets))
     evidence = aux_llm.external_data("event_context", data)
-    return evidence if len(evidence.encode()) <= MAX_CONTEXT_BYTES else None
+    if len(evidence.encode()) <= MAX_CONTEXT_BYTES:
+        return evidence
+
+    def size(value):
+        encoded = json.dumps(value, ensure_ascii=False)
+        return len(encoded.encode()) + 5 * (encoded.count("<") + encoded.count(">"))
+
+    def fit(value, budget):
+        if size(value) <= budget:
+            return value
+        if isinstance(value, str):
+            lo, hi = 0, min(len(value), budget)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if size(value[:mid]) <= budget:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return value[:lo]
+        if isinstance(value, (list, dict)):
+            mapping = isinstance(value, dict)
+            result = {} if mapping else []
+            budget -= 2
+            for key, item in (value.items() if mapping else enumerate(value)):
+                budget -= (size(key) + 2 if mapping else 0) + (2 if result else 0)
+                if budget < 4:
+                    break
+                part = fit(item, budget)
+                if mapping:
+                    result[key] = part
+                else:
+                    result.append(part)
+                budget -= size(part)
+            return result
+        return None
+
+    packed = {"host_truncated": True}
+    remaining = MAX_CONTEXT_BYTES - len(aux_llm.external_data("event_context", packed).encode())
+    # Keep room for each structural section even if a plugin returns oversized prose first.
+    caps = dict(metadata=8192, coverage=4096, files=80 * 1024, ci=8192, comments=16 * 1024)
+    clipped = []
+    for key in dict.fromkeys([*caps, "incremental_diff", "diff", *data]):
+        if key not in data or key in packed:
+            continue
+        overhead = size(key) + 4
+        if remaining - overhead < 4:
+            continue
+        budget = min(caps.get(key, remaining), remaining - overhead)
+        if key in caps and size(data[key]) > budget:
+            clipped.append(key)
+        part = fit(data[key], budget)
+        packed[key] = part
+        remaining -= overhead + size(part)
+    # The section quotas reserve room for peers; don't waste it when other sections are short.
+    for key in clipped:
+        if remaining < 4:
+            break
+        old_size = size(packed[key])
+        packed[key] = fit(data[key], old_size + remaining)
+        remaining += old_size - size(packed[key])
+    return aux_llm.external_data("event_context", packed)
+
+
+@dataclass(frozen=True)
+class Attachment:
+    text: str
+    trusted: bool
 
 
 async def prefetch(task, cancel):
@@ -154,7 +223,11 @@ async def prefetch(task, cancel):
     if "attention:publish" not in generation.permissions or not callable(hook):
         return None
     try:
-        async with asyncio.timeout(12):
+        saved_refs = json.loads(source["refs_json"])
+        saved = saved_refs.get(source["reference"], {}) if isinstance(saved_refs, dict) else {}
+        if "context" in inspect.signature(hook).parameters:
+            hook = partial(hook, context=dict(saved.get("context", {})))
+        async with asyncio.timeout(20):
             data = await wait_or_cancel(
                 host.perform(
                     package, instance, hook, source["reference"], read_request=True
@@ -166,12 +239,11 @@ async def prefetch(task, cancel):
         evidence = await asyncio.to_thread(
             _prepare_evidence, data, tuple(package.secrets.values())
         )
-        if (
-            generation.current()
-            and await asyncio.to_thread(granted)
-            and not cancel.is_set()
-        ):
-            return evidence
+        trusted = bool(saved) and event_review.trusted(
+            source, saved, data.get("metadata"), await asyncio.to_thread(storage.get_settings), package.fingerprint,
+        )
+        if await asyncio.to_thread(granted) and generation.current() and not cancel.is_set():
+            return Attachment(evidence, trusted)
     except (
         HTTPException,
         PluginError,
@@ -232,7 +304,7 @@ def claim():
         refs = data["facts"]["context_refs"]
         db.execute(
             "INSERT INTO event_context_sources VALUES(?,?,?)",
-            (mid, pid, json.dumps(refs)),
+            (mid, pid, json.dumps(event_review.snapshot(data["facts"], refs, payload.get("fingerprint")))),
         )
         storage.mark_turn_tainted(mid, "plugin:" + pid, db=db)
         turn = storage.fetch_turn(db, mid)

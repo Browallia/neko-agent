@@ -205,7 +205,7 @@ class ClaudeBareAdapter:
         mcp_servers: dict[str, Any] = {}
         app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
         if turn.web_mcp and not app_web:
-            mcp_servers[MCP_NAME] = mcp_server(turn.trust_turn_id)
+            mcp_servers[MCP_NAME] = mcp_server(turn.trust_turn_id, public_only=turn.isolated_auxiliary)
             allowed_tools.append(f"mcp__{MCP_NAME}__*")
         if turn.app_mcp_context:
             mcp_servers[APP_MCP_NAME] = app_mcp_server(

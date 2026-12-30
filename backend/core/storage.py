@@ -15,6 +15,7 @@ from pathlib import Path
 
 from backend.core import (
     delivery_gate,
+    event_review,
     events,
     i18n,
     media,
@@ -110,6 +111,7 @@ DEFAULT_SETTINGS = {
         f"{provider}_main_thread_{field}": ""
         for provider in NATIVE_PROVIDERS for field in NATIVE_SESSION_FIELDS
     },
+    **event_review.DEFAULTS,
     **web_search_config.DEFAULTS,
     **STT_DEFAULTS,
     **budget_guard.DEFAULT_SETTINGS,

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sys
 
 import mcp.types as types
 from mcp.server import Server
@@ -18,6 +19,8 @@ from backend.runtime.web_tools import WebTools
 def _registry() -> ToolRegistry:
     registry = ToolRegistry()
     settings = web_search_settings()
+    if "--public-only" in sys.argv[1:]:
+        settings = settings.public_review()
     if settings.mode in ("auto", "builtin"):
         WebTools(settings).mount(registry)
     return registry
