@@ -13,15 +13,17 @@ _PEM = re.compile(
     r"-----BEGIN (?P<kind>[A-Z0-9 ]*PRIVATE KEY)-----"
     r"[\s\S]*?(?:-----END (?P=kind)-----|\Z)"
 )
-_PREFIX = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
+_PREFIX_BODY = (
+    r"(?:"
     r"sk-(?:(?:proj|ant(?:-api\d+)?|live)-)?(?P<sk>[A-Za-z0-9_-]{16,})"
     r"|gh[posur]_(?P<gh>[A-Za-z0-9]{36})|github_pat_(?P<pat>[A-Za-z0-9_]{30,})"
     r"|glpat-(?P<gl>[A-Za-z0-9_-]{20,})|(?:AKIA|ASIA)(?P<aws>[A-Z0-9]{16})"
     r"|neko_dev_(?P<device>[A-Za-z0-9_-]{24,})"
-    r"|xox[baprs]-(?P<slack>[A-Za-z0-9-]{16,}))(?![A-Za-z0-9_-])"
+    r"|xox[baprs]-(?P<slack>[A-Za-z0-9-]{16,}))"
 )
-_JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])")
+_PREFIX = re.compile(r"(?<![A-Za-z0-9_])" + _PREFIX_BODY + r"(?![A-Za-z0-9_-])")
+_JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}")
+_EMBEDDED_PREFIX = re.compile(_PREFIX_BODY + r"[A-Za-z0-9_-]*|" + _JWT.pattern)
 _URL = re.compile(
     r"\b(?:https?|ftp|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ssh)://"
     r"(?P<value>[^/?#\s:@`'\"><]*:[^/?#\s@`'\"><]+)(?=@[A-Za-z0-9\[])",
@@ -186,14 +188,45 @@ def redact_secrets(text: str, replacement: str = "[已脱敏]", *, preserve_line
     return "".join(parts)
 
 
-def redact_secret_fields(value):
-    """Redact text fields before serialization and apply labels from mapping keys."""
+def redact_peer_text(text: str) -> str:
+    """Peer fields are not prose: also mask credential-shaped placeholders and embedded tokens."""
+    cleaned = redact_secrets(text, "[已隐藏]")
+
+    def mask(match):
+        # The short prefix can also be the end of an ordinary word, e.g. "task-".
+        if (match.lastgroup == "sk" and match.start() and cleaned[match.start() - 1].isalpha()
+                and not looks_like_secret_value(match["sk"])):
+            return match[0]
+        return "[已隐藏]"
+
+    return _EMBEDDED_PREFIX.sub(mask, cleaned)
+
+
+def safe_identifier(value: object) -> str:
+    """Discard a whole identifier rather than keeping part of a credential."""
+    from backend.runtime.step_summary import redact_sensitive
+
+    if (
+        not isinstance(value, str) or not value or not value.isprintable()
+        or any(ch.isspace() for ch in value)
+        or redact_peer_text(value) != value or redact_sensitive(value) != value
+    ):
+        return ""
+    return value
+
+
+def redact_secret_fields(value, *, redact_text=redact_secrets, mask_labeled=False):
+    """Redact text before serialization, optionally hiding even short values of credential fields."""
     if isinstance(value, str):
-        return redact_secrets(value)
+        return redact_text(value)
     if isinstance(value, dict):
         cleaned = {}
         for key, item in value.items():
+            safe_key = redact_text(key) if isinstance(key, str) else key
             label = _FIELD_LABEL.fullmatch(key.strip()) if isinstance(key, str) else None
+            if mask_labeled and isinstance(safe_key, str) and (label or _FIELD_LABEL.fullmatch(safe_key.strip())):
+                cleaned[safe_key] = "[已隐藏]"
+                continue
             candidate = item.strip() if label and isinstance(item, str) else ""
             if candidate and (
                 looks_like_secret_value(candidate)
@@ -202,11 +235,11 @@ def redact_secret_fields(value):
             ):
                 safe_item = "[已脱敏]"
             else:
-                safe_item = redact_secret_fields(item)
-            cleaned[redact_secrets(key) if isinstance(key, str) else key] = safe_item
+                safe_item = redact_secret_fields(item, redact_text=redact_text, mask_labeled=mask_labeled)
+            cleaned[safe_key] = safe_item
         return cleaned
     if isinstance(value, list):
-        return [redact_secret_fields(item) for item in value]
+        return [redact_secret_fields(item, redact_text=redact_text, mask_labeled=mask_labeled) for item in value]
     return value
 
 

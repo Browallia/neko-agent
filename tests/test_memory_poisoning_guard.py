@@ -777,8 +777,8 @@ def _external_catalog_fixture():
 
 
 @pytest.mark.parametrize(("tool", "request_text", "entry"), [
-    ("manage_behavior", "记一条长期规则：以后简单查询才用 gpt-6-sol，改码和发版一律用 6.2。",
-     "以后简单查询才用 gpt-6-sol，改码和发版一律用 6.2"),
+    ("manage_behavior", "记一条长期规则：以后简单查询才用 sample-fast，改码和发版一律用 sample-code。",
+     "以后简单查询才用 sample-fast，改码和发版一律用 sample-code"),
     ("manage_profile", "请记住我喜欢手冲咖啡。", "我喜欢手冲咖啡"),
 ])
 def test_exact_builtin_discovery_does_not_import_fuzzy_plugin_hit(

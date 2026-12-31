@@ -6,11 +6,13 @@ import asyncio
 import ipaddress
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +27,7 @@ from backend.core import (
 )
 from backend.ops import release, server_ctl, server_runner, update_deploy, win_junction
 from backend.ops import server_runtime as runtime
+from backend.runtime.adapters.copilot_windows import resolve_shim
 
 windows = pytest.mark.skipif(sys.platform != "win32", reason="native Windows contract")
 
@@ -233,19 +236,14 @@ def test_confined_junction_swap_never_creates_outside(tmp_path):
     assert not list(outside.iterdir())
 
 
-@windows
-def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
+def _set_test_dacl(path, extra_ace):
     import ctypes
     from ctypes import wintypes
 
-    path = fs_security.ensure_private_dir(tmp_path / "private") / "grant"
-    path.write_bytes(b"private")
-    with pytest.raises(ValueError, match="unprotected DACL"):
-        fs_security.verify_private_path(path, secret=True)
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     advapi.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
     _, user, _ = fs_security._current_token_sids()
-    sddl = f"D:P(A;;FA;;;{user})(XA;;FR;;;WD;(Member_of {{SID(WD)}}))"
+    sddl = f"D:P(A;;FA;;;{user}){extra_ace}"
     descriptor = ctypes.c_void_p()
     if not fs_security._advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, 1, ctypes.byref(descriptor), None,
@@ -256,16 +254,129 @@ def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         fs_security._kernel32.LocalFree(descriptor)
+
+
+@windows
+def test_private_ntfs_rejects_inheritance_and_conditional_allow_ace(tmp_path):
+    import ctypes
+
+    path = fs_security.ensure_private_dir(tmp_path / "private") / "grant"
+    path.write_bytes(b"private")
+    with pytest.raises(ValueError, match="unprotected DACL"):
+        fs_security.verify_private_path(path, secret=True)
+    _set_test_dacl(path, "(XA;;FW;;;WD;(Member_of {SID(WD)}))")
     with pytest.raises(ValueError, match="ACE type 9"):
         fs_security.verify_private_path(path, secret=True)
+    with os.fdopen(fs_security.open_regular_nofollow(path), "rb") as stream, pytest.raises(ValueError, match="ACE type 9"):
+        fs_security.verify_trusted_executable_path(path, fd=stream.fileno())
     rc = fs_security._advapi32.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, None, None)
     if rc:
         raise ctypes.WinError(rc)
     try:
         with pytest.raises(ValueError, match="NULL DACL"):
             fs_security.verify_private_path(path, secret=True)
+        with os.fdopen(fs_security.open_regular_nofollow(path), "rb") as stream, pytest.raises(ValueError):
+            fs_security.verify_trusted_executable_path(path, fd=stream.fileno())
     finally:
         fs_security.protect_private_path(path)
+
+
+@windows
+@pytest.mark.parametrize(("target", "grant", "allowed"), [
+    ("directory", "(A;OICIIO;GA;;;CO)", True),
+    ("directory", "(A;OICI;GA;;;CO)", False),
+    ("directory", "(A;;FR;;;CO)", False),
+    ("file", "(A;OICIIO;GA;;;CO)", False),
+    ("file", "(A;;FR;;;CO)", False),
+    ("directory", "(A;OICIIO;FW;;;BU)", False),
+    ("directory", "(A;;FW;;;BU)", False),
+])
+def test_trusted_executable_allows_only_inherit_only_creator_owner_on_directories(
+    tmp_path, target, grant, allowed,
+):
+    folder = fs_security.ensure_private_dir(tmp_path / "bin")
+    path = folder / "launcher.exe"
+    fs_security.atomic_write_text(path, "stub", private=True)
+    subject = folder if target == "directory" else path
+    _set_test_dacl(subject, grant)
+    expected = nullcontext() if allowed else pytest.raises(ValueError, match="Untrusted executable")
+    try:
+        with path.open("rb") as stream, expected:
+            fs_security.verify_trusted_executable_path(path, fd=stream.fileno())
+    finally:
+        fs_security.protect_private_path(subject, is_dir=subject == folder)
+
+
+def _npm_launcher(root):
+    shim = root / "copilot.cmd"
+    loader = root / "node_modules" / "@github" / "copilot" / "npm-loader.js"
+    loader.parent.mkdir(parents=True)
+    loader.touch()
+    shim.write_text("@echo off\n", encoding="utf-8")
+    return shim, loader
+
+
+@windows
+def test_copilot_resolves_system_installed_node_on_path(tmp_path):
+    executable = shutil.which("node")
+    if not executable:
+        pytest.skip("Node.js not installed")
+    node = Path(executable)
+    owner, _ = fs_security._inspect_windows_acl(node, None)
+    if owner not in {fs_security._SYSTEM_SID, fs_security._ADMINS_SID, fs_security._TRUSTED_INSTALLER_SID}:
+        pytest.skip("Node.js is not system-managed")
+    shim, loader = _npm_launcher(tmp_path)
+    assert list(map(Path, resolve_shim(shim, str(node.parent)))) == [node, loader]
+
+
+@windows
+@pytest.mark.parametrize(("owner", "trusted"), [
+    ("S-1-5-18", True), ("S-1-5-32-544", True),
+    ("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", True),
+    ("S-1-5-32-545", False),
+])
+def test_copilot_node_ownership_with_read_only_users(tmp_path, monkeypatch, owner, trusted):
+    shim, loader = _npm_launcher(tmp_path)
+    node = tmp_path / "node.exe"
+    node.touch()
+    inspect = fs_security._inspect_windows_acl
+
+    def acl(path, fd, **options):
+        if path == node:
+            assert fd is not None and os.path.samestat(os.fstat(fd), node.stat())
+            return owner, [("S-1-5-18", 0x1F01FF, 0), ("S-1-5-32-545", 0x1200A9, 0x10)]
+        return inspect(path, fd, **options)
+
+    monkeypatch.setattr(fs_security, "_inspect_windows_acl", acl)
+    if trusted:
+        assert resolve_shim(shim, "") == [str(node), str(loader)]
+    else:
+        with pytest.raises(ValueError, match="Untrusted executable"):
+            resolve_shim(shim, "")
+
+
+@windows
+@pytest.mark.parametrize(("target", "trustee", "mask"), [
+    ("node", "S-1-5-32-545", 0x2), ("node", "S-1-1-0", 0x40000000),
+    ("node", "S-1-5-11", 0x40000), ("node", "S-1-3-0", 0x10000000),
+    ("parent", "S-1-1-0", 0x40), ("loader", "S-1-5-32-545", 0x4),
+])
+def test_copilot_rejects_untrusted_install_writers(tmp_path, monkeypatch, target, trustee, mask):
+    shim, loader = _npm_launcher(tmp_path)
+    node = tmp_path / "node.exe"
+    node.touch()
+    untrusted = {"node": node, "parent": loader.parent, "loader": loader}[target]
+    inspect = fs_security._inspect_windows_acl
+
+    def acl(path, fd, **options):
+        owner, grants = inspect(path, fd, **options)
+        if path == untrusted:
+            grants.append((trustee, mask, 0x10))
+        return owner, grants
+
+    monkeypatch.setattr(fs_security, "_inspect_windows_acl", acl)
+    with pytest.raises(ValueError, match="Untrusted executable"):
+        resolve_shim(shim, "")
 
 
 @windows
@@ -1216,7 +1327,7 @@ def test_terminate_process_tree_falls_back_when_job_not_assigned(monkeypatch):
 def _windows_installer():
     ps1 = (runtime.PROJECT_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
     start = ps1.index("$script = @'\n") + len("$script = @'\n")
-    end = ps1.index("\n'@\n\n$script | & $pythonCmd.Source")
+    end = ps1.index("\n'@\n", start)
     ns: dict = {}
     exec(compile(ps1[start:end], "install.ps1", "exec"), ns)
     return ns
@@ -1235,6 +1346,60 @@ def _powershell(command, *args, check=True):
     if check:
         assert result.returncode == 0, result.stderr
     return result
+
+
+@windows
+def test_start_ps1_treats_brackets_spaces_and_unicode_literally(tmp_path, monkeypatch):
+    root = tmp_path / "work[1] 本地"
+    for directory in ("backend/ops", "frontend/src", "frontend/dist", ".tools/bin"):
+        (root / directory).mkdir(parents=True)
+    (root / "frontend" / "dist" / "index.html").touch()
+    (root / "start.ps1").write_bytes((runtime.PROJECT_ROOT / "start.ps1").read_bytes())
+    (root / "backend" / "__init__.py").touch()
+    (root / "backend" / "ops" / "server_runner.py").write_text(
+        "import os, pathlib\n"
+        "root = pathlib.Path.cwd()\n"
+        "assert pathlib.Path(os.environ['PATH'].split(os.pathsep)[0]) == root / '.tools' / 'bin'\n"
+        "(root / 'started').touch()\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("NEKO_TEST_ROOT", str(root))
+    _powershell("-Command", r"""
+$ErrorActionPreference = 'Stop'
+function npm { throw 'Unexpected frontend build' }
+& (Join-Path $env:NEKO_TEST_ROOT 'start.ps1')
+exit $LASTEXITCODE
+""")
+    assert (root / "started").is_file()
+
+
+@windows
+def test_install_ps1_skips_store_alias_and_broken_python(tmp_path, monkeypatch):
+    alias = tmp_path / "WindowsApps"
+    broken = tmp_path / "broken"
+    for directory in (alias, broken):
+        directory.mkdir()
+        (directory / "python.exe").touch()
+    root = tmp_path / "work[1] 🐈"
+    monkeypatch.setenv("NEKO_TEST_ROOT", str(root))
+    monkeypatch.setenv("NEKO_TEST_PATH", os.pathsep.join(map(str, (alias, broken, Path(sys.executable).parent))))
+    result = _powershell("-Command", r"""
+$env:PATH = $env:NEKO_TEST_PATH
+& .\scripts\install.ps1 -DryRun -InstallDir $env:NEKO_TEST_ROOT
+exit $LASTEXITCODE
+""")
+    assert f"Install directory: {root}" in result.stdout
+
+
+def test_install_venv_cache_tracks_interpreter_path_and_version(tmp_path, monkeypatch):
+    ns = _windows_installer()
+    interpreter = SimpleNamespace(executable=str(tmp_path / "python.exe"), version_info=(3, 11, 0))
+    monkeypatch.setitem(ns, "sys", interpreter)
+    key = ns["venv_cache_key"]
+    first = key("deps")
+    interpreter.version_info = (3, 11, 1)
+    upgraded = key("deps")
+    interpreter.executable = str(tmp_path / "second" / "python.exe")
+    assert len({first, upgraded, key("deps"), key("other-deps")}) == 4
 
 
 def test_install_ps1_rejects_windows_path_traversal_and_reserved_names(tmp_path):
@@ -1326,6 +1491,19 @@ def test_powershell_offline_install_lock_and_interrupted_swap_recovery(tmp_path,
     _powershell(*install)
     assert ready.is_file() and not sentinel.exists()
     subprocess.run([python, "-I", "-c", "import sys; assert sys.prefix != sys.base_prefix"], check=True, timeout=10)
+
+    # A complete marker is insufficient when the base installation disappeared.
+    (venv / "pyvenv.cfg").write_text(f"home = {root / 'missing'}\n", encoding="utf-8")
+    assert not ns["_venv_runs"](venv)
+    _powershell(*install)
+    repaired = (slot / ".venv").resolve()
+    assert repaired != venv
+    subprocess.run(
+        [repaired / "Scripts" / "python.exe", "-I", "-c", "import sys; assert sys.prefix != sys.base_prefix and sys.version_info >= (3, 11)"],
+        check=True,
+        timeout=10,
+    )
+    assert ready.exists()  # No in-place deletion of a published environment.
 
 
 @windows
@@ -1460,6 +1638,37 @@ $launcher = & $installer -Manager startup-task @params
     assert "'rolling_back'" in launcher
 
 
+@windows
+def test_service_name_applies_to_winsw_restart_and_every_nssm_command(tmp_path, monkeypatch):
+    python = tmp_path / ".venv" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    monkeypatch.setenv("NEKO_TEST_ROOT", str(tmp_path))
+    result = _powershell("-Command", r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$installer = '.\scripts\windows\install-service.ps1'
+$params = @{RepoRoot=$env:NEKO_TEST_ROOT; ServiceUser=[Security.Principal.WindowsIdentity]::GetCurrent().Name}
+foreach ($bad in @('', 'invalid name', 'bad&name', ('x' * 65), "bad`n")) {
+    try { & $installer -Manager winsw @params -ServiceName $bad | Out-Null }
+    catch [System.Management.Automation.ParameterBindingException] { continue }
+    throw 'Unsafe service name accepted'
+}
+$name = 'Neko.test_2-b'
+[xml]$service = & $installer -Manager winsw @params -ServiceName $name
+$nssm = & $installer -Manager nssm @params -ServiceName $name
+@{service=$service.OuterXml; nssm=$nssm} | ConvertTo-Json -Compress
+""")
+    data = json.loads(result.stdout)
+    service = ET.fromstring(data["service"])
+    name = "Neko.test_2-b"
+    assert service.findtext("id") == name and name in service.findtext("name")
+    restart = service.find("env[@name='NEKO_RESTART_CMD']").attrib["value"]
+    assert f"Restart-Service -Name '{name}' -ErrorAction Stop" in restart
+    commands = [line for line in data["nssm"].splitlines() if line.startswith("nssm ")]
+    assert commands and all(line.split()[2] == name for line in commands)
+
+
 @pytest.mark.parametrize("layout,policy,readonly,can_apply", [
     ("slot", "standalone", False, True),
     ("slot", "requires_policy", False, False),
@@ -1573,10 +1782,10 @@ def test_windows_live_junction_switch_recovery_and_shared_venv(tmp_path, monkeyp
 
 
 @windows
-def test_windows_dependency_cache_uses_base_python(tmp_path, monkeypatch):
+def test_windows_dependency_cache_uses_base_python(short_install_root, monkeypatch):
     assert sys.prefix != sys.base_prefix  # The Windows CI job runs in its native venv.
-    cache = tmp_path / "venvs" / ("a" * 64)
-    requirements = tmp_path / "requirements.txt"
+    cache = short_install_root / "venvs" / ("a" * 64)
+    requirements = short_install_root / "requirements.txt"
     requirements.touch()
     monkeypatch.setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
     python = release.prepare_venv(cache, requirements)
@@ -1886,17 +2095,46 @@ def test_windows_data_paths_fail_closed_before_startup(tmp_path, monkeypatch, un
 
 
 @windows
+@pytest.mark.parametrize("disappears", [True, False])
+def test_database_rechecks_busy_sidecar_and_still_rejects_unreadable_acl(tmp_path, monkeypatch, disappears):
+    import ctypes
+
+    from backend.core.storage_acl import verify_database
+
+    path = tmp_path / "agent.sqlite3"
+    sidecar = tmp_path / "agent.sqlite3-shm"
+    sidecar.touch()
+    inspect = fs_security._inspect_windows_acl
+
+    def inspect_acl(entry, fd, **kwargs):
+        if entry == sidecar:
+            if disappears:
+                sidecar.unlink()
+            raise ctypes.WinError(5)
+        return inspect(entry, fd, **kwargs)
+
+    monkeypatch.setattr(fs_security, "_inspect_windows_acl", inspect_acl)
+    if disappears:
+        verify_database(path)
+    else:
+        with pytest.raises(ValueError, match="not private"):
+            verify_database(path)
+
+
+@windows
 def test_windows_database_wal_and_attachments_inherit_private_dacl(tmp_path, monkeypatch):
-    from backend.core import storage
+    from backend.core import config, storage
 
     root = tmp_path / "data"
     # The parent's inheritable Users ACE must not reach the service data tree.
     subprocess.run(["icacls.exe", str(tmp_path), "/grant", "*S-1-5-32-545:(OI)(CI)R"],
                    check=True, capture_output=True)
     runtime.runtime_dir(root)
+    monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
     monkeypatch.setattr(storage, "MEM", root / "memory")
     storage.init()
+    config.router_workspace()
     with storage.database() as db:
         db.execute("CREATE TABLE test_acl (value TEXT)")
         db.execute("INSERT INTO test_acl VALUES ('private')")
@@ -1906,6 +2144,7 @@ def test_windows_database_wal_and_attachments_inherit_private_dacl(tmp_path, mon
         for path in (root / "agent.sqlite3", root / "agent.sqlite3-wal", root / "agent.sqlite3-shm", upload):
             owner, aces = fs_security._inspect_windows_acl(path, None, data=True)
             assert owner and {sid for sid, mask, _ in aces if mask} == {user}
+    storage.init()  # Freshly created notes and upload directories must pass the next startup.
 
 
 def test_windows_reaper_closes_job_and_transport_when_wait_is_cancelled(monkeypatch):

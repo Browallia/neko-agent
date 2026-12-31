@@ -197,7 +197,11 @@ def fetch(key):
     if key == "copilot":
         from backend.runtime.adapters import copilot as copilot_adapter
 
-        fn, configured = copilot, copilot_adapter.copilot_binary()
+        exe = copilot_adapter.copilot_binary()
+        try:
+            fn, configured = copilot, exe and copilot_adapter._copilot_launch_prefix(exe)
+        except copilot_adapter.CopilotFailure as exc:
+            return {"source": "GitHub Copilot", "notice": exc.user_message()}
     else:
         fn, configured = {
             "agy": (agy, config.AGY_BIN),

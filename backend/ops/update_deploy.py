@@ -248,6 +248,14 @@ def stage(root, path, manifest, txid, *, allow_current_commit=False):
         if fs_security.is_symlink_or_reparse(venvs):
             raise UpdateError("dependency cache must be a local directory")
         venv = venvs / manifest["deps_sha256"]
+        if sys.platform == "win32":
+            # The installer keys environments by interpreter as well as dependencies.
+            active = (root / ".venv").resolve()
+            requirements = root / "requirements.txt"
+            if (active.parent == venvs and release.SHA256.fullmatch(active.name)
+                    and not fs_security.is_symlink_or_reparse(requirements) and requirements.is_file()
+                    and release.digest(requirements) == manifest["deps_sha256"]):
+                venv = active
         if sys.platform == "win32" and os.path.lexists(venv) and not (venv / ".neko-ready").is_file():
             # An interrupted install can leave an unsealed cache. Never rebuild
             # it in place if any installed slot still uses it.

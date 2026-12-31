@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ from backend.agent import (
     tool_schemas,
     tools,
 )
-from backend.core import config, events, storage, telemetry
+from backend.core import config, events, fs_security, storage, telemetry
 from backend.knowledge import organizer, wiki, wiki_engine
 from backend.runtime import (
     app_mcp,
@@ -39,7 +40,6 @@ from backend.runtime.web_routing import prepare_turn
 @pytest.fixture()
 def isolated_env(monkeypatch, tmp_path, init_test_db):
     root = tmp_path / "pa_harness"
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
     monkeypatch.setattr(storage, "MEM", root / "memory")
@@ -218,6 +218,13 @@ def test_codex_app_mcp_approval_is_scoped_to_neko_server(isolated_env):
     }
 
 
+def _assert_private_file(path):
+    if fs_security.IS_WINDOWS:
+        fs_security.verify_private_path(path)
+    else:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def test_app_mcp_passes_safety_secret_by_private_file(isolated_env, monkeypatch):
     path = isolated_env / "safety.secret"
     secret = "test-fixture-only"
@@ -230,18 +237,28 @@ def test_app_mcp_passes_safety_secret_by_private_file(isolated_env, monkeypatch)
     codex_args = app_mcp.codex_app_mcp_args("context.json", **options)
     assert secret not in json.dumps(server)
     assert all(secret not in arg for arg in codex_args)
-    assert str(path) in " ".join(codex_args)
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert json.dumps(str(path)) in " ".join(codex_args)
+    _assert_private_file(path)
     monkeypatch.setenv("PA_SAFETY_SECRET", "legacy-fixture-only")
     monkeypatch.setenv("PA_SAFETY_SECRET_FILE", server["env"]["PA_SAFETY_SECRET_FILE"])
     assert app_mcp._safety_secret() == secret
-    path.chmod(0o644)
+    if fs_security.IS_WINDOWS:
+        subprocess.run(["icacls.exe", str(path), "/grant", "*S-1-5-18:R"], check=True, capture_output=True)
+    else:
+        path.chmod(0o644)
     assert app_mcp._safety_secret() == ""
     path.unlink()
     assert app_mcp._safety_secret() == ""
     target = isolated_env / "target.secret"
     app_mcp.write_safety_secret_file(target, secret)
-    path.symlink_to(target)
+    try:
+        path.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:  # No symlink privilege.
+            raise
+        from backend.ops.win_junction import create_junction
+
+        create_junction(path, isolated_env / "memory")
     assert app_mcp._safety_secret() == ""
     monkeypatch.delenv("PA_SAFETY_SECRET_FILE")
     assert app_mcp._safety_secret() == "legacy-fixture-only"
@@ -259,8 +276,7 @@ def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkey
         async def stream(self, turn: RuntimeTurn, cancel_event=None):
             seen_turns.append(turn)
             assert turn.safety_secret_file
-            secret_info = await asyncio.to_thread(Path(turn.safety_secret_file).stat)
-            assert secret_info.st_mode & 0o777 == 0o600
+            await asyncio.to_thread(_assert_private_file, Path(turn.safety_secret_file))
             ctx = json.loads(await asyncio.to_thread(Path(turn.app_mcp_context).read_text, encoding="utf-8"))
             app_mcp.execute_mcp_call(
                 tool_name,
@@ -562,8 +578,8 @@ def test_p0_3_fixed_router_workspace_replaces_random_tmpdir(isolated_env):
     ws2 = config.router_workspace()
     assert ws1 == ws2 == isolated_env / "router_workspace"
     assert ws1.is_dir()
-    assert (ws1 / "memory").exists()
-    assert (ws1 / "uploads").exists()
+    for name in ("memory", "uploads"):
+        assert (ws1 / name).samefile(isolated_env / name)
 
 
 def test_p0_3_attachments_persisted_to_uploads_and_exposed_in_context(isolated_env):
@@ -585,7 +601,7 @@ def test_p0_3_attachments_persisted_to_uploads_and_exposed_in_context(isolated_e
 
         p = Path(saved_path)
         assert p.is_file()
-        assert stat.S_IMODE(p.stat().st_mode) == 0o600
+        _assert_private_file(p)
         assert p.read_bytes() == png_bytes
 
         msgs = storage.context_messages(db, "SYS", "用图里的角色配对", "daily", mid2)

@@ -12,7 +12,8 @@ _DATA_TREES = ("memory", "uploads", "media", "reports", "audit", "plugin_secrets
 
 def _verify(path: Path, *, directory=False) -> None:
     try:
-        fs_security.verify_private_path(path, secret=False, data=True, is_dir=directory)
+        # A closing SQLite connection may have marked a sidecar for deletion.
+        fs_security._retry_sharing(fs_security.verify_private_path, path, secret=False, data=True, is_dir=directory)
     except FileNotFoundError:
         return
     except (OSError, ValueError) as exc:
@@ -29,11 +30,22 @@ def verify_database(path: Path) -> None:
             _verify(path.with_name(path.name + suffix))
 
 
-def verify_upload_directory(root: Path, day: Path) -> None:
+def ensure_data_directory(path: Path) -> None:
+    # On Windows, mkdir(0700) can add an OWNER RIGHTS ACE rather than the
+    # service SID. Create with the host DACL, never rewrite existing grants.
+    if not fs_security.IS_WINDOWS:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    elif path.exists():
+        _verify(path, directory=True)
+    else:
+        fs_security.ensure_private_dir(path)
+
+
+def prepare_upload_directory(root: Path, day: Path) -> None:
     if fs_security.IS_WINDOWS:
         fs_security.ensure_private_data_root(root)
-        _verify(day.parent, directory=True)
-        _verify(day, directory=True)
+        ensure_data_directory(day.parent)
+    ensure_data_directory(day)
 
 
 def prepare_data_root(root: Path) -> None:

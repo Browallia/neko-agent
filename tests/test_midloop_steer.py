@@ -155,7 +155,7 @@ def test_idle_upload_uses_model_vision_and_only_adds_hints_on_downgrade(
     if route == "copilot":
         provider = route
         monkeypatch.setattr(web.subtasks, "routes", lambda: {"copilot": ["sample"]})
-        monkeypatch.setattr(copilot_catalog, "_CACHED_META", {"sample": {"supports_vision": vision}})
+        copilot_catalog.update_from_session({"models": {"availableModels": [{"modelId": "sample", "vision": vision}]}})
     elif route == "profile":
         runner = profile_runner(tmp_path, ["text", "image"] if vision else ["text"])
         provider = register_route(monkeypatch, "codex_profile", runner=runner, provider_vision=not vision)
@@ -204,6 +204,7 @@ def test_copilot_main_chat_steered_image_is_not_replayed_after_disconnect(home, 
     enable_coalescing()
     storage.set_settings({"ui_locale": "en", "reply_language": "en"})
     monkeypatch.setattr(web.subtasks, "routes", lambda: {"copilot": ["auto"]})
+    copilot_catalog.update_from_session({}, prompt_images=True)
     active, release = threading.Event(), threading.Event()
     calls = []
 

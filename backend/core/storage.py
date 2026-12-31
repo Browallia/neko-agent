@@ -30,8 +30,8 @@ from backend.core.config import ROOT, STT_DEFAULTS
 from backend.core.context_budget import complete_lines
 from backend.core.storage_acl import (
     prepare_data_root,
+    prepare_upload_directory,
     verify_database,
-    verify_upload_directory,
 )
 from backend.knowledge import topics
 from backend.knowledge.router import LABELS
@@ -299,8 +299,7 @@ def save_upload_file(message_id: int, name: str, data: bytes, *, attachment_id: 
     day_dir = ROOT / "uploads" / date.today().strftime("%Y%m%d")
     if fs_security.is_symlink_or_reparse(day_dir.parent) or fs_security.is_symlink_or_reparse(day_dir):
         raise OSError("Invalid upload directory")
-    verify_upload_directory(ROOT, day_dir)
-    day_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    prepare_upload_directory(ROOT, day_dir)
     if attachment_id is None:
         target = day_dir / f"{message_id}-{safe}"
         fd = fs_security.open_regular_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

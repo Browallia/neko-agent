@@ -150,9 +150,11 @@ python -m venv .venv
 .\start.ps1
 ```
 
-启动后访问 `http://127.0.0.1:8000`。Windows 可使用受工作区边界保护的文件工具；因暂无受支持的命令沙箱，不提供 `run_command`。
+启动后访问 `http://127.0.0.1:8000`。Windows 可使用受工作区边界保护的文件工具，也可通过 `run_command` 运行原生 PowerShell。标准权限下需逐条确认命令。命令在工作区启动，使用独立的临时用户目录和 Windows 作业对象，但**没有文件系统沙箱**。详见[部署指南](docs/deployment-and-ops.md#原生-windows-执行边界)。
 
-**仅支持手工升级**：仍可检查版本、平滑重启。先停止 Neko 并备份数据目录。Release 安装在安装根目录执行 `.\current\scripts\install.ps1 -InstallDir .`；源码安装依次执行 `git pull --ff-only`、`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`、`npm --prefix frontend ci`、`npm --prefix frontend run build`。各步成功后，用原数据目录或原服务管理器重新启动。
+**升级**：重启策略允许时，受管理的 Windows Release 安装支持在网页中平滑更新与回滚。源码安装和未受管理的副本需手工升级。手工升级前，先停止 Neko 并备份数据目录。Release 安装在安装根目录执行 `.\current\scripts\install.ps1 -InstallDir .`；源码安装依次执行 `git pull --ff-only`、`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`、`npm --prefix frontend ci`、`npm --prefix frontend run build`。各步成功后，用原数据目录或原服务管理器重新启动。
+
+Windows 安装脚本优先使用 `py -3`，跳过 Microsoft Store 占位程序，并在复用缓存环境前检查 Python 是否能正常启动。更换 Python 后，请重新运行安装脚本为新解释器准备环境。
 
 Windows 资料目录须位于 NTFS 的可信父目录下。目录不存在时，Neko 会为当前运行账户创建私有目录。已有目录须由运行账户拥有，关闭从父目录继承，并授予该账户可由文件和子目录继承的完全控制权限；可同时允许 SYSTEM 与管理员访问。资料根目录、SQLite 文件或上传文件权限过宽时，Neko 会拒绝启动。请先停服再检查受影响文件，或用服务账户迁移至新的私有目录；不要盲目递归重置权限。
 
@@ -166,6 +168,8 @@ Windows 资料目录须位于 NTFS 的可信父目录下。目录不存在时，
 ```
 
 `-Apply` 通过 WinSW 交互提示输入密码并启动服务；不加该参数时仅生成带空密码占位符的 XML 预览。请勿提交密码。`Restart-Service neko-agent` 和 `Stop-Service neko-agent` 均通过鉴权控制通道平滑停服，由服务管理器接管下一实例。也可用 `-Manager startup-task -TaskXml` 预览开机任务，或用 `-Apply` 按提示注册。
+
+并行部署多个 WinSW 或 NSSM 服务时，可为 `install-service.ps1` 指定 `-ServiceName`（默认 `neko-agent`，限 1–64 个英文字母、数字、`.`、`_` 或 `-`）。每个实例请使用独立端口、数据目录和配置文件。计划任务名称仍用 `-TaskName` 指定。
 
 `-Manager nssm` 和 `scripts\install.ps1 -Service nssm` 仅预览命令。同样须用 `-ServiceUser` 指定非 SYSTEM 账户，将源码或安装目录的写权限限制为该账户和管理员，并在本机替换密码占位符。仅在成功设置 `ObjectName` 后启动服务。
 
@@ -250,7 +254,7 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 | Release（`current/start.sh`） | 更新器切换 Release 槽位，持久化数据留在槽位之外，支持回滚。 |
 | Git 源码（`./start.sh`） | 跟踪上游且工作区干净时，可快进至目标 Release 标签。若源码已到目标提交而进程仍为旧版，可重新准备产物和依赖后原地切换（此时无旧源码可供自动回滚）。 |
 | 托管服务与容器 | `systemd` 默认在网页仅允许检查，请在服务外部终端执行更新；容器镜像等外部管理的安装应通过原部署方式升级。 |
-| Windows（`.\start.ps1` / `.\current\start.ps1`） | 仅支持手工升级，仍可检查版本与平滑重启（步骤见上方 Windows 说明）。 |
+| Windows（`.\start.ps1` / `.\current\start.ps1`） | 受管理的 Release 版本槽支持更新与回滚，其他安装方式请手工升级（步骤见上方 Windows 说明）。 |
 
 网页发起更新需从允许本机免密访问的回环地址直连，或使用主令牌；普通配对设备令牌无权操作。也可在当前安装目录执行 CLI 命令：
 

@@ -191,18 +191,38 @@ def test_refuses_dirty_source(source_repo, tmp_path):
         )
 
 
+def _installer(archive, root):
+    if sys.platform == "win32":
+        return [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", ROOT / "scripts/install.ps1", "-Archive", archive, "-InstallDir", root,
+        ]
+    return ["bash", ROOT / "scripts/install.sh", "--archive", archive, "--install-dir", root]
+
+
+def _posix_installer_source():
+    return (ROOT / "scripts/install.sh").read_text(encoding="utf-8").split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
+
+
 def test_install_dry_run_and_bad_digest(release_assets, tmp_path):
     output, _ = release_assets
     archive = output / f"neko-agent-{TAG}.tar.gz"
     root = tmp_path / "install space"
-    install = ["bash", ROOT / "scripts/install.sh", "--archive", archive, "--install-dir", root]
+    install = _installer(archive, root)
+    preview_cmd = install
+    if sys.platform == "win32":
+        native = subprocess.run([*install, "-DryRun"], capture_output=True, text=True, check=True)
+        assert str(root / "current/start.ps1") in native.stdout
+        # Still exercise both POSIX service previews without requiring a POSIX shell on Windows.
+        preview_cmd = [sys.executable, "-c", _posix_installer_source() + "\nmain()", "--archive", archive,
+                       "--install-dir", root]
     preview = subprocess.run(
-        [*install, "--dry-run", "--service", "launchd"], capture_output=True, text=True, check=True,
+        [*preview_cmd, "--dry-run", "--service", "launchd"], capture_output=True, text=True, check=True,
     )
     assert str(root / "current/start.sh") in preview.stdout
     assert "<plist" in preview.stdout
     unit = subprocess.run(
-        [*install, "--dry-run", "--service", "systemd"], capture_output=True, text=True, check=True,
+        [*preview_cmd, "--dry-run", "--service", "systemd"], capture_output=True, text=True, check=True,
     ).stdout
     assert "Web updates are read-only by default under systemd" in unit
     assert ".venv/bin/python -m backend.ops.updater apply" in unit
@@ -218,7 +238,7 @@ def test_install_dry_run_and_bad_digest(release_assets, tmp_path):
 
 @pytest.mark.parametrize("success_index", [0, 1, 2, 3, None])
 def test_installer_venv_fallback_checks_pip_and_cleans_failed_attempts(tmp_path, monkeypatch, success_index):
-    source = (ROOT / "scripts/install.sh").read_text().split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
+    source = _posix_installer_source()
     installer = {}
     exec(compile(source, "scripts/install.sh", "exec"), installer)
     path = tmp_path / "venv"
@@ -280,7 +300,7 @@ def test_install_rejects_parent_paths(release_assets, tmp_path):
     (output / "SHA256SUMS.txt").write_text(f"{sha256}  {archive.name}\n")
     root = tmp_path / "install"
     failure = subprocess.run(
-        ["bash", ROOT / "scripts/install.sh", "--archive", archive, "--install-dir", root],
+        _installer(archive, root),
         capture_output=True, text=True, check=False,
     )
     assert failure.returncode

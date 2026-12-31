@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from backend.safety.secret_detector import redact_secrets
+from backend.safety.secret_detector import (
+    redact_peer_text,
+    redact_secret_fields,
+    redact_secrets,
+)
 
 MAIN_CHAT_STEP_BUDGET = 6
 
@@ -56,6 +60,10 @@ _SECRET_QUERY_KEY_RE = re.compile(
 )
 
 _FIRST_SENTENCE_RE = re.compile(r"^(.+?)(?:[。！？\n]|(?<!\d)[.!?](?=\s|$))")
+_ANSI_ESCAPE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+)
 
 
 def _workdir_variants(workdir: str) -> list[str]:
@@ -194,6 +202,14 @@ def redact_sensitive(text: str | None, workdir: str | None = None) -> str:
             line = "[已隐藏]"
         lines.append(line)
     return "\n".join(lines)
+
+
+def sanitize_peer_field(text: str, workdir: str | None = None) -> str:
+    """Strip terminal formatting and invisible characters before matching peer credentials."""
+    text = _ANSI_ESCAPE.sub("", text)
+    if not text.isprintable():
+        text = "".join(ch for ch in text.replace("\n", " ").replace("\t", " ") if ch.isprintable())
+    return redact_sensitive(redact_peer_text(text), workdir)
 
 
 def unwrap_shell(command: str) -> str:
@@ -518,18 +534,21 @@ def summarize_step(
             output_preview = tail_output(raw_out, None, 0 if norm_status == "done" else 1, workdir=workdir)
 
     elif norm_kind == "mcp":
-        server = item.get("server") or item.get("namespace") or ""
-        tool_name = item.get("tool") or item.get("name") or inp.get("tool") or "MCP 工具"
-        label = f"{server}.{tool_name}" if server and server not in str(tool_name) else str(tool_name)
-        args = item.get("arguments") if isinstance(item.get("arguments"), dict) else inp
+        def clean_field(value: Any) -> str:
+            return sanitize_peer_field(str(value), workdir)
+
+        server = clean_field(item.get("server") or item.get("namespace") or "")
+        tool_name = clean_field(item.get("tool") or item.get("name") or inp.get("tool") or "") or "MCP 工具"
+        label = redact_peer_text(f"{server}.{tool_name}") if server and server not in tool_name else tool_name
+        args = item.get("arguments", item.get("args"))
+        safe_args = redact_secret_fields(
+            args if isinstance(args, dict) else inp, redact_text=clean_field, mask_labeled=True,
+        )
         arg_bits = []
-        if isinstance(args, dict):
-            for k, v in list(args.items())[:3]:
-                if k in ("token", "secret", "password", "api_key", "authorization"):
-                    arg_bits.append(f"{k}=[已隐藏]")
-                else:
-                    val = _compact_one_line(redact_sensitive(str(v), workdir), limit=36)
-                    arg_bits.append(f"{k}={val}")
+        for key, value in list(safe_args.items())[:3]:
+            if not isinstance(value, str):
+                value = clean_field(value)
+            arg_bits.append(f"{key}={_compact_one_line(value, limit=36)}")
         title = f"MCP · {label}" + (f" ({', '.join(arg_bits)})" if arg_bits else "")
         title = _compact_one_line(title, limit=120)
         summary = _format_duration_brief(dur) if norm_status == "done" else ("失败" if norm_status == "failed" else "调用中")

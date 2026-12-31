@@ -7,7 +7,7 @@ import re
 from typing import Any
 from uuid import uuid4
 
-from backend.knowledge.router import SECRET
+from backend.safety.secret_detector import redact_peer_text, safe_identifier
 
 MAX_QUESTIONS = 4
 MAX_OPTIONS = 6
@@ -50,7 +50,7 @@ def _clean_text(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         return ""
     text = " ".join(value.strip().split())
-    if text and SECRET.search(text):
+    if redact_peer_text(text) != text:
         raise ValueError("选项卡内容包含敏感信息")
     return text[:limit]
 
@@ -59,13 +59,13 @@ def _clean_multiline(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         return ""
     text = value.strip()
-    if text and SECRET.search(text):
+    if redact_peer_text(text) != text:
         raise ValueError("内容包含敏感信息")
     return text[:limit]
 
 
 def _clean_id(value: Any, fallback: str, used: set[str]) -> str:
-    raw = _SAFE_ID_RE.sub("", str(value or "").strip())[:24]
+    raw = _SAFE_ID_RE.sub("", safe_identifier(str(value or "")))[:24]
     candidate = raw or fallback
     if candidate not in used:
         used.add(candidate)

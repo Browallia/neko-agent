@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { chromium } from "playwright";
 
-const model = "route/Gemini-4";
+const model = "route/Gemini-2.5";
 const tasks = ["done", "running", "queued"].map((status, i) => ({
   id: i + 1, depends_on: i ? [i] : [], message_id: 2, status, title: ["检查日程", "查找交通方案", "整理行程"][i],
   target_provider: "codex", target_model: model, step_count: i < 2 ? 3 : 0,

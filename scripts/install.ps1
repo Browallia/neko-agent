@@ -18,11 +18,26 @@ param(
 $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8 = '1'
 
-$pythonCmd = Get-Command python -ErrorAction SilentlyContinue
-if (-not $pythonCmd) {
-    $pythonCmd = Get-Command py -ErrorAction SilentlyContinue
+function Find-InstallPython {
+    foreach ($name in 'python.exe', 'py.exe') {
+        $launcherArgs = @()
+        if ($name -eq 'py.exe') { $launcherArgs += '-3' }
+        foreach ($candidate in (Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue)) {
+            # Do not activate a Microsoft Store app execution alias.
+            if ($candidate.Source -match '\\WindowsApps\\(?:py|python)\.exe$') { continue }
+            try {
+                $probe = & $candidate.Source @launcherArgs -I -c 'import json, sys; sys.exit(1) if sys.version_info < (3, 11) else print(json.dumps(sys.executable))' 2>$null
+                if ($LASTEXITCODE -ne 0) { continue }
+                $exe = $probe | ConvertFrom-Json
+                if ($exe -is [string] -and [IO.Path]::IsPathRooted($exe) -and [IO.Path]::GetExtension($exe) -eq '.exe' -and
+                    $exe -notmatch '\\WindowsApps\\python\.exe$' -and
+                    (Test-Path -LiteralPath $exe -PathType Leaf)) { return $exe }
+            } catch { continue }
+        }
+    }
 }
-if (-not $pythonCmd) {
+$pythonExe = Find-InstallPython
+if (-not $pythonExe) {
     [Console]::Error.WriteLine('Neko install requires Python 3.11 or newer with venv and pip.')
     exit 1
 }
@@ -301,30 +316,58 @@ def _venv_is_referenced(root: Path, target: Path) -> bool:
     return False
 
 
-def prepare_venv(path: Path, requirements: Path, *, quarantine: Path) -> None:
-    """Under the install lock, retire an unreferenced partial venv and rebuild in place."""
-    ready = path / ".neko-ready"
+def venv_cache_key(deps_hash: str) -> str:
+    interpreter = os.path.normcase(str(Path(sys.executable).resolve()))
+    identity = json.dumps([deps_hash, interpreter, tuple(sys.version_info)])
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _venv_runs(path: Path) -> bool:
     python = path / "Scripts" / "python.exe"
+    if not _ordinary_directory(python.parent) or python.is_symlink() or not python.is_file():
+        return False
+    check = f"import sys; assert sys.prefix != sys.base_prefix and tuple(sys.version_info) == {tuple(sys.version_info)!r}"
+    try:
+        subprocess.run(
+            [str(python), "-I", "-c", check], check=True, timeout=10,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def prepare_venv(path: Path, requirements: Path, *, quarantine: Path) -> Path:
+    """Under the install lock, retire an unreferenced partial venv and rebuild in place."""
     if not _ordinary_directory(path.parent):
         raise ValueError(f"Invalid dependency cache directory: {path.parent}")
-    if os.path.lexists(path):
+    while os.path.lexists(path):
         if not _ordinary_directory(path):
             raise ValueError(f"Refusing to replace a non-directory or reparse point: {path}")
+        ready = path / ".neko-ready"
         if os.path.lexists(ready):
-            if ready.is_symlink() or not ready.is_file() or not python.is_file():
+            if ready.is_symlink() or not ready.is_file():
                 raise ValueError(f"unusable dependency environment: {path}")
-            return
+            if _venv_runs(path):
+                return path
         if _venv_is_referenced(path.parent.parent, path.resolve(strict=True)):
+            if ready.is_file():
+                # A published launcher lost its base Python. Stage a fresh
+                # environment without touching the live junction until ready.
+                path = path.with_name(hashlib.sha256((path.name + ":repair").encode()).hexdigest())
+                continue
             raise ValueError(f"An installed Release still references this dependency environment: {path}")
         # Rename only the discarded tree. Windows venv scripts embed their
         # install path, so the replacement must be built at its final path.
         path.rename(quarantine / "interrupted-venv")
+    python = path / "Scripts" / "python.exe"
     try:
         subprocess.run([sys.executable, "-m", "venv", str(path)], check=True)
         subprocess.run([str(python), "-I", "-m", "pip", "--version"], check=True)
         subprocess.run([str(python), "-m", "pip", "install", "-r", str(requirements)], check=True)
         subprocess.run([str(python), "-m", "pip", "check"], check=True)
-        ready.touch()
+        (path / ".neko-ready").touch()
+        return path
     except BaseException:
         shutil.rmtree(path, ignore_errors=True)
         raise
@@ -443,9 +486,9 @@ def main() -> None:
         requirements = staged / "requirements.txt"
         if digest(requirements) != manifest["deps_sha256"]:
             raise ValueError("Release dependency hash mismatch")
-        venv = root / "venvs" / manifest["deps_sha256"]
+        venv = root / "venvs" / venv_cache_key(manifest["deps_sha256"])
         venv.parent.mkdir(parents=True, exist_ok=True)
-        prepare_venv(venv, requirements, quarantine=stage)
+        venv = prepare_venv(venv, requirements, quarantine=stage)
         if not slot.exists():
             staged.rename(slot)
         slot_venv = slot / ".venv"
@@ -461,5 +504,5 @@ if __name__ == "__main__":
     main()
 '@
 
-$script | & $pythonCmd.Source - @pyArgs
+$script | & $pythonExe -I -X utf8 - @pyArgs
 exit $LASTEXITCODE

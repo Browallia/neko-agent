@@ -4,8 +4,10 @@ from backend.runtime.step_summary import redact_sensitive
 from backend.safety.policy import redact_preview
 from backend.safety.secret_detector import (
     contains_secret,
+    redact_peer_text,
     redact_secret_fields,
     redact_secrets,
+    safe_identifier,
 )
 
 
@@ -115,6 +117,24 @@ def test_credentials_are_detected_and_redacted(text, credential):
     assert credential not in redact_sensitive(text)
     assert credential not in redact_preview(text)
     assert not contains_secret(redact_secrets(text))
+
+
+def test_embedded_jwt_is_redacted_and_disqualifies_identifiers():
+    jwt = ".".join(("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "A1b2C3d4E5f6" * 3))
+    identifier = f"id{jwt}"
+    assert redact_peer_text(identifier) == "id[已隐藏]"
+    assert not safe_identifier(identifier)
+    assert redact_sensitive(identifier) == "id[已隐藏]"
+
+
+@pytest.mark.parametrize("identifier", [
+    "task-research-summary-model",
+    "ideyJzdWIiOiIxMjM0NTY3ODkwIn0",
+    "ideyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ",
+    "ideyJhbGciOiJIUzI1NiJ9.payload-demo.signature123",
+])
+def test_peer_text_keeps_non_jwt_identifiers(identifier):
+    assert redact_peer_text(identifier) == redact_sensitive(identifier) == safe_identifier(identifier) == identifier
 
 
 def test_redaction_keeps_json_fields_and_pem_surroundings():

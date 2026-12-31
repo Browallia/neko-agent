@@ -6,7 +6,7 @@ import { createServer, preview } from "vite";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const host = "127.0.0.1";
-const baseModel = "gemini-4-neon";
+const baseModel = "gemini-2.5-flash";
 const channel = "Codex Copilot";
 
 test("the header keeps the brand, effort and chevron on mobile even for channel models", async (t) => {
@@ -45,7 +45,7 @@ test("the header keeps the brand, effort and chevron on mobile even for channel 
         return route.fulfill({ json: { items: [] } });
       });
       await page.goto(`http://${host}:${app.httpServer.address().port}/`, { waitUntil: "domcontentloaded" });
-      const trigger = page.getByRole("button", { name: /切换主会话模型，当前 .*Gemini 4 Neon，推理强度 Medium/ });
+      const trigger = page.getByRole("button", { name: /切换主会话模型，当前 .*Gemini 2\.5 Flash，推理强度 Medium/ });
       await trigger.waitFor({ timeout: 8000 });
       assert.equal(await trigger.getAttribute("data-channel"), withChannel ? channel : null);
 
@@ -57,7 +57,7 @@ test("the header keeps the brand, effort and chevron on mobile even for channel 
         assert.equal(await trigger.locator(".mp-mobile-effort").isVisible(), mobile, `${width}px: effort visibility`);
         const title = trigger.locator(".mp-trigger-title");
         assert.equal(await title.isVisible(), !mobile, `${width}px: title visibility`);
-        if (!mobile) assert.equal(await title.textContent(), withChannel ? `${channel} · Gemini 4 Neon` : "Codex · Gemini 4 Neon");
+        if (!mobile) assert.equal(await title.textContent(), withChannel ? `${channel} · Gemini 2.5 Flash` : "Codex · Gemini 2.5 Flash");
       }
       assert.deepEqual(errors, []);
     });
