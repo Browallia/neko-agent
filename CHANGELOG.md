@@ -1,5 +1,17 @@
 # 更新日志
 
+## [1.8.8] - 2027-01-01
+
+### 简体中文
+
+- **两段式 PR 评审**：可信仓库可显式开启第二阶段完整权限（`stage2_full_access`）。默认关闭，仅在宿主也处于完整权限模式且第一阶段安检通过时生效；宿主仍不会自动发布 PR 评论。
+- **第一阶段安检提速**：优先使用轻量模型与路由，提示与证据共用 32 KiB 预算。超限时优先采样高风险变更并标注截断，不再因 diff 过长直接拒审。
+
+### English
+
+- **Two-stage PR review**: Trusted repositories can explicitly opt in to Stage 2 Full Access (`stage2_full_access`). It is off by default and takes effect only when the host is also in Full Access mode and Stage 1 screening passes. The host still does not post PR comments automatically.
+- **Faster Stage 1 screening**: Prefer lightweight models and routes, with a shared 32 KiB budget for the prompt and evidence. When evidence exceeds the budget, sample higher-risk changes first and mark truncation instead of rejecting oversized diffs outright.
+
 ## [1.8.7] - 2026-12-31
 
 ### 简体中文

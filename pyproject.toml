@@ -1,6 +1,6 @@
 [project]
 name = "neko-agent"
-version = "1.8.7"
+version = "1.8.8"
 requires-python = ">=3.11"
 
 [dependency-groups]
