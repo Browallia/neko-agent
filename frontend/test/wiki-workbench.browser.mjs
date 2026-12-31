@@ -402,8 +402,12 @@ test("dirty Wiki previews guard red links, main navigation and history while SSE
     await emit("wiki");
     await page.getByText(/后台已更新专页/).waitFor();
     assert.equal(await title.inputValue(), "保留草稿");
+    const conflict = page.waitForResponse(response => response.request().method() === "PUT"
+      && new URL(response.url()).pathname === "/api/wiki/39");
     await page.getByRole("button", { name: "保存", exact: true }).click();
-    await page.getByRole("alert").filter({ hasText: /本次修改的字段已被其他更新更改/ }).waitFor();
+    assert.equal((await conflict).status(), 409);
+    await page.getByRole("alert").filter({ hasText: "请求失败，请检查服务并重试" }).waitFor();
+    assert.equal(await page.getByText("本次修改的字段已被其他更新更改。", { exact: true }).count(), 0);
     assert.equal(await title.inputValue(), "保留草稿");
 
     setRecord(39, undefined);

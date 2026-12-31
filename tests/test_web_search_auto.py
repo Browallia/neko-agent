@@ -486,7 +486,7 @@ def test_agy_main_web_arguments(monkeypatch, web_schemas, mode, builtin):
     assert ("--settings" in captured) is (mode != "native")
     if mode != "native":
         assert json.loads(captured[captured.index("--settings") + 1]) == {
-            "permissions": {"deny": ["read_url(*)", "execute_url(*)"]},
+            "permissions": {"deny": ["read_url(*)", "execute_url(*)", "search_web(*)", "google_search(*)"]},
         }
     payload = captured[captured.index("--print") + 1]
     assert payload.count("Reply language: English.") == 1

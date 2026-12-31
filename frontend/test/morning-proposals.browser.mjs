@@ -116,8 +116,8 @@ test("Tide brief switches from live actions to the matching day and keeps the re
   await briefCard.getByText("当天摘要").waitFor();
   const columns = () => briefCard.locator(".morning-columns").evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
   assert.equal(await columns(), 1);
-  await briefCard.getByRole("button", { name: "插件与记忆" }).click();
   const trend = briefCard.getByRole("img", { name: /近 7 天睡眠/ });
+  await trend.waitFor();
   assert.equal(await trend.locator("circle").count(), 7);
   assert.equal(await briefCard.locator(".briefing-trend-axis").textContent(), "二三四五六日一");
   for (const width of [390, 320, 768, 1360]) {

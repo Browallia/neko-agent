@@ -18,6 +18,9 @@ def host(tmp_path, monkeypatch):
     root.mkdir(mode=0o700)
     fs_security.ensure_private_data_root(root)
     monkeypatch.setattr(config, "ROOT", root)
+    # Other suites can initialize the legacy token globals before this fixture runs.
+    monkeypatch.setattr(web, "TOKEN", "fixture-owner")
+    monkeypatch.setattr(web, "_SYNCED_TOKEN", "fixture-owner")
     monkeypatch.setitem(web.app.state._state, "auth_token", web.auth_token.TokenConfig("fixture-owner", "explicit"))
     monkeypatch.setitem(web.app.state._state, "devices", SimpleNamespace(authenticate=lambda token: "device" if token == "paired" else None))
     return TestClient(web.app), root / "config.toml"

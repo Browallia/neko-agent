@@ -66,7 +66,8 @@ test("context bar and management panel match the context API on desktop and mobi
           if (patch.context_idle_rotate_hours === 1) state = waterline(15);
           return route.fulfill({ json: { ...settings, context_state: state } });
         }
-        if (path === "/api/events") return route.fulfill({ status: 200, contentType: "text/event-stream", body: 'data: {"type":"sync"}\n\n' });
+        // This scenario drives refreshes through the panel, not a reconnecting SSE fixture.
+        if (path === "/api/events") return route.fulfill({ status: 204 });
         if (["/api/spaces", "/api/tasks"].includes(path)) return route.fulfill({ json: [] });
         if (path === "/api/briefing") return route.fulfill({ json: { cards: [] } });
         if (path === "/api/subtasks") return route.fulfill({ json: { items: [], routes: {} } });
@@ -93,7 +94,7 @@ test("context bar and management panel match the context API on desktop and mobi
       await panel.waitFor();
       assert.equal(await panel.getByText(/原生线程|模式说明/).count(), 0);
       assert.equal(await panel.getByText("38%").count(), 1);
-      assert.equal(await panel.getByText("实测 3,800 / 10,000 tokens").count(), 1);
+      assert.equal(await panel.getByText("实测 3.8K / 10K tokens", { exact: true }).count(), 1);
       const rect = await panel.boundingBox();
       const anchor = await trigger.boundingBox();
       assert.ok(rect.width <= 320 && rect.x + rect.width <= width);
@@ -131,7 +132,9 @@ test("context bar and management panel match the context API on desktop and mobi
       assert.equal(await panel.getByRole("button", { name: "保存设置" }).isDisabled(), true);
       await panel.getByLabel("Token 上限").fill("4100");
       await panel.getByRole("button", { name: "保存设置" }).click();
-      await panel.getByRole("alert").getByText("阈值暂不可用").waitFor();
+      await panel.getByRole("alert").filter({ hasText: "请求失败，请检查服务并重试" }).waitFor();
+      assert.deepEqual(writes.at(-1), { context_rotate_max_tokens: 4100, context_idle_rotate_hours: 0 });
+      assert.equal(await panel.getByText("阈值暂不可用", { exact: true }).count(), 0);
       state = waterline(150);
       await panel.getByRole("button", { name: "关闭对话记忆管理" }).click();
       await trigger.click();
@@ -158,12 +161,13 @@ test("context bar and management panel match the context API on desktop and mobi
         await panel.getByLabel("无对话多久后整理（小时）").fill("1");
         await panel.getByRole("button", { name: "保存设置" }).click();
         await page.waitForFunction(() => document.querySelector(".cc-trigger")?.getAttribute("aria-label")?.endsWith("已用 15%"));
+        const staleResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/context");
         releaseContext();
-        await page.waitForResponse(response => new URL(response.url()).pathname === "/api/context");
+        await staleResponse;
         assert.equal(await trigger.locator(".cc-segments > .lit").count(), 1);
         assert.equal(await panel.getByRole("progressbar", { name: "对话记忆容量" }).getAttribute("aria-valuenow"), "15");
-        rejectNextContext = true;
         await panel.getByRole("button", { name: "关闭对话记忆管理" }).click();
+        rejectNextContext = true;
         await trigger.click();
         await page.getByRole("heading", { name: "访问主会话" }).waitFor();
         assert.equal(await page.locator(".cc-popover").count(), 0);

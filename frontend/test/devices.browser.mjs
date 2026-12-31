@@ -251,7 +251,7 @@ test("pairing cleans the address before redemption and locks on device revocatio
 });
 
 
-test("fresh browsers omit Authorization and show the QR pairing rejection detail", async () => {
+test("fresh browsers omit Authorization and show a safe message when QR pairing is rejected", async () => {
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage();
@@ -268,7 +268,8 @@ test("fresh browsers omit Authorization and show the QR pairing rejection detail
     });
     const loadMessages = page.waitForResponse(response => new URL(response.url()).pathname === "/api/messages");
     await page.goto(base + "/?pair=ABCD2345");
-    await page.getByRole("alert").filter({ hasText: detail }).waitFor();
+    await page.getByRole("alert").filter({ hasText: "设备配对失败，请重新扫码" }).waitFor();
+    assert.equal(await page.getByText(detail, { exact: true }).count(), 0);
     assert.equal((await loadMessages).status(), 200);
   } finally {
     await browser.close();
