@@ -122,6 +122,7 @@ def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome)
             if outcome == "decision":
                 assert message["decision"] and json.loads(message["decision"])["status"] == "pending", results
             if outcome == "dispatch":
+                assert not message["reply"] and message["context_kind"] == "silent_event"
                 task = db.execute("SELECT * FROM subtasks WHERE message_id=?", (mid,)).fetchone()
                 assert task and task["status"] == "queued", results
                 assert task["dispatch_key"].startswith(f"event:{mid}:")
@@ -237,7 +238,7 @@ def test_event_hands_off_to_user_while_dispatched_work_is_running(source, monkey
 
     def dispatch(*args, **kwargs):
         result = original(*args, **kwargs)
-        assert result["delta"] and release.wait(8)
+        assert not result and release.wait(8)
         return result
 
     configure(monkeypatch, stream)
@@ -277,7 +278,7 @@ def test_event_hands_off_to_user_while_dispatched_work_is_running(source, monkey
                 rows = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
                 assert [r["steer_status"] for r in rows] == ["done", "done", "done"]
                 assert rows[0]["system_record"] and rows[0]["content"] == ""
-                assert rows[0]["context_kind"] == "plugin_event"
+                assert rows[0]["context_kind"] == "silent_event" and not rows[0]["reply"]
                 assert not db.execute("SELECT 1 FROM owned_calls").fetchone()
                 assert rows[1]["context_kind"] == "chat" and rows[1]["reply"] == "先处理新消息"
                 assert not rows[1]["system_record"] and not rows[2]["system_record"]
@@ -503,7 +504,7 @@ def test_event_worker_does_not_inherit_full_access(source, monkeypatch):
                 target_model="test", title="review", prompt="review", native_session_id="main")
     monkeypatch.setattr(runners, "_full_access", lambda: True)
     assert runners.subtask_sandbox(task) == "read-only"
-    assert runners.subtask_sandbox(dict(task, dispatch_key="main:1:call")) == "danger-full-access"
+    assert runners.subtask_sandbox(dict(task, dispatch_key="main:1:call", task_mode="execute")) == "danger-full-access"
 
     async def progress(*args):
         pass
@@ -740,20 +741,23 @@ async def test_forge_pr_batch_dispatches_one_read_only_review(source, monkeypatc
 
 @pytest.mark.anyio
 async def test_event_worker_closeout_cannot_import_host_artifacts(source, monkeypatch):
-    from backend.runtime import subtasks
+    from backend.runtime import runners, subtasks
 
     assert inbox(source).analyze("batch", revision=1, title="PR", summary="")
     mid = event_analysis.claim()[0]["id"]
     monkeypatch.setattr(subtasks, "resolve_route", lambda *args, **kwargs: ("deepseek", "test", None))
     task = subtasks.enqueue_for_message(mid, None, "Read-only review", task_mode="review")
     tid = task["id"]
-    with storage.database() as db:
-        db.execute("UPDATE subtasks SET status='running', attempt=1 WHERE id=?", (tid,))
-        db.execute("UPDATE subtask_messages SET status='processing', attempt=1 WHERE subtask_id=?", (tid,))
     monkeypatch.setattr(subtasks, "_stage_closeout_images", lambda *args: pytest.fail("opened host file"))
-    await asyncio.to_thread(
-        subtasks.finish, tid, 1, "done", "Reviewed changes.\n<closeout>\nstatus: done\nimages: local.png\n</closeout>",
-    )
+    monkeypatch.setattr(subtasks.closeout, "recall_experience_digest", lambda *a, **kw: pytest.fail("read private experience"))
+
+    async def review(*_a, **_kw):
+        return runners.RunnerResult(text="Reviewed changes.\n<closeout>\nstatus: done\nimages: local.png\n</closeout>")
+
+    monkeypatch.setattr(runners, "run_subtask", review)
+    claimed = subtasks.claim()
+    assert claimed["id"] == tid
+    await subtasks.execute(claimed)
     with storage.database() as db:
         completed = db.execute("SELECT status, result FROM subtasks WHERE id=?", (tid,)).fetchone()
         assert completed["status"] == "done" and "Reviewed changes" in completed["result"]
@@ -921,6 +925,7 @@ async def test_review_trust_is_pinned_to_claim_and_approved_source(source, monke
             db.execute('UPDATE event_context_sources SET refs_json=? WHERE message_id=?', (json.dumps(refs), mid))
 
     async def fetch(reference, *, context):
+        assert case != 'reinstalled', 'A replacement plugin must not receive the previous installation snapshot'
         assert reference == ref and context == ({} if case == 'missing_context' else dict(prev_sha=before, head_sha=head))
         return {'metadata': dict(metadata, **({'head_sha': before} if case == 'stale' else
                                               {'author': 'other'} if case == 'changed_author' else {}))}
@@ -937,6 +942,8 @@ async def test_review_trust_is_pinned_to_claim_and_approved_source(source, monke
         captured.append(runners._worker_search_settings(isolated))
         assert runners.subtask_sandbox(isolated) == 'read-only' and isolated['_event_web'] == trusted
         assert not isolated.get('_plugin_mcp') and not isolated['native_session_id']
+        if case in ('reinstalled', 'stale'):
+            assert 'No verified event attachment' in isolated['_event_evidence']
 
     monkeypatch.setattr(runners, 'run_codex', runner)
     storage.set_settings({'execution_permission_mode': 'full_access', 'intranet_access': 'allow_all'})
@@ -1054,3 +1061,131 @@ async def test_codex_deepseek_event_web_launch(tmp_path, monkeypatch, web, colli
     if web:
         assert argv.index(disabled) < web_args[0]
         assert "--public-only" in argv[web_args[0]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("existing", ["main", "event", "finished", "other_target"])
+async def test_triage_dispatch_deduplicates_only_matching_active_review(source, monkeypatch, existing):
+    from backend.runtime import subtasks
+
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("codex", "model", None))
+    ref = "github:github.com:Org/Project:mr:7"
+    action = event_analysis.EventTriageDecision.model_validate(dict(
+        decision="dispatch", title="Review changes", prompt="Review the pinned changes.", task_mode="review", event_ref=ref,
+    ))
+    box = inbox(source)
+    assert box.analyze("initial", revision=1, title="PR review", summary="", facts={"context_refs": [ref]})
+    first = event_analysis.claim()[0]["id"]
+    if existing == "event":
+        event_analysis.apply_decision(first, action)
+    else:
+        with storage.database() as db:
+            main = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES('','','now',0)").lastrowid
+        title = "Review org/project#70" if existing == "other_target" else "Review https://github.com/org/project/pull/7"
+        task = subtasks.enqueue_for_message(main, None, "Private task prompt", title=title, task_mode="review")
+        if existing == "finished":
+            with storage.database() as db:
+                db.execute("UPDATE subtasks SET status='done',finished_at=? WHERE id=?", (subtasks.now(), task["id"]))
+    assert box.analyze("followup", revision=1, title="PR review", summary="", facts={"context_refs": [ref]})
+    second = event_analysis.claim()[0]["id"]
+    assert event_analysis.apply_decision(second, action) == {}
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM subtasks WHERE message_id=?", (second,)).fetchone()[0] == int(
+            existing in ("finished", "other_target")
+        )
+        assert tuple(db.execute("SELECT context_kind,reply FROM messages WHERE id=?", (second,)).fetchone()) == (
+            "silent_event", "",
+        )
+
+
+def test_related_tasks_exposes_redacted_main_titles_not_private_body(source, monkeypatch):
+    from backend.runtime import subtasks
+
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("codex", "model", None))
+    with storage.database() as db:
+        main = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES('Private content','Private reply','now',0)").lastrowid
+    active = subtasks.enqueue_for_message(main, None, "Private prompt", title="Review Org/Repo#3 user@example.org", task_mode="review")
+    merged = subtasks.enqueue_for_message(main, None, "Private prompt", title="Merge org/repo#4", task_mode="execute")
+    untitled = subtasks.enqueue_for_message(main, None, "Private fallback title", task_mode="review")
+    old = subtasks.enqueue_for_message(main, None, "Private prompt", title="Old task", task_mode="execute")
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET status='done',finished_at=? WHERE id=?", (subtasks.now(), merged["id"]))
+        db.execute("UPDATE subtasks SET status='failed',finished_at='2001-01-01' WHERE id=?", (old["id"],))
+        db.execute("UPDATE subtasks SET progress='Private progress',result='Private report'")
+        related = {r["id"]: r for r in event_analysis.related_tasks(db, {"plugin_id": "mail"})}
+    assert set(related) == {active["id"], merged["id"], untitled["id"]}
+    assert related[active["id"]]["target"] == "org/repo#3" and "user@example.org" not in str(related)
+    assert related[merged["id"]]["target"] == "org/repo#4" and related[merged["id"]]["status"] == "done"
+    assert not related[untitled["id"]]["title"] and "Private" not in str(related)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target_model", [None, "second-model"])
+async def test_main_chat_retries_partial_event_review_with_same_pinned_evidence(source, monkeypatch, target_model):
+    from backend.agent.tools import execute_tool
+    from backend.runtime import runners, subtasks
+
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("codex", a[1] or "model", None))
+    monkeypatch.setattr(subtasks, "routes", lambda: {"codex": ("model", "second-model")})
+    monkeypatch.setattr(subtasks.subtask_fallback, "workspace_artifacts",
+                        lambda *_: pytest.fail("Event retry probed the host workspace"))
+    ref, head, previous = "github:github.com:Org/Project:mr:8", "1" * 40, "2" * 40
+    assert inbox(source).analyze("changes", revision=1, title="PR review", summary="", facts={
+        "context_refs": [ref], "review_context": dict(reference=ref, head_sha=head, prev_sha=previous,
+                                                       head_repo="Org/Project", author="alice"),
+    })
+    event_mid = event_analysis.claim()[0]["id"]
+    event_analysis.apply_decision(event_mid, event_analysis.EventTriageDecision.model_validate(dict(
+        decision="dispatch", title="Review changes", prompt="Review pinned changes.", task_mode="review", event_ref=ref,
+    )))
+    with storage.database() as db:
+        task = db.execute("SELECT * FROM subtasks WHERE message_id=?", (event_mid,)).fetchone()
+        db.execute("UPDATE subtasks SET status='done',runner_meta=? WHERE id=?", (
+            json.dumps({"closeout": {"status": "partial", "blocker_kind": "env_sandbox"}}), task["id"],
+        ))
+        mid = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES('Private main chat','','now',0)").lastrowid
+
+    async def fetch(reference, *, context):
+        assert reference == ref and context == {"head_sha": head, "prev_sha": previous}
+        return dict(metadata=dict(ref=ref, head_sha=head, head_repo="Org/Project", author="alice", private=False),
+                    diff="Full diff", incremental_diff="Incremental diff", ci="Check summary")
+
+    async def perform(package, instance, hook, reference, *, read_request):
+        assert read_request
+        return await hook(reference)
+
+    source.instance.fetch_event_context = fetch
+    monkeypatch.setattr(manager.host(), "perform", perform, raising=False)
+    storage.set_settings(dict(trusted_event_source="mail@verified", trusted_event_repos="Org/Project",
+                              execution_permission_mode="full_access", intranet_access="allow_all"))
+    ok, payload, _, _ = execute_tool(
+        "retry_subtask", {"subtask_id": task["id"], "target_model": target_model}, {"id": mid},
+    )
+    assert ok and payload["attempt"] == task["attempt"] + 1 and payload["task_mode"] == "review"
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (task["id"],)).fetchone()
+        messages = subtasks.task_messages(db, row)
+    assert row["message_id"] == event_mid and row["anchor_message_id"] == mid
+    assert row["target_model"] == (target_model or "model") and row["pipeline_key"] == task["pipeline_key"]
+    assert row["task_mode"] == "review" and "Private main chat" not in str(messages)
+
+    async def run_review(task, messages, *_a, **_kw):
+        prompt = runners.build_cli_prompt(task, messages)
+        assert "只读代码评审契约" in prompt and "Full diff" in prompt and "Check summary" in prompt
+        assert "Incremental diff" in prompt and "Private main chat" not in prompt
+        assert task["_event_web"] and runners.subtask_sandbox(task) == "read-only"
+        return runners.RunnerResult(text="Reviewed")
+
+    monkeypatch.setattr(runners, "run_codex", run_review)
+    assert (await runners.run_subtask(dict(row), messages, None, asyncio.Event())).text == "Reviewed"
+
+
+def test_large_review_prefetch_keeps_ci_and_both_diff_sections():
+    evidence = event_analysis._prepare_evidence({
+        "files": ["src/module.py" * 20000], "comments": ["discussion" * 40000],
+        "ci": {"failed": ["integration"]}, "diff": "full " * 50000, "incremental_diff": "change " * 50000,
+    }, ())
+    assert len(evidence.encode()) <= event_analysis.MAX_CONTEXT_BYTES
+    data = json.loads(evidence.split("\n", 1)[1].rsplit("\n", 1)[0])
+    assert data["host_truncated"] and data["ci"] == {"failed": ["integration"]}
+    assert data["diff"].startswith("full ") and data["incremental_diff"].startswith("change ")

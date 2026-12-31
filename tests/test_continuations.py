@@ -1459,6 +1459,22 @@ def test_dependency_abort_collapses_to_root_without_repeating_reason(source, mon
         assert json.loads(row["meta_json"])["affected_subtask_ids"] == [child, grandchild]
 
 
+def test_dependency_abort_receipt_is_deferred_to_live_continuation(source):
+    root = task(source, status="failed")
+    child = task(source, status="queued", depends_on=[root])
+    plan = schedule(source, child)
+    assert subtasks.claim() is None
+    assert get_plan(plan["id"])["status"] == "triggered"
+    assert not callbacks(child)
+
+    plan_id, turn = continuations.next_turn()
+    assert plan_id == plan["id"]
+    delivery = continuations.finish_delivery(plan_id, turn["id"], "Review interrupted")
+    assert "Review interrupted" in delivery["reply"] and "准备材料" in delivery["reply"]
+    continuations.recover()
+    assert not callbacks(child)
+
+
 def test_dependency_root_legacy_cycle_is_bounded(source):
     first = task(source, status="failed")
     second = task(source, status="failed", depends_on=[first])

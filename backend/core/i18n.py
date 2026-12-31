@@ -198,7 +198,6 @@ MESSAGES = {
     "chat.event_limit": (
         "本批动态的派工额度已用完。", "The dispatch limit for this batch has been reached.",
     ),
-    "chat.event_dispatched": ("已派发只读任务 #{id}。", "Read-only task #{id} has been queued."),
     "chat.event_read_only": (
         "动态分析仅允许查询和明确指定的只读派工。", "Event analysis permits queries and explicit read-only dispatch only.",
     ),
@@ -325,6 +324,14 @@ MESSAGES = {
         "Prerequisite task #{id} did not succeed ({state})",
     ),
     "subtask.dependency_failure_reason": ("{detail}：{reason}", "{detail}: {reason}"),
+    "subtask.dependency_not_found": (
+        "找不到前置任务 #{id}。", "Prerequisite task #{id} was not found.",
+    ),
+    "subtask.dependency_rejected": (
+        "前置任务 #{id} 未成功（{state}）。请先补齐前置交付；仅在接受前置失败的情况下显式使用 on_dep_fail=continue 重派。",
+        "Prerequisite task #{id} did not succeed ({state}). Complete it first, or explicitly redispatch with "
+        "on_dep_fail=continue if you accept the unsuccessful prerequisite.",
+    ),
     "subtask.dependency_skip": (
         "{detail}，已跳过下游任务",
         "{detail}; the downstream task was skipped",

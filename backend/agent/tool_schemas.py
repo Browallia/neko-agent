@@ -77,8 +77,9 @@ TOOLS = [
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "Default execute; else no repo edits. "
-                            "full_access: temp files/browser use if enabled."
+                            "Default execute. Use review for PR/code review, including re-reviews. "
+                            "Review stays read-only even with full_access; use retry_subtask to fetch verified event "
+                            "evidence again, not execute. Research/design full_access permits temporary files and browser use."
                         ),
                     },
                     "task_kind": {
@@ -204,7 +205,8 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "retry_subtask",
-            "description": "Retry a failed or cancelled subtask.",
+            "description": ("Retry a failed or cancelled subtask, or an incomplete event review. "
+                            "Preserves task mode and the original verified event reference."),
             "parameters": {
                 "type": "object",
                 "properties": {

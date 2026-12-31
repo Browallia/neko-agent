@@ -955,6 +955,7 @@ def execute_tool(
                     "subtask_id": tid,
                     "status": row["status"],
                     "attempt": row["attempt"],
+                    "task_mode": row.get("task_mode", "execute"),
                 },
                 f"已重新开始「{row['title']}」",
                 row,

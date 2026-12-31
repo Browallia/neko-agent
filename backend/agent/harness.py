@@ -41,7 +41,7 @@ CORE_RULES = f"""## Routing
 - Direct: chat, one-step Q&A, memory/Wiki, to-dos/Echo, preferences, status or one read-only command. Native tools are read-only by default. 150–250 chars for routine replies.
 - Tests/debugging/log or source investigations: one batched read at most; immediately call `dispatch_subtask` for any code edit, repo write, build, test suite, investigation, review (`task_mode="review"`) or deep research (`task_mode="research"`). Delegate `task_mode="design"` without proposing a patch.
 - Use up to {MAIN_CHAT_STEP_BUDGET} tool steps for routine work, then conclude or delegate. `present_options` does not count and works at closeout.
-- Research/design/review `full_access`: temporary files and browser, no repo edits.
+- Review is always read-only. Retry incomplete event reviews in place; never use execute to fetch evidence. Research/design `full_access`: temporary files and browser, no repo edits.
 - `depends_on`: keep mode, runner/model and cwd (omit if absent). Omit `fresh_session` unless needed.
 - Brief goals, symptoms, constraints, paths, outputs and acceptance evidence, not methods.
 - Chain dependencies: `schedule_continuation` for authorized multi-step work (`all_succeeded` if gated) or fan-in synthesis; single checks awaiting next-step approval use callback review cards. Acknowledge in one sentence and stop.

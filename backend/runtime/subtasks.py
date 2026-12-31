@@ -54,6 +54,7 @@ from backend.runtime import (
     quotas,
     runners,
     step_summary,
+    subtask_dependencies,
     subtask_fallback,
     subtask_progress,
     subtask_provenance,
@@ -63,6 +64,7 @@ from backend.runtime import pipeline as relay
 from backend.runtime.adapters import dsh_config
 from backend.runtime.adapters.base import PendingMessage, TurnControl
 from backend.runtime.provider_registry import registry as runtime_registry
+from backend.runtime.subtask_dependencies import parse as _parse_depends_on
 from backend.runtime.subtask_routing import TASK_MODES as TASK_MODES
 from backend.runtime.subtask_routing import (
     default_task_kind,
@@ -515,7 +517,7 @@ def enqueue_for_message(
         seen_dep: set[int] = set()
         for raw_dep in depends_on:
             dep_id = int(raw_dep)
-            if dep_id <= 0:
+            if not 0 < dep_id < 2**63:
                 raise HTTPException(400, "前置依赖子任务编号无效")
             if dep_id not in seen_dep:
                 seen_dep.add(dep_id)
@@ -556,12 +558,17 @@ def enqueue_for_message(
         ).fetchone()):
             event_source = event_analysis.authorized_source(db, message_id)
             # Keep the origin on the task even after a silent reply, interruption or restart.
+            triage_dispatch = _dispatch_key == "triage"
             _dispatch_key = f"event:{message_id}:{_dispatch_key or uuid4().hex}"
             if existing := main_dispatch(_dispatch_key, db):
                 return existing
             if norm_mode not in ("review", "research") or dep_ids or workdir or base_ref:
                 raise HTTPException(403, i18n.ui_text(db, "chat.event_read_only"))
             reference = event_analysis.choose_reference(event_source, _event_ref)
+            if triage_dispatch and norm_mode == "review" and reference and event_analysis.has_active_review(
+                db, event_source, reference,
+            ):
+                return None  # Deterministic triage treats duplicate reviews as silent.
             event_pipeline = f"chain:{message_id}"
             count = db.execute("SELECT count(*) FROM subtasks WHERE message_id=?", (message_id,)).fetchone()[0]
             tier = budget_guard.classify_billing_tier(provider, model)
@@ -569,20 +576,10 @@ def enqueue_for_message(
                 raise HTTPException(429, i18n.ui_text(db, "chat.event_limit"))
         elif not project and (existing := main_dispatch(_dispatch_key, db)):
             return existing
-        initial_progress = None
-        if dep_ids:
-            placeholders = ",".join("?" for _ in dep_ids)
-            found_rows = db.execute(
-                f"SELECT * FROM subtasks WHERE owner=? AND local_analysis=0 AND id IN ({placeholders})",
-                (_owner, *dep_ids),
-            ).fetchall()
-            found_map = {r["id"]: delivery_status(r) for r in found_rows}
-            missing = [d for d in dep_ids if d not in found_map]
-            if missing:
-                raise HTTPException(400, f"前置依赖子任务不存在：{missing}")
-            unfinished = [d for d in dep_ids if found_map[d] != "done"]
-            if unfinished:
-                initial_progress = "等待前置子任务 " + "、".join(f"#{d}" for d in unfinished) + " 完成…"
+        waiting = subtask_dependencies.validate(db, dep_ids, _owner, dep_policy)
+        initial_progress = (
+            "等待前置子任务 " + "、".join(f"#{d}" for d in waiting) + " 完成…" if waiting else None
+        )
         row = db.execute(
             """INSERT INTO subtasks(
                  message_id, title, prompt, target_provider, target_model,
@@ -1789,7 +1786,7 @@ def execution(tid: TaskId):
         return task
 
 
-def record_step(tid: int, attempt: int, step: dict[str, Any]):
+def record_step(tid: int, attempt: int, step: dict[str, Any], *, activity=True):
     """Persist a structured step with in-place (subtask_id, attempt, item_id) Upsert & thinking coalescing."""
     kind = step.get("kind") or "message"
     if kind == subtask_progress.KIND:
@@ -1823,8 +1820,9 @@ def record_step(tid: int, attempt: int, step: dict[str, Any]):
     stamp = now()
     with database() as db:
         updated = db.execute(
-            "UPDATE subtasks SET progress=?,last_activity_at=? WHERE id=? AND attempt=? AND status IN ('running','waiting_approval')",
-            (progress_line, stamp, tid, attempt),
+            """UPDATE subtasks SET progress=?,last_activity_at=coalesce(?,last_activity_at)
+               WHERE id=? AND attempt=? AND status IN ('running','waiting_approval')""",
+            (progress_line, stamp if activity else None, tid, attempt),
         )
         if not updated.rowcount:
             return
@@ -1922,7 +1920,7 @@ def record_step(tid: int, attempt: int, step: dict[str, Any]):
         db.notify("subtask_progress", tid)
 
 
-def update_progress(tid: int, attempt: int, text: str):
+def update_progress(tid: int, attempt: int, text: str, *, activity=True):
     """Record a redacted progress note (structured without crude colon truncation)."""
     raw = (text or "").strip()
     if not raw:
@@ -1930,9 +1928,9 @@ def update_progress(tid: int, attempt: int, text: str):
     if raw.startswith(step_summary.COMMAND_PREFIXES):
         cmd_part = re.split(r"[:：]", raw, maxsplit=1)[1].strip()
         step = step_summary.summarize_step("command", {"command": cmd_part}, status="running")
-        record_step(tid, attempt, step)
+        record_step(tid, attempt, step, activity=activity)
         return
-    kind = "thinking" if any(label in raw for label in step_summary.THINKING_LABELS) else "message"
+    kind = "thinking" if activity and any(label in raw for label in step_summary.THINKING_LABELS) else "message"
     cleaned = " ".join(step_summary.redact_sensitive(raw).split())[:200]
     if not cleaned:
         return
@@ -1946,7 +1944,7 @@ def update_progress(tid: int, attempt: int, text: str):
         "duration_ms": None,
         "detail": cleaned,
     }
-    record_step(tid, attempt, step)
+    record_step(tid, attempt, step, activity=activity)
 
 
 def update_activity(tid: int, attempt: int):
@@ -2238,7 +2236,7 @@ def _settle_upstream_delivery(db, downstream, *, delivered, mid=None):
         release_deferred_callbacks(db, ids)
 
 
-def _settle_without_callback(db, row, *, reply=None):
+def _settle_unstarted(db, row, *, reply=None, write_callback=False):
     if row["owner"] != "main" or row["local_analysis"]:
         event(db, row)
         owned_tasks.on_result(db, row)
@@ -2248,9 +2246,13 @@ def _settle_without_callback(db, row, *, reply=None):
     if row["delivery_mode"] == "callback":
         if tripped:
             row = _complete_deferred(db, row, _json_object(row["runner_meta"]))
+            event(db, row)
         elif claims.triggered_plan_ids:
             return _defer_delivery(db, row, _json_object(row["runner_meta"]), claims)
-        event(db, row)
+        elif write_callback:
+            _, row = _write_callback(db, row, _json_object(row["runner_meta"]), "failed", reply)
+        else:
+            event(db, row)
     else:
         publish(db, row, reply if reply is not None else row["error"])
     if not tripped:
@@ -2282,6 +2284,10 @@ def has_live_deferred_delivery(db, row):
 
 def _write_deferred_callback(db, row, meta, *, review=False):
     _clear_deferred(meta)
+    if abort := meta.get("dependency_abort"):
+        reply = _dependency_abort_receipt(abort, i18n.ui_locale(db))
+        mid, _ = _write_callback(db, row, meta, "failed", reply)
+        return mid
     data = meta.get("closeout") or {}
     # A previous attempt's report stays downloadable but does not belong on this receipt.
     report_path = meta.get("delivery_report_path", row["report_path"])
@@ -2428,6 +2434,10 @@ def _model_provider(available, model: str, current_provider: str) -> str | None:
 
 
 def _handoff_prompt(db, row, error, result, live_output="") -> str:
+    # Event output may contain arbitrary paths. A runner change must not probe
+    # the host workspace for those artifacts after the isolated worker exits.
+    if row["owner"] == "main" and (row["dispatch_key"] or "").startswith("event:"):
+        return ""
     steps = db.execute(
         """SELECT kind, title, detail, status, summary, output_preview, files_json FROM subtask_steps
            WHERE subtask_id=? AND attempt=? ORDER BY id DESC LIMIT 100""",
@@ -2496,7 +2506,7 @@ def _queue_retry(
             *context.get("previous_models", ()), row["target_model"],
         ]))
     handoff = changed and not fresh
-    if handoff:
+    if handoff and not (row["owner"] == "main" and (row["dispatch_key"] or "").startswith("event:")):
         context["handoff_prompt"] = previous_handoff or _handoff_prompt(
             db, row, row["error"], row["result"], live_output
         )
@@ -3051,7 +3061,7 @@ def _cancel(db, tid):
     ).fetchone()
     if not row:
         conflict(db, tid)
-    row = _settle_without_callback(db, row, reply="已停止这项后台任务。")
+    row = _settle_unstarted(db, row, reply="已停止这项后台任务。")
     db.notify("briefing")
     if row["owner"] == "main" and not row["local_analysis"]:
         storage.friction(db, "cancel", row["target_provider"], "", row["title"])
@@ -3108,18 +3118,22 @@ def _retry(
             raise HTTPException(409, '请通过本机触发器重新提交分析')
         if current["owner"] != "main" and anchor_message_id is not None:
             raise HTTPException(404, "子任务不存在")
+        owned = current["owner"] != "main"
+        event_review = not owned and current["task_mode"] == "review" and (
+            current["dispatch_key"] or ""
+        ).startswith("event:")
+        incomplete = current["status"] == "done" and (owned or event_review) and delivery_status(current) != "done"
+        if not (current["status"] in ("cancelled", "failed")
+                or (owned and current["status"] == "paused_budget") or incomplete):
+            raise HTTPException(409, "当前状态不允许此操作")
+        subtask_dependencies.validate(
+            db, _parse_depends_on(current["depends_on_json"]), current["owner"], current["on_dep_fail"],
+        )
         route = (
             _fallback_route(db, current, current["error"], current["result"])
             if current["status"] == "failed" and not fresh and target_model is None
             and target_provider in (None, "auto") else None
         )
-    if current["status"] not in ("cancelled", "failed") and not (
-        current["owner"] != "main" and (
-            current["status"] == "paused_budget"
-            or (current["status"] == "done" and delivery_status(current) != "done")
-        )
-    ):
-        raise HTTPException(409, "当前状态不允许此操作")
     trigger = "manual" if route else None
     if not route:
         provider = target_provider or current["target_provider"]
@@ -3147,6 +3161,9 @@ def _retry(
         ).fetchone()
         if not row:
             conflict(db, tid)
+        subtask_dependencies.validate(
+            db, _parse_depends_on(row["depends_on_json"]), row["owner"], row["on_dep_fail"],
+        )
         if emit_deferred_callback(db, tid):
             row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         if row["owner"] == "main":
@@ -3194,18 +3211,6 @@ def reroute(db, row, route, effort):
         WHERE id=? AND attempt=? AND status=? RETURNING *""",
         (provider, model, effort, fallback, provider, model, row["id"], row["attempt"], row["status"]),
     ).fetchone()
-
-
-def _parse_depends_on(raw: str | None) -> list[int]:
-    if not raw:
-        return []
-    try:
-        items = json.loads(raw)
-        if isinstance(items, list):
-            return [int(x) for x in items if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
-    except (ValueError, TypeError):
-        pass
-    return []
 
 
 def _resolve_dependency_root(db, row, direct_id, dep_status):
@@ -3263,7 +3268,7 @@ def _resolve_dependency_root(db, row, direct_id, dep_status):
 
 
 def _dependency_abort_receipt(abort, language):
-    if title := abort["root_title"]:
+    if title := abort.get("root_title"):
         return i18n.t("subtask.dependency_paused", language, title=title)
     return i18n.t("subtask.dependency_missing", language)
 
@@ -3433,45 +3438,37 @@ def _claim(exclude_ids, settled):
             for candidate in queued_rows:
                 last_id = candidate["id"]
                 dep_ids = _parse_depends_on(candidate["depends_on_json"] if "depends_on_json" in candidate.keys() else None)
-                if dep_ids:
-                    placeholders = ",".join("?" for _ in dep_ids)
-                    dep_rows = db.execute(
-                        f"SELECT * FROM subtasks WHERE owner=? AND local_analysis=0 AND id IN ({placeholders})",
-                        (candidate["owner"], *dep_ids),
-                    ).fetchall()
-                    row_map = {r["id"]: r for r in dep_rows}
-                    status_map = {d: delivery_status(row_map[d]) if d in row_map else "missing" for d in dep_ids}
-                    if any(status_map.get(d) in ("queued", "running", "waiting_approval", "paused_budget") for d in dep_ids):
-                        continue
-                    bad_deps = [d for d in dep_ids if status_map[d] != "done" and not (
-                        status_map[d] == "partial" and is_async_wrapup_delivery(row_map[d], db=db)
-                    )]
-                    if bad_deps:
-                        policy = (candidate["on_dep_fail"] if "on_dep_fail" in candidate.keys() else "fail") or "fail"
-                        bad_id = bad_deps[0]
-                        if policy != "continue":
-                            abort = _resolve_dependency_root(db, row_map.get(bad_id), bad_id, status_map[bad_id])
-                            language = i18n.ui_locale(db)
-                            err = _dependency_abort_error(abort, policy, language)
-                            meta = _json_object(candidate["runner_meta"])
-                            meta["dependency_abort"] = abort
-                            aborted = db.execute(
-                                """UPDATE subtasks SET status=?, error=?, runner_meta=?, finished_at=?, progress=NULL
-                                   WHERE id=? AND status='queued' RETURNING *""",
-                                ("cancelled" if policy == "skip" else "failed",
-                                 err, json.dumps(meta, ensure_ascii=False), now(), candidate["id"]),
-                            ).fetchone()
-                            if aborted:
-                                if policy != "skip":
-                                    notify_terminal_plugin_hooks(
-                                        db, aborted, is_cascade_abort=True, root_subtask_id=abort["root_subtask_id"],
-                                    )
-                                # The main chat gets a short receipt, not the task diagnostic.
-                                _settle_without_callback(
-                                    db, aborted, reply=_dependency_abort_receipt(abort, language),
-                                )
-                                settled.append(aborted["id"])
-                            continue
+                prerequisites = subtask_dependencies.outcomes(db, dep_ids, candidate["owner"])
+                if any(state in subtask_dependencies.ACTIVE for state, _ in prerequisites.values()):
+                    continue
+                policy = candidate["on_dep_fail"] or "fail"
+                bad = next(((tid, state, row) for tid, (state, row) in prerequisites.items()
+                            if state != "done"), None)
+                if bad and policy != "continue":
+                    bad_id, state, prerequisite = bad
+                    abort = _resolve_dependency_root(db, prerequisite, bad_id, state)
+                    language = i18n.ui_locale(db)
+                    err = _dependency_abort_error(abort, policy, language)
+                    meta = _json_object(candidate["runner_meta"])
+                    meta["dependency_abort"] = abort
+                    aborted = db.execute(
+                        """UPDATE subtasks SET status=?, error=?, runner_meta=?, finished_at=?, progress=NULL
+                           WHERE id=? AND status='queued' RETURNING *""",
+                        ("cancelled" if policy == "skip" else "failed",
+                         err, json.dumps(meta, ensure_ascii=False), now(), candidate["id"]),
+                    ).fetchone()
+                    if aborted:
+                        if policy != "skip":
+                            notify_terminal_plugin_hooks(
+                                db, aborted, is_cascade_abort=True, root_subtask_id=abort["root_subtask_id"],
+                            )
+                        # The main chat gets a short receipt, not the task diagnostic.
+                        _settle_unstarted(
+                            db, aborted, reply=_dependency_abort_receipt(abort, language),
+                            write_callback=True,
+                        )
+                        settled.append(aborted["id"])
+                    continue
                 pipeline = budget_guard.pipeline_for_task(db, candidate)
                 tier = budget_guard.classify_billing_tier(candidate["target_provider"], candidate["target_model"])
                 hit = budget_guard.check(db, tier, pipeline=pipeline)
@@ -3542,7 +3539,7 @@ def recover():
                 (now(), waiting["id"]),
             ).fetchone()
             if row["owner"] != "main":
-                _settle_without_callback(db, row)
+                _settle_unstarted(db, row)
                 continue
             claims = continuations.on_terminal(db, row["id"])
             meta = _json_object(row["runner_meta"])
@@ -3580,7 +3577,7 @@ def recover():
                     (now(), interrupted["id"])).fetchone()
                 db.execute("""UPDATE subtask_messages SET status='failed',completed_at=?
                               WHERE subtask_id=? AND status='processing'""", (now(), row["id"]))
-                row = _settle_without_callback(db, row, reply=row["error"])
+                row = _settle_unstarted(db, row, reply=row["error"])
                 meta = _json_object(row["runner_meta"])
                 deferred = has_live_deferred_delivery(db, row)
                 if row["owner"] == "main" and row["delivery_mode"] == "callback" and not deferred:
@@ -3880,15 +3877,18 @@ async def execute(task: dict):
     async def on_idle_watchdog(elapsed: float):
         nonlocal stall_warned
         warn_at = config.SUBTASK_STALL_WARN_SECONDS
-        if warn_at > 0 and elapsed >= warn_at and not stall_warned:
+        if stall_warned:
+            return
+        if warn_at > 0 and elapsed >= warn_at:
             stall_warned = True
-            tail_live = live_buffer.snapshot()[-400:]
+            tail_live = step_summary.redact_sensitive(live_buffer.snapshot(), task.get("workdir"))[-400:]
             recent_step_titles: list[str] = []
             try:
                 with database() as wdb:
                     srows = wdb.execute(
                         """SELECT title, detail FROM subtask_steps
-                           WHERE subtask_id=? AND attempt=? ORDER BY id DESC LIMIT 3""",
+                           WHERE subtask_id=? AND attempt=? AND kind NOT IN ('watchdog', 'message')
+                           ORDER BY id DESC LIMIT 3""",
                         (tid, attempt),
                     ).fetchall()
                     recent_step_titles = [
@@ -3906,17 +3906,13 @@ async def execute(task: dict):
                 tid,
                 attempt,
                 {
-                    "item_id": f"watchdog-{attempt}-{int(elapsed)}",
                     "kind": "watchdog",
                     "status": "running",
                     "title": f"静默告警（{int(elapsed)}s）",
                     "summary": summary_msg,
-                    "output_preview": (
-                        step_summary.redact_sensitive(tail_live, task.get("workdir"))
-                        if tail_live
-                        else ""
-                    ),
+                    "output_preview": tail_live,
                 },
+                activity=False,
             )
             events.publish("subtask_stalled_warning", tid)
             if task.get("owner", "main") == "main":
@@ -3924,11 +3920,13 @@ async def execute(task: dict):
                     "subtask_id": tid, "attempt": attempt, "title": task["title"],
                     "idle_sec": int(elapsed),
                 })
-            await on_progress(
-                f"⚠️ 已静默 {int(elapsed)} 秒，持续监测中（{config.SUBTASK_IDLE_TIMEOUT}s 超时硬停）…"
-            )
-            return
-        await on_progress(f"等待模型深度思考中（已等待 {max(1, int(elapsed // 60))} 分钟）…")
+            text = f"⚠️ 已静默 {int(elapsed)} 秒，持续监测中（{config.SUBTASK_IDLE_TIMEOUT}s 超时硬停）…"
+        else:
+            text = f"等待模型深度思考中（已等待 {max(1, int(elapsed // 60))} 分钟）…"
+        try:
+            await asyncio.to_thread(update_progress, tid, attempt, text, activity=False)
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug("更新子任务静默进度失败 (%s)", exc)
 
     session_seen = False
 
@@ -4139,7 +4137,7 @@ async def execute(task: dict):
                     task["prompt"] = note + task["prompt"]
                     msgs[1] = {**msgs[1], "content": note + msgs[1]["content"]}
             task["_on_idle"] = on_idle_watchdog
-            if task.get("owner", "main") == "main":
+            if task.get("owner", "main") == "main" and not runners._event_task(task):
                 task["_experience_digest"] = closeout.recall_experience_digest(
                     db,
                     workdir=task.get("workdir"),

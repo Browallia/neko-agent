@@ -1369,15 +1369,27 @@ def test_p2_1_two_stage_watchdog_180s_warning_and_fallback_chain(isolated_env, m
     monkeypatch.setattr(events, "publish", lambda kind, subject=None: (published.append((kind, subject)), orig_pub(kind, subject)))
 
     async def fake_run_subtask(t, msgs, on_progress, cancel_event, *args, **kwargs):
+        with storage.database() as db:
+            db.execute("UPDATE subtasks SET last_activity_at='original' WHERE id=?", (t["id"],))
+        subtasks.record_step(t["id"], t["attempt"], {"kind": "file_read", "title": "Read code"}, activity=False)
+        await t["_on_idle"](120.0)
         await t["_on_idle"](185.0)
+        await t["_on_idle"](245.0)
+        await t["_on_idle"](305.0)
+        assert subtasks.detail(t["id"])["last_activity_at"] == "original"
+        await on_progress("The model resumed")
+        await t["_on_idle"](185.0)
+        await t["_on_idle"](245.0)
         return runners.RunnerResult(text="recovered ok", tokens=10, meta={})
 
     monkeypatch.setattr(subtasks.runners, "run_subtask", fake_run_subtask)
     asyncio.run(subtasks.execute(claimed))
 
-    assert ("subtask_stalled_warning", claimed["id"]) in published
-    exec_data = subtasks.execution(claimed["id"])
-    assert any(s.get("kind") == "watchdog" for s in exec_data["steps"])
+    assert published.count(("subtask_stalled_warning", claimed["id"])) == 2
+    steps = subtasks.execution(claimed["id"])["steps"]
+    warnings = [s for s in steps if s["kind"] == "watchdog"]
+    assert len(warnings) == 2
+    assert all(s["summary"].partition("最近步骤：")[2] == "Read code" for s in warnings)
 
 
 # ===========================================================================
