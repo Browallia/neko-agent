@@ -526,6 +526,39 @@ def test_event_worker_does_not_inherit_full_access(source, monkeypatch):
     assert not turn.session_id and not turn.app_mcp_context and settings.mode == "off"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["review", "research"])
+async def test_event_cli_does_not_recall_main_chat_experience(source, monkeypatch, mode):
+    from backend.runtime import runners, subtasks
+    from backend.runtime.adapters.base import RuntimeEvent
+
+    private_digest = "Private main-chat subtask experience"
+    recall = Mock(return_value=private_digest)
+    monkeypatch.setattr(subtasks.closeout, "recall_experience_digest", recall)
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("codex", "test", None))
+    assert inbox(source).analyze("batch", revision=1, title="Changes", summary="", facts={})
+    mid = event_analysis.claim()[0]["id"]
+    task = subtasks.enqueue_for_message(mid, None, "Review supplied information", task_mode=mode)
+    claimed = subtasks.claim()
+    assert claimed["id"] == task["id"] and claimed["dispatch_key"].startswith("event:")
+    turns = []
+
+    async def stream(adapter, turn, settings, cancel, **kwargs):
+        turns.append(turn)
+        yield RuntimeEvent("delta", "reviewed")
+        yield RuntimeEvent("done", None, {"finish_reason": "stop"})
+
+    monkeypatch.setattr(config, "CODEX_BIN", "fake")
+    monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: object())
+    monkeypatch.setattr(runners.subtask_provenance, "stream_with_web", stream)
+    await subtasks.execute(claimed)
+
+    (turn,) = turns
+    assert turn.isolated_auxiliary and not turn.allow_native_tools
+    assert private_digest not in str(turn.messages)
+    recall.assert_not_called()
+
+
 def test_event_mcp_catalog_and_dispatch_are_closed(source, monkeypatch):
     from backend.runtime import app_mcp
 
@@ -1211,6 +1244,50 @@ async def test_local_baseline_fails_closed(source, review_repo, tmp_path_factory
     metadata = dict(ref=ref["reference"], base_sha=base, head_sha=head)
     result = await event_review_context.load(ref, saved, metadata, {}, "verified", ())
     assert result == event_review_context.Baseline()
+
+
+@pytest.mark.parametrize("link_home_itself", [True, False])
+def test_review_repo_accepts_symlinked_home_ancestor(tmp_path, monkeypatch, link_home_itself):
+    from pathlib import Path
+
+    from backend.core import event_review_context
+
+    actual_home = tmp_path / "real-users" / "user"
+    repo = actual_home / "project"
+    repo.mkdir(parents=True)
+    (actual_home / ".ssh").mkdir()
+    link = tmp_path / "home-link"
+    try:
+        link.symlink_to(actual_home if link_home_itself else actual_home.parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("requires symlink support")
+    home = link if link_home_itself else link / actual_home.name
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(config, "ROOT", actual_home / "agent-data")
+    assert event_review_context._safe_directory(home / repo.name) == repo.resolve()
+
+
+def test_review_repo_rejects_a_symlink_path_through_protected_home_directory(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from backend.core import event_review_context
+
+    home = tmp_path / "home"
+    protected = home / ".ssh"
+    protected.mkdir(parents=True)
+    repo = tmp_path / "project"
+    repo.mkdir()
+    link = tmp_path / "entry"
+    try:
+        link.symlink_to(protected, target_is_directory=True)
+        (protected / "escape").symlink_to(repo, target_is_directory=True)
+    except OSError:
+        pytest.skip("requires symlink support")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(config, "ROOT", home / "agent-data")
+    assert (link / "escape").resolve() == repo.resolve()
+    with pytest.raises(ValueError, match="protected Git path"):
+        event_review_context._safe_directory(link / "escape")
 
 
 @pytest.mark.anyio

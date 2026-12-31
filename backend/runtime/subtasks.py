@@ -4141,7 +4141,7 @@ async def execute(task: dict):
                     task["prompt"] = note + task["prompt"]
                     msgs[1] = {**msgs[1], "content": note + msgs[1]["content"]}
             task["_on_idle"] = on_idle_watchdog
-            if task.get("owner", "main") == "main":
+            if task.get("owner", "main") == "main" and not runners._event_task(task):
                 task["_experience_digest"] = closeout.recall_experience_digest(
                     db,
                     workdir=task.get("workdir"),

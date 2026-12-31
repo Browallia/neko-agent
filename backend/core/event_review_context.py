@@ -74,13 +74,16 @@ def _safe_directory(path):
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("invalid Git path")
     resolved = path.resolve(strict=True)
-    candidates = (path, resolved, *(part.resolve(strict=True) for part in path.parents if part.is_symlink()))
+    symlink_targets = tuple(part.resolve(strict=True) for part in path.parents if part.is_symlink())
     home = Path.home()
     for root in (config.ROOT, home / ".ssh", home / ".gnupg", home / ".aws", home / ".config", Path("/etc")):
-        for candidate in candidates:
-            for forbidden in (root, root.resolve()):
-                if candidate.is_relative_to(forbidden) or forbidden.is_relative_to(candidate):
-                    raise ValueError("protected Git path")
+        for forbidden in (root, root.resolve()):
+            if any(candidate.is_relative_to(forbidden) or forbidden.is_relative_to(candidate)
+                   for candidate in (path, resolved)):
+                raise ValueError("protected Git path")
+            # A linked HOME may contain protected directories without traversing any of them.
+            if any(target.is_relative_to(forbidden) for target in symlink_targets):
+                raise ValueError("protected Git path")
     if not resolved.is_dir():
         raise ValueError("not a Git directory")
     return resolved
