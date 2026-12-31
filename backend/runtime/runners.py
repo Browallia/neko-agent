@@ -16,6 +16,7 @@ from typing import Any
 from backend.core import (
     config,
     event_analysis,
+    event_review_pipeline,
     event_review_prompt,
     fs_security,
     i18n,
@@ -232,6 +233,8 @@ def _search_settings(lead: LeadTurn | None, *, auxiliary=False) -> WebSearchConf
 
 
 def _worker_search_settings(task):
+    if task.get("_two_stage_stage2"):
+        return WebSearchConfig(mode="off")
     if _event_task(task) and task.get("_event_web"):
         return storage.web_search_settings().public_review()
     return _search_settings(task.get("_lead"), auxiliary=_event_task(task) or task.get("auxiliary"))
@@ -248,7 +251,8 @@ def _event_task(task):
 
 def _event_review_system(task, system=""):
     if _event_task(task) and task.get("task_mode") == "review":
-        return "\n\n".join(filter(None, (system, event_review_prompt.CONTRACT)))
+        return "\n\n".join(filter(None, (system, event_review_prompt.CONTRACT,
+                                          event_review_prompt.STAGE2_ADDENDUM if task.get("_two_stage_stage2") else "")))
     return system
 
 
@@ -320,7 +324,7 @@ def build_cli_prompt(task: dict, context_messages: list[dict]) -> str:
 
     # Concise relevant dialogue slice (exclude system & duplicated final user prompt)
     history_lines = []
-    for msg in context_messages[1:-1][-6:]:
+    for msg in (context_messages[1:-1] if task.get("_two_stage_stage2") else context_messages[1:-1][-6:]):
         role = "用户" if msg.get("role") == "user" else "主助手"
         content = " ".join((msg.get("content") or "").split())
         if content and not SECRET.search(content):
@@ -808,7 +812,7 @@ async def run_codex(
 
     pid = task.get("target_provider", "codex")
     adapter = adapter or adapters.get_adapter(pid)
-    if adapter is None:
+    if adapter is None or task.get("_two_stage_stage2") and not event_review_pipeline.supports_isolation(adapter):
         return RunnerResult(text=None, error="执行器已停用")
     async def metered_request(messages):
         return await asyncio.to_thread(
@@ -1221,7 +1225,7 @@ async def run_api_model(
         adapter = OpenAICompatAdapter(compat.url, compat.headers, native_web_search=compat.native_web_search)
     else:
         adapter = adapters.get_adapter(provider)
-    if adapter is None:
+    if adapter is None or task.get("_two_stage_stage2") and not event_review_pipeline.supports_isolation(adapter):
         return RunnerResult(text=None, error=f"不支持的执行器：{provider}")
 
     started = time.monotonic()
@@ -1287,6 +1291,7 @@ async def run_api_model(
         workdir=workdir,
         json_mode=bool(task.get("json_mode")),
         auxiliary=bool(task.get("auxiliary")),
+        isolated_auxiliary=bool(task.get("_two_stage_stage2")),
         stream_response=bool(runtime_registry.get(provider)),
         effort=task.get("target_effort") or "",
         provider_id=provider,
@@ -1363,7 +1368,7 @@ async def run_api_model(
 
             async def stream_metered(prepared, cancel):
                 reservation = None
-                if task.get("pipeline_key") and not auxiliary:
+                if task.get("pipeline_key") and (not auxiliary or task.get("_two_stage_stage2")):
                     reservation = await asyncio.to_thread(
                         budget_guard.reserve_api_call,
                         "lead" if lead else "subtask", provider, turn.model, prepared.messages,
@@ -1393,7 +1398,7 @@ async def run_api_model(
 
             try:
                 stream = (
-                    adapter.stream(request, round_cancel) if auxiliary
+                    adapter.stream(request, round_cancel) if auxiliary and not task.get("_two_stage_stage2")
                     else subtask_provenance.stream(task, adapter, request, search_settings, round_cancel,
                                                    prepare=prepare_api, run=stream_metered)
                 )
@@ -1643,14 +1648,25 @@ async def run_subtask(
             isolated = dict(task, workdir=cwd, native_session_id="", require_session=False)
             for key in ("_plugin_mcp", "_lead", "_isolated_checkout", "_checkout_git_dir", "_event_evidence", "_event_web"):
                 isolated.pop(key, None)
+            source = await asyncio.to_thread(event_analysis._task_source, task) if task.get("id") else None
+            reference = source["reference"] if source else None
+            private = event_review_pipeline.is_private(task) or event_review_pipeline.is_two_stage_configured(reference)
             try:
-                evidence = await event_analysis.prefetch(task, cancel_event)
+                evidence = None if task.get("_two_stage_budget_hit") else await event_analysis.prefetch(task, cancel_event)
             except asyncio.CancelledError:
                 if not cancel_event.is_set() or asyncio.current_task().cancelling():
                     raise
                 return RunnerResult(text=None, error="任务已停止")
+            except Exception:
+                if not private:
+                    raise
+                evidence = None
             if cancel_event.is_set():
                 return RunnerResult(text=None, error="任务已停止")
+            if private:
+                return await event_review_pipeline.run_two_stage_event_review(
+                    isolated, evidence, cwd, context_messages, runner, on_progress, cancel_event, reference=reference,
+                )
             isolated["_event_web"], isolated["_event_evidence"] = await asyncio.to_thread(
                 event_analysis.worker_context, evidence, cwd, review=task.get("task_mode") == "review",
             )

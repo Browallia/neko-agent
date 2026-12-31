@@ -976,8 +976,12 @@ def recall_experience_digest(
     exclude_id: int | None = None,
     limit: int = 3,
     max_chars: int = 520,
+    strict_workdir: bool = False,
+    extra_secrets: tuple[str, ...] = (),
 ) -> str:
     """Silently recall recent, verified-local lessons matching workdir and task keywords."""
+    from backend.plugins.secrets import redact
+
     target_dir = _normalize_workdir(workdir)
     query_tokens = _tokenize(query)
     if not target_dir and not query_tokens:
@@ -1014,6 +1018,8 @@ def recall_experience_digest(
             continue
 
         row_dir = _normalize_workdir(row["workdir"] or meta.get("workdir"))
+        if strict_workdir and not (target_dir and (row_dir == target_dir or row_dir.startswith(target_dir + "/"))):
+            continue
         same_dir = bool(target_dir and row_dir and target_dir == row_dir)
         related_dir = bool(
             target_dir
@@ -1028,7 +1034,7 @@ def recall_experience_digest(
         cand_text = " ".join(
             part for part in (row["title"], answer, did, artifacts, verified, pitfalls) if part
         )
-        if SECRET.search(cand_text):
+        if SECRET.search(cand_text) or (strict_workdir and redact(cand_text, extra_secrets) != cand_text):
             continue
         overlap = len(query_tokens & _tokenize(cand_text)) if query_tokens else 0
 
@@ -1047,13 +1053,16 @@ def recall_experience_digest(
             + (0.5 if verified and verified != "[已隐藏]" else 0.0)
             + max(0.0, 0.4 - rank * 0.01)
         )
+        if strict_workdir:
+            did, verified, pitfalls = (text.replace(target_dir, "[repo]") for text in (did, verified, pitfalls))
+        title = (row["title"] or "").strip()
         scored.append(
             (
                 score,
                 row["id"],
                 {
                     "id": row["id"],
-                    "title": (row["title"] or "").strip()[:36],
+                    "title": (title.replace(target_dir, "[repo]") if strict_workdir else title)[:36],
                     "did": did[:100],
                     "verified": verified[:120],
                     "pitfalls": pitfalls[:140],

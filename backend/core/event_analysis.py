@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -138,12 +139,10 @@ def _task_source(task):
         ).fetchone()
 
 
-def _prepare_evidence(data, extra_secrets):
+def _prepare_evidence(data, extra_secrets, *, limit=MAX_CONTEXT_BYTES, caps=None, refill=True, tag="event_context"):
     # Do not persist raw plugin results, errors, credentials, or arbitrary paths.
     data = attention.clean(secrets.redact_data(data, extra_secrets))
-    evidence = aux_llm.external_data("event_context", data)
-    if len(evidence.encode()) <= MAX_CONTEXT_BYTES:
-        return evidence
+    evidence = aux_llm.external_data(tag, data)
 
     def size(value):
         encoded = json.dumps(value, ensure_ascii=False)
@@ -153,56 +152,44 @@ def _prepare_evidence(data, extra_secrets):
         if size(value) <= budget:
             return value
         if isinstance(value, str):
-            lo, hi = 0, min(len(value), budget)
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if size(value[:mid]) <= budget:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            return value[:lo]
-        if isinstance(value, (list, dict)):
+            end = bisect_right(range(min(len(value), budget) + 1), budget, key=lambda n: size(value[:n])) - 1
+            return value[:end]
+        if isinstance(value, (dict, list)):
             mapping = isinstance(value, dict)
-            result = {} if mapping else []
+            result = {}
             budget -= 2
             for key, item in (value.items() if mapping else enumerate(value)):
                 budget -= (size(key) + 2 if mapping else 0) + (2 if result else 0)
                 if budget < 4:
                     break
-                part = fit(item, budget)
-                if mapping:
-                    result[key] = part
-                else:
-                    result.append(part)
+                result[key] = part = fit(item, budget)
                 budget -= size(part)
-            return result
+            return result if mapping else list(result.values())
         return None
 
+    if len(evidence.encode()) <= limit and (refill or all(size(data.get(k)) <= n for k, n in caps.items())):
+        return evidence
     packed = {"host_truncated": True}
-    remaining = MAX_CONTEXT_BYTES - len(aux_llm.external_data("event_context", packed).encode())
+    remaining = limit - len(aux_llm.external_data(tag, packed).encode())
     # Keep room for each structural section even if a plugin returns oversized prose first.
-    caps = dict(metadata=8192, coverage=4096, files=80 * 1024, ci=8192, comments=32 * 1024)
-    clipped = []
+    caps = caps or dict(metadata=8192, coverage=4096, files=80 * 1024, ci=8192, comments=32 * 1024)
     for key in dict.fromkeys([*caps, "incremental_diff", "diff", *data]):
-        if key not in data or key in packed:
-            continue
         overhead = size(key) + 4
-        if remaining - overhead < 4:
+        if key not in data or key in packed or remaining - overhead < 4:
             continue
         budget = min(caps.get(key, remaining), remaining - overhead)
-        if key in caps and size(data[key]) > budget:
-            clipped.append(key)
-        part = fit(data[key], budget)
-        packed[key] = part
+        packed[key] = part = fit(data[key], budget)
         remaining -= overhead + size(part)
     # The section quotas reserve room for peers; don't waste it when other sections are short.
-    for key in clipped:
+    for key in caps if refill else ():
         if remaining < 4:
             break
+        if key not in packed or packed[key] == data[key]:
+            continue
         old_size = size(packed[key])
         packed[key] = fit(data[key], old_size + remaining)
         remaining += old_size - size(packed[key])
-    return aux_llm.external_data("event_context", packed)
+    return aux_llm.external_data(tag, packed)
 
 
 @dataclass(frozen=True)
@@ -210,6 +197,8 @@ class Attachment:
     text: str
     trusted: bool
     baseline: event_review_context.Baseline = event_review_context.Baseline()
+    raw_clean: dict | None = None
+    review_meta: tuple | None = None
 
     def mount(self, cwd):
         # Keep only untrusted evidence in the ephemeral file. The baseline is inline only.
@@ -284,6 +273,7 @@ async def prefetch(task, cancel):
         if not await asyncio.to_thread(granted) or not generation.current() or cancel.is_set():
             return None
         extra = tuple(package.secrets.values())
+        raw = await asyncio.to_thread(lambda: attention.clean(secrets.redact_data(data, extra)))
         evidence = await asyncio.to_thread(_prepare_evidence, data, extra)
         metadata = data.get("metadata")
         settings = await asyncio.to_thread(storage.get_settings)
@@ -292,7 +282,8 @@ async def prefetch(task, cancel):
             event_review_context.load(source, saved, metadata, settings, package.fingerprint, extra), cancel,
         )
         if await asyncio.to_thread(granted) and generation.current() and not cancel.is_set():
-            return Attachment(evidence, trusted, baseline)
+            return Attachment(evidence, trusted, baseline, raw,
+                              (dict(source), saved, raw.get("metadata"), settings, package.fingerprint, extra))
     except (
         HTTPException,
         PluginError,
@@ -425,7 +416,7 @@ def related_tasks(db, source):
 
 
 def apply_decision(mid, decision):
-    from backend.agent import decisions, delivery
+    from backend.agent import decisions, delivery, taint_policy
     from backend.runtime import subtasks
 
     action = EventTriageDecision.model_validate(
@@ -452,6 +443,8 @@ def apply_decision(mid, decision):
             _dispatch_key="triage",
             _event_ref=reference,
         )
+        if taint_policy.subtask_meta(task).get("two_stage"):
+            return {}
         with storage.database() as db:
             text = i18n.ui_text(db, "chat.event_dispatched", id=task["id"])
             db.execute("UPDATE messages SET reply=? WHERE id=?", (text, mid))

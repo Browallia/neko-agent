@@ -43,11 +43,11 @@ class Baseline:
                 "Governance documents are allowlisted and subject to size and safety limits.\n" + self.text)
 
 
-def _binding(reference):
-    keys = event_review.target_keys(reference)
+def repo_binding(reference, *, toml=None):
+    keys = event_review.target_keys(reference) if isinstance(reference, str) else ()
     if not keys:
         return {}
-    section = config.read_toml_config().get("event_review")
+    section = (config.read_toml_config() if toml is None else toml).get("event_review")
     repos = section.get("repos") if isinstance(section, dict) else None
     if not isinstance(repos, dict):
         return {}
@@ -87,6 +87,13 @@ def _safe_directory(path):
     if not resolved.is_dir():
         raise ValueError("not a Git directory")
     return resolved
+
+
+def safe_repo_dir(path):
+    try:
+        return _safe_directory(Path(path).expanduser()) if isinstance(path, str) and path else None
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def _git_directory(path):
@@ -248,7 +255,7 @@ def _wiki_docs(binding, extra):
 async def load(source, saved, metadata, settings, fingerprint, extra):
     if source["task_mode"] != "review" or not event_review.target_keys(source["reference"]):
         return Baseline()
-    binding = await asyncio.to_thread(_binding, source["reference"])
+    binding = await asyncio.to_thread(repo_binding, source["reference"])
     files = _path_list(binding.get("baseline_files", DEFAULT_FILES))
     base, heads = event_review.baseline_revisions(source, saved, metadata)
     docs, match = await asyncio.to_thread(_local_docs, binding, files, base, heads, extra)

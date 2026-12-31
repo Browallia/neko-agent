@@ -347,6 +347,31 @@ baseline_files = ["AGENTS.md", "CONTRIBUTING.md", ".neko/review-checklist.md"]
 - `wiki_pages` 的 `空间 slug/页面 slug` 是管理员对**可交给评审模型**的非私密红线页的显式授权；Wiki 目前没有单独的页面可见性字段。只选择人工页或已置顶页的正文要点，不展开或注入来源引用，不读取历史、主聊或 Dreaming 记忆。检测到凭据会整页拒绝，单仓总上限 12 KiB。不要将个人、私密或不应发送给模型服务商的内容加入白名单。
 - 加载本机文档或 Wiki 红线时，评审模型不会同时获得公网检索工具。报告中的 `context_mode` 为 `local_baseline`、`remote_baseline`、`wiki_baseline` 或 `diff_only`，**均不代表已核查全仓**。`base_match=behind` 只在本机基线可证实是事件基线祖先时显示；无法核对则为 `unknown`。
 
+### 可选：两段式私密自动评审
+
+默认关闭。仅对显式设置布尔值 `two_stage_review = true` 的目标仓生效；请先在设置中固定 `trusted_event_source`（插件 ID 与包指纹）。支持 GitHub / GitLab 的公开或私有仓，要求事件与预取结果具有同一完整 head SHA。
+
+```toml
+[event_review.stage1]
+provider = ""  # 留空使用可用的辅助模型；可显式选 provider 和 model
+model = ""
+timeout_sec = 30  # 5–60 秒
+allow_cli = false  # 默认只用 HTTP；CLI 必须支持隔离
+
+[event_review.repos."github:github.com:org/repo"]
+two_stage_review = true
+stage1_provider = ""  # 可覆盖全局预审路由
+stage1_model = ""
+context_space = ""   # 非空时，只读取该空间下的 Topic 对话
+context_filter = "relevant"  # relevant、recent 或 off；recent 无空间时会读取近期主聊
+max_chat_turns = 6    # 0–8；0 表示不读主聊
+path = "/path/to/trusted/repo"  # 可选；未配置安全路径则不召回项目经验
+delivery = "silent"  # summary 仅向本地主聊发一条不含正文的完成回执
+dedup_head_sha = true  # 同 PR 同 head 已有结论时自动跳过；手动重试可重审
+```
+
+第一关只发送脱敏的 PR 证据，拒绝或异常仅在任务抽屉留痕。第二关不传原始 PR 描述和评论，仅在内存中组装经裁剪的主聊和同仓开发经验。**这些素材会发送给配置的第二关模型服务商**；不适合发送的项目请设 `context_filter = "off"` 并省略 `path`，或使用可信的本地模型。第二关禁用联网检索、原生工具和插件工具；不会发 PR 评论、触发插件通知、创建决策卡或写入 Wiki。
+
 ## 常见更新问题排查
 
 ### 1. 网页提示「当前安装不支持网页更新」或更新按钮灰显
