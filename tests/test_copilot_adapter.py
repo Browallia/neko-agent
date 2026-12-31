@@ -2377,6 +2377,81 @@ def test_cold_probe_notifies_once_after_readiness_and_models_are_visible(tmp_pat
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("trigger", ["refresh", "background", "expired_refresh"])
+def test_logout_notifies_after_account_change_or_expiry(tmp_path, monkeypatch, trigger):
+    record = _fake(tmp_path, monkeypatch, "live_catalog")
+    settings = copilot_mod.ensure_isolated_home() / "config.json"
+    settings.write_text('{"loggedInUsers":[{"login":"example"}]}', encoding="utf-8")
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(providers, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    async def scenario():
+        async with asyncio.timeout(10), _panel_client(monkeypatch) as client:
+            entry = events.subscribe()
+            try:
+                assert (await providers.probe_copilot_async())["status"] == "ready"
+                assert (await entry[1].get())["type"] == "providers"
+                record.with_suffix(".logout").touch()
+                if trigger == "expired_refresh":
+                    clock.now = 61
+                else:
+                    key = providers._current_copilot_key()
+                    settings.write_text('{"loggedInUsers":[]}', encoding="utf-8")
+                    assert providers._current_copilot_key() != key
+                if trigger == "background":
+                    assert not providers.copilot_ready()
+                    status = await asyncio.wrap_future(providers._copilot_probe.future)
+                else:
+                    result = await client.get("/api/providers/auth?refresh=1")
+                    status = result.json()["copilot"]
+                assert status["status"] == "logged_out"
+                assert (await asyncio.wait_for(entry[1].get(), 1))["type"] == "providers"
+                assert not providers.copilot_ready()
+                assert entry[1].empty()
+            finally:
+                events.unsubscribe(entry)
+                await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("trigger", ["probe", "refresh", "background"])
+def test_uninstalled_copilot_revokes_readiness_and_notifies_once(tmp_path, monkeypatch, trigger):
+    binary = tmp_path / "copilot.exe"
+    binary.touch()
+    _set_launcher_fixture_modes(binary)
+    monkeypatch.setenv("COPILOT_BIN", str(binary))
+    published = []
+
+    async def healthy(**kwargs):
+        return RuntimeHealth(True, "ready")
+
+    def publish(kind):
+        assert not providers._copilot_probe_lock.locked()
+        assert providers._copilot_last_check is None
+        published.append(kind)
+
+    monkeypatch.setattr(copilot_mod, "probe_isolated_health", healthy)
+
+    async def scenario():
+        try:
+            assert (await providers.probe_copilot_async())["status"] == "ready"
+            monkeypatch.setattr(events, "publish", publish)
+            binary.unlink()
+            if trigger == "background":
+                assert not providers.copilot_ready()
+            else:
+                status = await providers.probe_copilot_async(force=trigger == "refresh")
+                assert status == {"status": "not_installed"}
+            assert providers._copilot_last_check is None
+            assert not providers.copilot_ready()
+            assert published == ["providers"]
+        finally:
+            await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("race", ["config_option_update", "attestation_expired"])
 def test_slow_refresh_notifies_logout_despite_intervening_change(tmp_path, monkeypatch, race):
     record = _fake(tmp_path, monkeypatch, "live_catalog")

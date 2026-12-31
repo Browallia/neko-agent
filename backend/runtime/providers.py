@@ -253,8 +253,8 @@ def _attested_copilot_key(now: float) -> tuple | None:
 async def _invalidate_copilot_probe(*, refresh: bool = False) -> None:
     global _copilot_probe, _copilot_last_check, _copilot_probe_until
     with _copilot_probe_lock:
-        # Check again bypasses the probe cache, not a still-valid same-account attestation.
-        if not refresh or _attested_copilot_key(time.monotonic()) is None:
+        # Refresh bypasses the cache but keeps the last status, even after attestation expires.
+        if not refresh:
             _copilot_last_check = None
         _copilot_probe_until = 0.0
         probe = _copilot_probe
@@ -308,10 +308,8 @@ async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False
             if _copilot_probe is not probe:
                 return
             now = time.monotonic()
-            # A failed refresh revokes readiness even if the attestation expired mid-probe.
-            prev_ready = bool(
-                _copilot_last_check and _copilot_last_check[0] == key and _copilot_last_check[1] == "ready"
-            )
+            # Logout can change the account key before the probe observes it.
+            prev_ready = bool(_copilot_last_check and _copilot_last_check[1] == "ready")
             still_ready = key is not None and key == _attested_copilot_key(now)
             if key is None or probe.key != key or (key[-1] is None and status["status"] == "ready"):
                 # Never attest a changed account or one whose config could not be read.
@@ -373,12 +371,23 @@ def _start_copilot_probe(key: tuple, *, force: bool = False) -> _CopilotProbe:
     return probe
 
 
+def _mark_copilot_uninstalled() -> None:
+    global _copilot_last_check, _copilot_probe_until
+    with _copilot_probe_lock:
+        last = _copilot_last_check
+        _copilot_last_check = None
+        _copilot_probe_until = 0.0
+    if last and last[1] == "ready":
+        events.publish("providers")
+
+
 def copilot_ready() -> bool:
     """Use account-scoped readiness without waiting for a subprocess on the hot path."""
     if "copilot" in _sessions or events.is_shutting_down():
         return False
     key = _current_copilot_key()
     if not key:
+        _mark_copilot_uninstalled()
         return False
     _start_copilot_probe(key)
     # Keep a fresh attestation for the same account during the bounded refresh.
@@ -399,6 +408,7 @@ async def probe_copilot_async(*, budget_sec: float = 25.0, force: bool = False) 
         await _invalidate_copilot_probe(refresh=True)
     key = await asyncio.to_thread(_current_copilot_key, refresh=force)
     if not key:
+        _mark_copilot_uninstalled()
         return {"status": "not_installed"}
     probe = _start_copilot_probe(key, force=force)
     if not probe.future.done():
