@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from backend.agent import taint_policy
 from backend.core import attention, config, event_analysis, event_review, storage
 from backend.core import event_review_context as review_context
+from backend.core import event_review_evidence as review_evidence
 from backend.core import event_review_prompt as prompt_rules
 from backend.core.web_search_config import WebSearchConfig
 from backend.plugins import secrets
@@ -32,11 +33,10 @@ from backend.runtime.provider_registry import ManagedAdapter
 from backend.safety.secret_detector import SECRET
 
 logger = logging.getLogger(__name__)
-STAGE1_EVIDENCE_PACK_LIMIT = 64 * 1024  # Preserve the previous evidence selection for the overflow check.
 STAGE1_MAX_BYTES = 32 * 1024
 STAGE1_RAW_OUTPUT_LIMIT = 8 * 1024
-STAGE1_MAX_OUTPUT_TOKENS = 768
-STAGE1_TIMEOUT_SEC = 20
+STAGE1_MAX_OUTPUT_TOKENS = 1024
+STAGE1_TIMEOUT_SEC = 30
 STAGE2_CHAT_CONTEXT_MAX_BYTES = 6 * 1024
 STAGE2_EXPERIENCE_MAX_CHARS = 1200
 MAX_STAGE1_ATTEMPTS = 2
@@ -208,8 +208,7 @@ def supports_stage2_full_access(adapter):
 
 
 def build_stage1_evidence(raw_clean, extra_secrets=()):
-    return event_analysis._prepare_evidence(raw_clean, extra_secrets, limit=STAGE1_EVIDENCE_PACK_LIMIT, refill=False,
-                                            caps=dict(metadata=6144, comments=18432, files=12288, ci=4096))
+    return review_evidence.pack(raw_clean, extra_secrets, limit=STAGE1_MAX_BYTES - len(prompt_rules.STAGE1_SYSTEM.encode()))
 
 
 def resolve_stage1_routes(cfg):
@@ -231,9 +230,8 @@ def _stage1_effort(provider, model):
 
 async def run_stage1(task, cfg, evidence, extra, cancel):
     system = prompt_rules.STAGE1_SYSTEM
-    if len(system.encode()) + len(evidence.encode()) > STAGE1_MAX_BYTES:
-        # Do not give the model less evidence than before and interpret a pass as equivalent.
-        return Stage1Decision(reason_code="stage1_evidence_limit")
+    if not evidence:
+        return Stage1Decision(reason_code="stage1_missing_evidence")
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": evidence}]
     for provider, model in await asyncio.to_thread(resolve_stage1_routes, cfg):

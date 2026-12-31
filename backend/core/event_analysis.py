@@ -141,57 +141,59 @@ def _task_source(task):
         ).fetchone()
 
 
-def _prepare_evidence(data, extra_secrets, *, limit=MAX_CONTEXT_BYTES, caps=None, refill=True, tag="event_context"):
+def _evidence_size(value):
+    encoded = json.dumps(value, ensure_ascii=False)
+    return len(encoded.encode()) + 5 * (encoded.count("<") + encoded.count(">"))
+
+
+def _fit_evidence(value, budget):
+    if _evidence_size(value) <= budget:
+        return value
+    if isinstance(value, str):
+        end = bisect_right(range(min(len(value), budget) + 1), budget, key=lambda n: _evidence_size(value[:n])) - 1
+        return value[:end]
+    if isinstance(value, (dict, list)):
+        mapping = isinstance(value, dict)
+        result = {}
+        budget -= 2
+        for key, item in (value.items() if mapping else enumerate(value)):
+            budget -= (_evidence_size(key) + 2 if mapping else 0) + (2 if result else 0)
+            if budget < 4:
+                break
+            result[key] = part = _fit_evidence(item, budget)
+            budget -= _evidence_size(part)
+        return result if mapping else list(result.values())
+    return None
+
+
+def _prepare_evidence(data, extra_secrets, *, limit=MAX_CONTEXT_BYTES, tag="event_context"):
     # Do not persist raw plugin results, errors, credentials, or arbitrary paths.
     data = attention.clean(secrets.redact_data(data, extra_secrets))
     evidence = aux_llm.external_data(tag, data)
 
-    def size(value):
-        encoded = json.dumps(value, ensure_ascii=False)
-        return len(encoded.encode()) + 5 * (encoded.count("<") + encoded.count(">"))
-
-    def fit(value, budget):
-        if size(value) <= budget:
-            return value
-        if isinstance(value, str):
-            end = bisect_right(range(min(len(value), budget) + 1), budget, key=lambda n: size(value[:n])) - 1
-            return value[:end]
-        if isinstance(value, (dict, list)):
-            mapping = isinstance(value, dict)
-            result = {}
-            budget -= 2
-            for key, item in (value.items() if mapping else enumerate(value)):
-                budget -= (size(key) + 2 if mapping else 0) + (2 if result else 0)
-                if budget < 4:
-                    break
-                result[key] = part = fit(item, budget)
-                budget -= size(part)
-            return result if mapping else list(result.values())
-        return None
-
-    caps = caps or dict(metadata=8192, coverage=4096, files=80 * 1024, ci=8192, comments=32 * 1024,
-                        incremental_diff=56 * 1024, diff=56 * 1024)
-    if len(evidence.encode()) <= limit and (refill or all(size(data.get(k)) <= n for k, n in caps.items())):
+    caps = dict(metadata=8192, coverage=4096, files=80 * 1024, ci=8192, comments=32 * 1024,
+                incremental_diff=56 * 1024, diff=56 * 1024)
+    if len(evidence.encode()) <= limit:
         return evidence
     packed = {"host_truncated": True}
     remaining = limit - len(aux_llm.external_data(tag, packed).encode())
     # Keep room for each structural section even if a plugin returns oversized prose first.
     for key in dict.fromkeys([*caps, "incremental_diff", "diff", *data]):
-        overhead = size(key) + 4
+        overhead = _evidence_size(key) + 4
         if key not in data or key in packed or remaining - overhead < 4:
             continue
         budget = min(caps.get(key, remaining), remaining - overhead)
-        packed[key] = part = fit(data[key], budget)
-        remaining -= overhead + size(part)
+        packed[key] = part = _fit_evidence(data[key], budget)
+        remaining -= overhead + _evidence_size(part)
     # The section quotas reserve room for peers; don't waste it when other sections are short.
-    for key in caps if refill else ():
+    for key in caps:
         if remaining < 4:
             break
         if key not in packed or packed[key] == data[key]:
             continue
-        old_size = size(packed[key])
-        packed[key] = fit(data[key], old_size + remaining)
-        remaining += old_size - size(packed[key])
+        old_size = _evidence_size(packed[key])
+        packed[key] = _fit_evidence(data[key], old_size + remaining)
+        remaining += old_size - _evidence_size(packed[key])
     return aux_llm.external_data(tag, packed)
 
 

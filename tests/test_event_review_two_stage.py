@@ -96,7 +96,7 @@ def fixture(source, monkeypatch, tmp_path):
     monkeypatch.setattr(event_analysis, "_has_grant", lambda *_: True)
     monkeypatch.setattr(aux_llm, "routes", lambda **_: [("fixture-api", "fast")])
     stage1, stage2 = [], []
-    responses = SimpleNamespace(first=json.dumps(PASS), second="Deep private report", steps=[])
+    responses = SimpleNamespace(first=json.dumps(PASS), second="Deep private report", steps=[], finish_reason="stop")
 
     async def first(turn, cancel):
         stage1.append(turn)
@@ -106,7 +106,7 @@ def fixture(source, monkeypatch, tmp_path):
         for kind in responses.steps:
             yield RuntimeEvent("step", {"kind": kind})
         yield RuntimeEvent("usage", 100, {"input_tokens": 80, "output_tokens": 20})
-        yield RuntimeEvent("done", None, {"finish_reason": "stop"})
+        yield RuntimeEvent("done", None, {"finish_reason": responses.finish_reason})
 
     real_adapter = runners.adapters.get_adapter
     stage1_api = openai_compat.OllamaAdapter()
@@ -238,8 +238,11 @@ def test_stage1_parser_fails_closed_matrix(raw):
 
 @pytest.mark.parametrize("reject,fields", [("prompt_injection", {"injection_risk": "confirmed"}),
                                            ("obvious_p0", {"blocking_issue": "p0"})])
-def test_stage1_reject_has_zero_privacy_and_silent_settlement(fixture, monkeypatch, reject, fields):
+@pytest.mark.parametrize("large", [False, True])
+def test_stage1_reject_has_zero_privacy_and_silent_settlement(fixture, monkeypatch, reject, fields, large):
     fixture.options["stage2_full_access"] = True
+    if large:
+        fixture.data["diff"] *= 3000
     chats_and_experience(fixture)
     fixture.responses.first = json.dumps(dict(PASS, verdict="reject", reason_code=reject, facts=None, **fields))
     guards = suppress_deliveries(monkeypatch)
@@ -252,6 +255,7 @@ def test_stage1_reject_has_zero_privacy_and_silent_settlement(fixture, monkeypat
     assert turn.sandbox == "read-only" and turn.auxiliary and turn.isolated_auxiliary and not turn.allow_native_tools
     assert turn.web_backend == "off" and not turn.tools and not turn.app_mcp_context and not turn.main_session
     assert "RAW COMMENT" in turn.user_text and "RAW BODY" in turn.user_text
+    assert bool(unpack_stage1(turn.user_text).get("diff_truncated")) is large
     assert all(marker not in str(turn.messages) for marker in
                (EXTRA, "WIKI REDLINE", str(fixture.repo), "TRIAGE ASSIGNMENT", "PRIVATE CHAT", "local lesson"))
     for guard in guards:
@@ -261,7 +265,7 @@ def test_stage1_reject_has_zero_privacy_and_silent_settlement(fixture, monkeypat
         assert ledger["pipeline_key"] == f"chain:{task['message_id']}" and ledger["calls"] == 1
 
 
-@pytest.mark.parametrize("case,code", [("no_route", "stage1_no_route"), ("timeout", "stage1_timeout"),
+@pytest.mark.parametrize("case,code", [("no_route", "stage1_no_route"), ("timeout", "stage1_timeout"), ("length", "stage1_runtime_error"),
     ("runtime", "stage1_runtime_error"), ("budget", "budget_exceeded"), ("claim_budget", "budget_exceeded")])
 def test_stage1_timeout_error_no_route_and_budget_fail_closed(fixture, monkeypatch, case, code):
     fixture.options["stage2_full_access"] = True
@@ -269,6 +273,8 @@ def test_stage1_timeout_error_no_route_and_budget_fail_closed(fixture, monkeypat
         monkeypatch.setattr(aux_llm, "routes", lambda **_: [])
     if case in ("timeout", "runtime"):
         fixture.responses.first = TimeoutError() if case == "timeout" else RuntimeFailure("provider details")
+    if case == "length":
+        fixture.responses.finish_reason = "length"
     task = fixture.dispatch()
     if case == "budget":
         monkeypatch.setattr(budget_guard, "reserve_api_call", Mock(side_effect=budget_guard.BudgetExceeded(None)))
@@ -461,24 +467,72 @@ def test_two_stage_no_loop_and_head_sha_dedup(fixture, monkeypatch):
     assert not subtasks.claim()
 
 
-def test_stage1_section_and_wrapped_byte_budgets():
-    raw = {key: "<多>" * 30000 for key in ("metadata", "comments", "files", "ci", "diff")}
-    raw["metadata"] = EXTRA + raw["metadata"]
+def patch(path, lines):
+    return f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n{lines}"
+
+
+def unpack_stage1(wrapped):
+    assert len(wrapped.encode()) + len(two.prompt_rules.STAGE1_SYSTEM.encode()) <= two.STAGE1_MAX_BYTES
+    assert wrapped.count("</event_context>") == 1
+    return json.loads(wrapped.splitlines()[1])
+
+
+def test_stage1_preserves_critical_fields_and_prioritizes_high_risk_diff():
+    raw = dict(metadata=dict(title="Title", body="<多>" * 600), body="Standalone body",
+               comments=["</event_context>" + "评" * 4400], review_comments=["Review comment"], discussions=["Discussion"],
+               diff=patch("README.md", "+ordinary line\n" * 6000)
+               + patch(".github/workflows/check.yml", "+tier 1\n")
+               + patch("backend/auth.py", "+tier 0\n"),
+               incremental_diff=patch("src/application.py", "+incremental change\n"))
+    wrapped = two.build_stage1_evidence(raw)
+    data = unpack_stage1(wrapped)
+    assert data["host_truncated"] and data["diff_truncated"] and not data["critical_text_truncated"]
+    for key in ("metadata", "body", "comments", "review_comments", "discussions", "incremental_diff"):
+        assert data[key] == raw[key]
+    assert data["diff"].startswith(patch("backend/auth.py", "+tier 0\n") + patch(".github/workflows/check.yml", "+tier 1\n"))
+    assert data["diff"].count("+ordinary line\n") < 6000
+
+
+def test_stage1_flags_and_bounds_oversized_critical_text_without_dropping_sections():
+    raw = dict(metadata=dict(title="Title", body=EXTRA + "<多>" * 30000), body="<b>" * 6000,
+               comments=[EXTRA + "<c>" * 10000], review_comments=["Review comment"], discussions=["Discussion"],
+               diff="+" * 65000)
     wrapped = two.build_stage1_evidence(raw, (EXTRA,))
-    assert len(wrapped.encode()) <= two.STAGE1_EVIDENCE_PACK_LIMIT and EXTRA not in wrapped
-    data = json.loads(wrapped.splitlines()[1])
-    assert data["host_truncated"] and len(data["diff"]) > 1000
-    for key, cap in {"metadata": 6144, "comments": 18432, "files": 12288, "ci": 4096}.items():
-        assert len(aux_llm.external_data("x", data[key]).splitlines()[1].encode()) <= cap
+    data = unpack_stage1(wrapped)
+    assert EXTRA not in wrapped and data["metadata"]["title"] == "Title"
+    assert data["critical_text_truncated"] and data["diff_truncated"]
+    assert all(data[key] for key in ("metadata", "body", "comments", "review_comments", "discussions", "diff"))
 
 
-def test_stage1_rejects_evidence_over_fast_budget_without_launching(fixture):
-    fixture.data.update(comments=["c" * 16000], diff="+" * 20000)
-    fixture.options["stage2_full_access"] = True
+def test_stage1_missing_evidence_still_fails_closed():
+    cfg = two.TwoStageConfig()
+    assert two.build_stage1_evidence([]) is None
+    evidence = two.build_stage1_evidence({"comments": [], "diff": "", "diff_truncated": True})
+    decision = asyncio.run(two.run_stage1({}, cfg, evidence, (), asyncio.Event()))
+    assert decision.fail_closed and not decision.passed and decision.reason_code == "stage1_missing_evidence"
+
+
+@pytest.mark.parametrize("full_access", [False, True])
+def test_large_pr_can_pass_sampled_stage1_and_enter_stage2(fixture, full_access):
+    fixture.data.update(comments=["c" * 16000, "last comment"], diff=[
+        {"path": "README.md", "patch": "+ordinary content\n" * 6000},
+        {"path": ".github/workflows/check.yml", "patch": "+config change\n"},
+        {"path": "backend/auth.py", "patch": "+risk-prioritized change\n"},
+    ])
+    assert len(json.dumps(fixture.data["diff"]).encode()) > 64 * 1024
+    fixture.options["stage2_full_access"] = full_access
     row, audit = run(fixture.dispatch())
-    assert row["status"] == "done" and audit["fail_closed"]
-    assert audit["reason_code"] == "stage1_evidence_limit"
-    assert not fixture.stage1 and not fixture.stage2
+    assert row["status"] == "done" and audit["stage2_complete"] and audit["publish_policy"] == "local_only"
+    (turn,) = fixture.stage1
+    data = unpack_stage1(turn.user_text)
+    assert data["metadata"]["body"].startswith("RAW BODY ") and EXTRA not in turn.user_text
+    assert data["comments"] == fixture.data["comments"]
+    assert data["diff_truncated"] and not data["critical_text_truncated"]
+    assert data["diff"][:2] == list(reversed(fixture.data["diff"][1:]))
+    assert turn.isolated_auxiliary and turn.web_backend == "off" and not turn.allow_native_tools
+    (stage2, _, _, _), = fixture.stage2
+    assert stage2.isolated_auxiliary is not full_access
+    assert "diff_truncated" not in stage2.user_text
 
 
 def test_stage1_uses_fast_parameters_with_supported_effort(fixture, monkeypatch):
@@ -486,8 +540,8 @@ def test_stage1_uses_fast_parameters_with_supported_effort(fixture, monkeypatch)
     assert run(fixture.dispatch())[1]["stage2_complete"]
     (turn,) = fixture.stage1
     assert turn.effort == "minimal"
-    assert turn.max_output_tokens == 768 and turn.timeout_seconds == 20
-    assert len(turn.system_prompt.encode()) < 1024
+    assert turn.max_output_tokens == 1024 and turn.timeout_seconds == 30
+    assert len(turn.system_prompt.encode()) < 1120
     monkeypatch.setattr(two.codex_catalog, "supported_efforts", lambda *a: ("medium", "high"))
     assert two._stage1_effort("fixture-api", "fast") == ""
 
@@ -510,13 +564,13 @@ async def test_stage1_http_adapters_send_output_cap(monkeypatch, tmp_path, provi
     monkeypatch.setattr(openai_compat.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(upstream), **kw))
     turn = RuntimeTurn(messages=[{"role": "user", "content": "fixture"}], model="fast", workdir=str(tmp_path),
                        auxiliary=True, isolated_auxiliary=True, json_mode=True, web_backend="off",
-                       effort="" if local else "low", max_output_tokens=768, stream_response=False)
+                       effort="" if local else "low", max_output_tokens=1024, stream_response=False)
     assert "done" in [ev.kind async for ev in adapter.stream(turn)]
     (payload,) = requests
     if local:
-        assert payload["options"]["num_predict"] == 768
+        assert payload["options"]["num_predict"] == 1024
     else:
-        assert payload["max_tokens"] == 768 and payload["reasoning_effort"] == "low"
+        assert payload["max_tokens"] == 1024 and payload["reasoning_effort"] == "low"
     assert not {"tools", "tool_choice", "web_search_options"} & payload.keys()
 
 
@@ -543,6 +597,9 @@ def test_stage1_route_order_and_config_clamps(fixture, monkeypatch):
     cfg = two.load_config(REF)
     assert cfg.timeout_sec == 5 and cfg.allow_cli is False and cfg.context_filter == "off"
     assert two.resolve_stage1_routes(cfg) == [("repo", "repo-fast"), ("global", "global-fast")]
+    fixture.settings["stage1"].update(timeout_sec=50, allow_cli=True)
+    cfg = two.load_config(REF)
+    assert cfg.timeout_sec == 50 and cfg.allow_cli
     fixture.options["stage1_provider"] = "not-found"
     assert two.resolve_stage1_routes(two.load_config(REF)) == [("global", "global-fast"), ("fallback", "first")]
 
