@@ -448,7 +448,7 @@ def test_routine_collects_outside_transaction_and_timeouts_do_not_degrade(
     monkeypatch.setattr(aux_llm, "routes", lambda: [])
     for name in ("discover_spaces", "curate_wiki", "extract_wiki_relations"):
         monkeypatch.setattr(dreaming, name, lambda *args, **kwargs: None)
-    monkeypatch.setattr(dreaming, "review_shared_memory", lambda: ("", []))
+    monkeypatch.setattr(dreaming, "review_shared_memory", lambda **_: {})
     monkeypatch.setattr(dreaming, "discover_skills", lambda *args, **kwargs: None)
     monkeypatch.setattr(dreaming, "verify_lint", lambda: [])
     expected = routines._dream(NOW, "02:00", True)[0]

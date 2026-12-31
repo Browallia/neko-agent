@@ -76,11 +76,7 @@ TOOLS = [
                     "task_mode": {
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
-                        "description": (
-                            "Default execute. Use review for PR/code review, including re-reviews. "
-                            "Review stays read-only even with full_access; use retry_subtask to fetch verified event "
-                            "evidence again, not execute. Research/design full_access permits temporary files and browser use."
-                        ),
+                        "description": "Default execute; review is always read-only.",
                     },
                     "task_kind": {
                         "type": "string",
@@ -205,8 +201,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "retry_subtask",
-            "description": ("Retry a failed or cancelled subtask, or an incomplete event review. "
-                            "Preserves task mode and the original verified event reference."),
+            "description": "Retry failed/cancelled tasks or incomplete event reviews.",
             "parameters": {
                 "type": "object",
                 "properties": {

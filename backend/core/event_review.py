@@ -4,12 +4,13 @@ import re
 
 DEFAULTS = dict(trusted_event_source="", trusted_event_repos="", trusted_event_authors="")
 _LOGIN = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?"
-_REPO = _LOGIN + r"/[a-zA-Z0-9_.-]{1,100}"
+_REPO_NAME = r"[a-zA-Z0-9_.-]{1,100}"
+_REPO = rf"{_LOGIN}/{_REPO_NAME}"
 _PR = re.compile(rf"github:github\.com:({_REPO}):mr:([1-9][0-9]*)")
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
 _TITLE_PR = re.compile(
     rf"(?<![\w/.-])(?:https://github\.com/({_REPO})/pull/([1-9][0-9]*)|"
-    rf"({_REPO})#([1-9][0-9]*))(?![\w/-])", re.IGNORECASE,
+    rf"({_REPO}|{_REPO_NAME})?#([1-9][0-9]*))(?![\w/-])", re.IGNORECASE | re.ASCII,
 )
 
 
@@ -20,6 +21,7 @@ def target(reference):
 
 
 def title_target(title):
+    """Extract an unambiguous title hint; abbreviated repos cannot match a full ref."""
     targets = {((url_repo or ref_repo).lower(), url_num or ref_num)
                for url_repo, url_num, ref_repo, ref_num in _TITLE_PR.findall(title)}
     return next(iter(targets)) if len(targets) == 1 else None

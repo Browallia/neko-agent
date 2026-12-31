@@ -1572,7 +1572,8 @@ def test_dispatch_prompt_explains_same_role_continuation():
     fields = schema["parameters"]["properties"]
     assert "full_access" in harness.CORE_RULES and "temporary files" in harness.CORE_RULES
     assert "depends_on" in harness.CORE_RULES and "Omit `fresh_session`" in harness.CORE_RULES
-    assert "browser use" in fields["task_mode"]["description"]
+    assert "review is always read-only" in fields["task_mode"]["description"]
+    assert "retry incomplete event reviews, never use execute" in harness.CORE_RULES
     assert "omit if it was omitted" in fields["workdir"]["description"]
     assert "Omit for same-role continuations" in fields["fresh_session"]["description"]
 

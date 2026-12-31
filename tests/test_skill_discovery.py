@@ -6,7 +6,7 @@ from test_semantic_routing import env_home  # noqa: F401
 from test_topics_and_dreaming import add_turn
 
 from backend.core import storage
-from backend.knowledge import dreaming, routines, skills
+from backend.knowledge import dreaming, routines, skills, wiki
 from backend.knowledge import skill_discovery as discovery
 from backend.plugins.manager import PluginSkillRecord
 from backend.runtime import aux_llm
@@ -398,7 +398,7 @@ def test_successful_discovery_report_round_trip_and_create_only(
 
     monkeypatch.setattr(aux_llm, "complete", complete)
     day = NOW.date().isoformat()
-    assert dreaming.review_shared_memory() == ("", [])
+    assert dreaming.review_shared_memory() == {}
     assert len(dreaming.discover_skills(day, now=NOW)[2]) == 1
     assert dreaming.discover_skills(day, now=NOW + timedelta(hours=1))[2] == []
     assert dreaming.discover_skills(day, now=NOW + timedelta(days=1))[2] == []
@@ -507,9 +507,13 @@ def test_memory_review_runs_without_candidates_and_caches_by_digest(
 
     monkeypatch.setattr(aux_llm, "complete", complete)
     assert dreaming.discover_skills(now=NOW)[2] == []
-    text, conflict_data = dreaming.review_shared_memory()
-    assert "禁止运行" in text and conflict_data[1] == [[1, 2]]
-    assert dreaming.review_shared_memory() == (text, conflict_data)
+    scope = dreaming.review_shared_memory()
+    assert scope == {
+        "digest": wiki.digest(storage.read_behavior()),
+        "pairs": [[1, 2]],
+        "entry_hashes": [[wiki.digest("发布时必须运行核对程序"), wiki.digest("发布时禁止运行核对程序")]],
+    }
+    assert dreaming.review_shared_memory() == scope
     assert list(calls[0]) == ["memory"]
     assert len(calls) == 1
     storage.write_behavior("- 发布时必须运行核对程序\n- 发布时先备份旧数据\n")

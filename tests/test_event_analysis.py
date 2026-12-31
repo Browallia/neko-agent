@@ -1063,8 +1063,23 @@ async def test_codex_deepseek_event_web_launch(tmp_path, monkeypatch, web, colli
         assert "--public-only" in argv[web_args[0]]
 
 
+@pytest.mark.parametrize(("title", "expected"), [
+    ("复审#12", ("", "12")),
+    ("合入neko-plugins#12", ("neko-plugins", "12")),
+    ("合入Org/Project#12后回报", ("org/project", "12")),
+    ("复审https://github.com/Org/Project/pull/12并汇报", ("org/project", "12")),
+    ("复审#12和#13", None),
+    ("复审org/project#12abc", None),
+    ("阅读https://example.org/org/project#12", None),
+])
+def test_title_target_recognizes_chinese_adjacency(title, expected):
+    from backend.core.event_review import title_target
+
+    assert title_target(title) == expected
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("existing", ["main", "event", "finished", "other_target"])
+@pytest.mark.parametrize("existing", ["main", "event", "finished", "other_target", "short_ref"])
 async def test_triage_dispatch_deduplicates_only_matching_active_review(source, monkeypatch, existing):
     from backend.runtime import subtasks
 
@@ -1081,7 +1096,9 @@ async def test_triage_dispatch_deduplicates_only_matching_active_review(source, 
     else:
         with storage.database() as db:
             main = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES('','','now',0)").lastrowid
-        title = "Review org/project#70" if existing == "other_target" else "Review https://github.com/org/project/pull/7"
+        title = {"other_target": "复审org/project#70", "short_ref": "复审project#7"}.get(
+            existing, "复审https://github.com/org/project/pull/7",
+        )
         task = subtasks.enqueue_for_message(main, None, "Private task prompt", title=title, task_mode="review")
         if existing == "finished":
             with storage.database() as db:
@@ -1091,7 +1108,7 @@ async def test_triage_dispatch_deduplicates_only_matching_active_review(source, 
     assert event_analysis.apply_decision(second, action) == {}
     with storage.database() as db:
         assert db.execute("SELECT count(*) FROM subtasks WHERE message_id=?", (second,)).fetchone()[0] == int(
-            existing in ("finished", "other_target")
+            existing in ("finished", "other_target", "short_ref")
         )
         assert tuple(db.execute("SELECT context_kind,reply FROM messages WHERE id=?", (second,)).fetchone()) == (
             "silent_event", "",

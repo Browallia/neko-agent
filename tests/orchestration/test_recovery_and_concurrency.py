@@ -608,12 +608,14 @@ def test_p1_05_zero_padded_numeric_dependency_agrees_with_delivery_owner(harness
 @P1
 def test_p1_05_failed_dependency_prefix_advances_to_next_batch(harness):
     parent = harness.dispatch()
-    with storage.database() as db:
-        db.execute("UPDATE subtasks SET status='failed',error='上游失败' WHERE id=?", (parent,))
     blocked = [harness.dispatch(depends_on=[parent], on_dep_fail=(
         "skip" if index % 2 else "fail"
     )) for index in range(32)]
     ready = harness.dispatch()
+    # The children were admitted while the prerequisite was still viable.
+    parent_task = subtasks.claim()
+    assert parent_task["id"] == parent
+    harness.finish(parent, parent_task["attempt"], "failed", None, "上游失败", auto_fallback=False)
     assert subtasks.claim()["id"] == ready
     assert [harness.row(tid)["status"] for tid in blocked] == [
         "cancelled" if index % 2 else "failed" for index in range(32)
