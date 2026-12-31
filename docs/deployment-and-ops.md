@@ -12,6 +12,7 @@
 - [环境变量与配置加载优先级](#环境变量与配置加载优先级)
 - [后台每日额度与夜间整理预算](#后台每日额度与夜间整理预算)
 - [声明式盯梢与本机事件](#声明式盯梢与本机事件)
+- [外部 PR 评审与可信基线](#外部-pr-评审与可信基线)
 - [常见更新问题排查](#常见更新问题排查)
 - [版本发布流程（维护者）](#版本发布流程维护者)
 
@@ -324,6 +325,27 @@ printf '%s\n' '备份已完成' | .venv/bin/python -m backend.ops.server_ctl tri
 `--json` 可从 stdin 读取事件对象；`--action analyze` 显式排入只读研究子任务，仍受后台预算约束。CLI 从 `server_runner` 的私有运行登记定位服务并校验实例身份，仅直连回环地址，且必须使用显式主令牌或 `$AGENT_HOME/token`。`POST /api/local/trigger` 不接受代理与浏览器头或配对令牌；**不要将此路径配置为反向代理路由**。仅开发时裸跑 Uvicorn 可用直连接口，但没有 CLI 所需的运行登记。
 
 ---
+
+## 外部 PR 评审与可信基线
+
+自动评审默认只看事件证据。可在路由偏好中加入 `代码评审：codex`，仅覆盖评审模式；未设置时依次沿用「复杂分析」和默认子任务执行器。支持推理深度的模型默认选 `high`，再回退到 `xhigh` 或 `medium`；可用 `config.toml` 的 `[subtasks.default_effort]` 设置 `review = "medium"`。
+
+在宿主数据目录的 `config.toml` 中可选配：
+
+```toml
+[event_review.repos."gitlab:gitlab.example.org:engineering/widgets"]
+path = "/path/to/trusted/widgets"
+base_ref = "refs/remotes/origin/main"  # 可省略；省略时仅使用 refs/remotes/origin/HEAD 指向的分支
+wiki_pages = ["engineering/review-redlines"]
+# 可省略；填写空数组表示不加载治理文档
+baseline_files = ["AGENTS.md", "CONTRIBUTING.md", ".neko/review-checklist.md"]
+```
+
+- 建议用 `forge:host:owner/repo` 区分实例；也可用 `owner/repo`，但简写会匹配同名目标仓。绑定以宿主在事件中选定的**目标仓**为准，不使用 PR 描述、源仓或工作目录中的文件。`path` 必须是管理员信任的普通或裸 Git 仓库，不支持 linked worktree、外接对象库或受保护路径。`base_ref` 只接受 `refs/remotes/origin/…` 或 `refs/heads/…` 下可信的目标分支；不会跟随当前 `HEAD`，也不会在任务中更新 refs 或读取 PR head 上的治理文档。
+- 默认治理文档顺序为 `AGENTS.md`、`CONTRIBUTING.md`、`.github/PULL_REQUEST_TEMPLATE.md`、`.gitlab/merge_request_templates/Default.md`、`.neko/review-checklist.md`；注入总上限 24 KiB，超出预算的文档整份略过。
+- 远端基线仅支持显式公开的 GitHub.com 目标仓，要求已授权的 `trusted_event_source`、目标仓位于 `trusted_event_repos`，且事件认领时钉住的 `base_sha` 与预取元数据一致并不同于 `head_sha`。仅信任作者不能开启远端基线。旧事件源缺少基线字段、私有仓或 GitLab 不会触发远端下载；私有仓及 GitLab 可使用本机绑定。
+- `wiki_pages` 的 `空间 slug/页面 slug` 是管理员对**可交给评审模型**的非私密红线页的显式授权；Wiki 目前没有单独的页面可见性字段。只选择人工页或已置顶页的正文要点，不展开或注入来源引用，不读取历史、主聊或 Dreaming 记忆。检测到凭据会整页拒绝，单仓总上限 12 KiB。不要将个人、私密或不应发送给模型服务商的内容加入白名单。
+- 加载本机文档或 Wiki 红线时，评审模型不会同时获得公网检索工具。报告中的 `context_mode` 为 `local_baseline`、`remote_baseline`、`wiki_baseline` 或 `diff_only`，**均不代表已核查全仓**。`base_match=behind` 只在本机基线可证实是事件基线祖先时显示；无法核对则为 `unknown`。
 
 ## 常见更新问题排查
 

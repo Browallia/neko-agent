@@ -93,3 +93,10 @@ def test_offline_custom_main_is_not_a_shorter_provider_or_auto(monkeypatch):
     text = '主 Agent：gw-fast model'
     assert not preferences.parse(text)
     assert preferences.parse(text, preserve_main=True) == {'main': ('gw-fast', 'model')}
+
+
+@pytest.mark.parametrize("label", ["代码评审", "PR 评审", "评审任务", "评审"])
+def test_review_preference_is_independent(label):
+    assert preferences.parse(f"{label}：codex\n复杂分析：agy\n写代码：claude") == {
+        "review": ("codex", ""), "complex": ("agy", ""), "code": ("claude", ""),
+    }

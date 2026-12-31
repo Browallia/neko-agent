@@ -6,6 +6,10 @@ DEFAULTS = dict(trusted_event_source="", trusted_event_repos="", trusted_event_a
 _LOGIN = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?"
 _REPO = _LOGIN + r"/[a-zA-Z0-9_.-]{1,100}"
 _PR = re.compile(rf"github:github\.com:({_REPO}):mr:([1-9][0-9]*)")
+_TARGET = re.compile(
+    r"(github|gitlab):([a-zA-Z0-9.-]+(?::[0-9]{1,5})?):"
+    r"([a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)+):mr:([1-9][0-9]*)"
+)
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
 
 
@@ -37,7 +41,7 @@ def snapshot(facts, refs, fingerprint):
     if (len(refs) != 1 or not isinstance(ctx, dict) or ctx.get("reference") != refs[0]
             or not _valid(ctx.get("head_sha"), _SHA)):
         return refs
-    selected = {k: ctx[k] for k in ("head_sha", "prev_sha") if _valid(ctx.get(k), _SHA)}
+    selected = {k: ctx[k] for k in ("head_sha", "prev_sha", "base_sha") if _valid(ctx.get(k), _SHA)}
     identity = {key: ctx[key] for key, pattern in (("head_repo", _REPO), ("author", _LOGIN))
                 if _valid(ctx.get(key), pattern)}
     return {refs[0]: {"context": selected, "fingerprint": fingerprint, "identity": identity}}
@@ -65,3 +69,46 @@ def trusted(source, saved, metadata, settings, fingerprint):
         return (repo.lower() == match[1].lower() and repo.lower() in repos) or author.lower() in authors
     except (ValueError, KeyError):
         return False
+
+
+def target_keys(reference):
+    """Derive config keys only from the selection persisted by the host."""
+    match = _TARGET.fullmatch(reference)
+    if not match:
+        return ()
+    forge, host, repo, _ = match.groups()
+    if any(part in (".", "..") for part in repo.split("/")):
+        return ()
+    return (f"{forge}:{host.lower()}:{repo}", repo)
+
+
+def baseline_revisions(source, saved, metadata):
+    """An advertised base is usable only if the claimed and fetched revisions agree."""
+    context = saved.get("context")
+    context = context if isinstance(context, dict) else {}
+    metadata = metadata if isinstance(metadata, dict) and metadata.get("ref") == source["reference"] else {}
+    heads = {value.lower() for value in (context.get("head_sha"), metadata.get("head_sha"))
+             if _valid(value, _SHA)}
+    base = context.get("base_sha")
+    if (not _valid(base, _SHA) or not _valid(context.get("head_sha"), _SHA)
+            or not _valid(metadata.get("base_sha"), _SHA) or not _valid(metadata.get("head_sha"), _SHA)
+            or base.lower() != metadata["base_sha"].lower()
+            or context["head_sha"].lower() != metadata["head_sha"].lower() or base.lower() in heads):
+        return None, heads
+    return base.lower(), heads
+
+
+def remote_baseline_repo(source, saved, metadata, settings, fingerprint):
+    """Remote reads are stricter than author-based public-web opt-in."""
+    if (source["dispatch_key"] != f"event:{source['message_id']}:triage"
+            or not (match := _PR.fullmatch(source["reference"]))
+            or saved.get("fingerprint") != fingerprint
+            or settings.get("trusted_event_source") != f"{source['plugin_id']}@{fingerprint}"
+            or not isinstance(metadata, dict) or metadata.get("private") is not False):
+        return None
+    try:
+        allowed = names(settings.get("trusted_event_repos", ""), "trusted_event_repos")
+    except ValueError:
+        return None
+    repo = match[1].lower()
+    return repo if repo in allowed else None

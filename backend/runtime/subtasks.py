@@ -334,8 +334,8 @@ def resolve_route(
     task_mode: str | None = None, allow_quota_fallback=True,
 ):
     available = routes()
-    if provider == "auto" and prompt:
-        rule = dispatch_preference(prompt, default_task_kind(kind, task_mode))
+    if provider == "auto" and (prompt or normalize_task_mode(task_mode) == "review"):
+        rule = dispatch_preference(prompt, kind, task_mode=task_mode)
         if rule:
             provider, selected = rule
             model = model or selected or None
@@ -491,7 +491,8 @@ def enqueue_for_message(
     norm_mode = normalize_task_mode(task_mode)
     norm_kind = normalize_task_kind(task_kind, task_mode=norm_mode)
     provider, model, fallback = resolve_route(
-        target_provider, target_model, "" if project else prompt, norm_kind or None, target_effort
+        target_provider, target_model, "" if project else prompt, norm_kind or None, target_effort,
+        task_mode=None if project else norm_mode,
     )
     resolved_effort = codex_catalog.resolve_effort(
         provider,
@@ -675,7 +676,8 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
     workspace = subtask_workspaces.request(body.workdir, body.base_ref, norm_mode, norm_kind)
     shared_key = subtask_workspaces.shared_write_key(body.workdir, norm_mode, workspace)
     provider, model, fallback = resolve_route(
-        body.target_provider, body.target_model, body.prompt, norm_kind or None, effort=body.target_effort
+        body.target_provider, body.target_model, body.prompt, norm_kind or None,
+        effort=body.target_effort, task_mode=norm_mode,
     )
     resolved_effort = codex_catalog.resolve_effort(
         provider,

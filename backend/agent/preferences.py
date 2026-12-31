@@ -14,6 +14,7 @@ HEADER = "# 路由偏好\n\n"
 KEYS = {
     "main": r"主\s*(?:agent|助手|会话|模型)",
     "code": r"写代码|编程|代码(?:任务|开发)?|开发任务",
+    "review": r"代码评审|PR\s*评审|评审(?:任务)?",
     "complex": r"复杂(?:任务|分析)?|深度分析|深入分析",
     "simple": r"简单(?:任务|问题)?|轻量任务|小任务",
 }
@@ -107,7 +108,7 @@ def remember(rules, *, db=None):
     return save(content + "\n", db=db)
 
 
-LABELS = {"main": "主 Agent", "code": "写代码", "simple": "简单任务", "complex": "复杂分析"}
+LABELS = {"main": "主 Agent", "code": "写代码", "simple": "简单任务", "complex": "复杂分析", "review": "代码评审"}
 
 
 def validate_rules(rules):
