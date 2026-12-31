@@ -1963,7 +1963,8 @@ async def _run_prompt_with_steering(
 
 
 async def probe_isolated_health(
-    *, timeout: float = 25.0, dedicated_thread: bool = False  # noqa: ASYNC109 - bounded subprocess probe
+    *, timeout: float = 25.0, dedicated_thread: bool = False,  # noqa: ASYNC109 - bounded subprocess probe
+    publish_catalog: bool = True,
 ) -> RuntimeHealth:
     """Use a scratch working directory but exactly the runtime's account and ACP checks."""
     async def io(fn, *args, **kwargs):
@@ -2008,6 +2009,7 @@ async def probe_isolated_health(
                 models_changed = await io(
                     copilot_catalog.update_from_session, res,
                     prompt_images=_record(caps.get("promptCapabilities")).get("image") is True,
+                    publish=publish_catalog,
                 )
                 if models_changed:
                     retire_main_session()

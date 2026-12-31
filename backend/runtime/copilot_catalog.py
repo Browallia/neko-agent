@@ -47,7 +47,7 @@ _REVISION = 0
 
 
 def revision() -> int:
-    """Let a late readiness result detect an existing notification without waiting on disk I/O."""
+    """Track catalog changes independently of provider notifications."""
     return _REVISION
 
 
@@ -164,8 +164,10 @@ def _hydrate_from_disk_locked() -> Path:
     return path
 
 
-def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None = None) -> bool:
-    """Publish catalog changes and report whether the available model list changed."""
+def update_from_session(
+    payload: dict[str, Any], *, prompt_images: bool | None = None, publish: bool = True,
+) -> bool:
+    """Optionally publish catalog changes and report whether the available model list changed."""
     global _PROMPT_IMAGES, _CACHED_CONTEXT_TIERS, _REVISION
     if not isinstance(payload, dict):
         return False
@@ -236,7 +238,7 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
         )
         if changed:
             _REVISION += 1
-    if changed:
+    if changed and publish:
         events.publish("providers")
     return models_changed
 

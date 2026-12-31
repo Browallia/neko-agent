@@ -158,6 +158,9 @@ while True:
 
     elif method == "session/new":
         session_id = "copilot-sess-001"
+        if mode == "live_catalog" and rec.with_suffix(".logout").exists():
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Not logged in"}})
+            continue
         if mode == "reject_new":
             reject(rid)
             continue
@@ -1398,10 +1401,13 @@ def test_async_probe_isolated_health_succeeds_and_cleans_up(tmp_path, monkeypatc
     record_file = tmp_path / "probe_rec.json"
     fake_bin = _write_fake_copilot(tmp_path, "normal", record_file, monkeypatch)
     monkeypatch.setattr(config, "COPILOT_BIN", fake_bin)
+    published = []
+    monkeypatch.setattr(events, "publish", published.append)
     health = asyncio.run(copilot_mod.probe_isolated_health(timeout=15.0))
     assert health.available is True
     assert health.status == "ready"
     assert "1.0.129-test" in health.detail
+    assert published == ["providers"]
 
 
 def test_control_inline_steer_clears_chunks_and_starts_message_once(tmp_path, monkeypatch):
@@ -2349,6 +2355,73 @@ def _panel_client(monkeypatch):
     app = FastAPI()
     app.include_router(providers.api)
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")
+
+
+def test_cold_probe_notifies_once_after_readiness_and_models_are_visible(tmp_path, monkeypatch):
+    _fake(tmp_path, monkeypatch, "normal")
+
+    async def scenario():
+        async with asyncio.timeout(10):
+            entry = events.subscribe()
+            try:
+                assert not providers.copilot_ready()
+                assert (await entry[1].get())["type"] == "providers"
+                assert providers.copilot_ready()
+                assert "copilot-test-model" in copilot_catalog.choices()
+                assert (await providers.probe_copilot_async())["status"] == "ready"
+                assert entry[1].empty()
+            finally:
+                events.unsubscribe(entry)
+                await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("race", ["config_option_update", "attestation_expired"])
+def test_slow_refresh_notifies_logout_despite_intervening_change(tmp_path, monkeypatch, race):
+    record = _fake(tmp_path, monkeypatch, "live_catalog")
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(providers, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(providers, "_COPILOT_PANEL_WAIT", 0)
+    health = copilot_mod.probe_isolated_health
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(**kwargs):
+        started.set()
+        await release.wait()
+        return await health(**kwargs)
+
+    async def scenario():
+        async with asyncio.timeout(10), _panel_client(monkeypatch) as client:
+            entry = events.subscribe()
+            try:
+                assert (await providers.probe_copilot_async())["status"] == "ready"
+                assert (await entry[1].get())["type"] == "providers"
+                clock.now = 58
+                record.with_suffix(".logout").touch()
+                monkeypatch.setattr(copilot_mod, "probe_isolated_health", delayed)
+                result = await client.get("/api/providers/auth?refresh=1")
+                assert result.json()["copilot"]["probing"]
+                await started.wait()
+                assert providers.copilot_ready()
+                if race == "config_option_update":
+                    update = {"configOptions": [{"id": "model", "options": ["copilot-test-model", "copilot-next"]}]}
+                    assert await asyncio.to_thread(copilot_catalog.update_from_session, update)
+                    assert (await entry[1].get())["type"] == "providers"
+                    assert providers.copilot_ready()
+                else:
+                    clock.now = 61
+                release.set()
+                assert (await providers.probe_copilot_async())["status"] == "logged_out"
+                assert (await asyncio.wait_for(entry[1].get(), 1))["type"] == "providers"
+                assert not providers.copilot_ready()
+                assert entry[1].empty()
+            finally:
+                release.set()
+                events.unsubscribe(entry)
+                await providers.shutdown()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("clicks", [1, 3])

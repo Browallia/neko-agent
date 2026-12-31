@@ -276,7 +276,9 @@ async def _copilot_status(exe: str, home: Path, *, dedicated_thread: bool) -> di
             resolve = copilot_adapter._copilot_launch_prefix
             prefix = resolve(exe) if dedicated_thread else await asyncio.to_thread(resolve, exe)
             status["command"] = _copilot_login_command(prefix, home)
-            health = await copilot_adapter.probe_isolated_health(timeout=25, dedicated_thread=dedicated_thread)
+            health = await copilot_adapter.probe_isolated_health(
+                timeout=25, dedicated_thread=dedicated_thread, publish_catalog=False,
+            )
         if health.available:
             status["status"] = "ready"
         elif health.status == "not_logged_in":
@@ -296,16 +298,21 @@ async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False
     global _copilot_probe_until, _copilot_last_check
     exe, home, _ = probe.key
     probe.task = asyncio.current_task()
+    # A forced second pass must also publish any catalog changes deferred by the first.
+    revision = copilot_catalog.revision()
     while not probe.future.cancelled() and not events.is_shutting_down() and "copilot" not in _sessions:
         forced = probe.forced
-        revision = copilot_catalog.revision()
         status = await _copilot_status(exe, home, dedicated_thread=dedicated_thread)
         key = _current_copilot_key() if dedicated_thread else await asyncio.to_thread(_current_copilot_key)
         with _copilot_probe_lock:
             if _copilot_probe is not probe:
                 return
             now = time.monotonic()
-            was_ready = key is not None and key == _attested_copilot_key(now)
+            # A failed refresh revokes readiness even if the attestation expired mid-probe.
+            prev_ready = bool(
+                _copilot_last_check and _copilot_last_check[0] == key and _copilot_last_check[1] == "ready"
+            )
+            still_ready = key is not None and key == _attested_copilot_key(now)
             if key is None or probe.key != key or (key[-1] is None and status["status"] == "ready"):
                 # Never attest a changed account or one whose config could not be read.
                 status["status"] = "unavailable"
@@ -318,9 +325,11 @@ async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False
                 _copilot_probe_until = now + _COPILOT_PROBE_TTL
                 _copilot_last_check = (key, status["status"], _copilot_probe_until + _COPILOT_PROBE_TTL)
             ready = status["status"] == "ready"
-            notify = ready != was_ready or (ready and probe.notify_ready)
+            catalog_changed = copilot_catalog.revision() != revision
+            readiness_changed = (probe.notify_ready or not still_ready) if ready else prev_ready
+            should_publish = catalog_changed or readiness_changed
             probe.future.set_result(status)
-        if notify and revision == copilot_catalog.revision():
+        if should_publish:
             events.publish("providers")
         return
 
