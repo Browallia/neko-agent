@@ -57,7 +57,7 @@ def internal_routes() -> list[tuple[str, str]]:
 
 
 def routes(*, available=None, selection=None, settings=None, allow_cli=False,
-           purpose: Literal["general", "summary", "decision_recovery"] = "general") -> list[tuple[str, str]]:
+           purpose: Literal["general", "summary", "decision_recovery", "event_screening"] = "general") -> list[tuple[str, str]]:
     from backend.runtime.adapters.registry import _ADAPTERS
     from backend.runtime.provider_registry import registry
 
@@ -72,12 +72,14 @@ def routes(*, available=None, selection=None, settings=None, allow_cli=False,
     }
     if not available:
         return []
+    fast = purpose == "event_screening"
     try:
-        provider, override = selection or preferences.parse(preferences.read()).get("main", ("auto", ""))
+        preferred = ("auto", "") if fast or selection else preferences.parse(preferences.read()).get("main", ("auto", ""))
+        provider, override = selection or preferred
         settings = storage.get_settings() if settings is None else settings
     except (OSError, sqlite3.Error):
         return []
-    if provider == "auto" and allow_cli:
+    if provider == "auto" and allow_cli and not fast:
         provider = adapters.resolve_auto_provider()
     ordered = []
     for name, models in available.items():
@@ -85,9 +87,11 @@ def routes(*, available=None, selection=None, settings=None, allow_cli=False,
         if name in plugins:
             selected = settings.get("provider_model:" + name)
             default = getattr(registry.get_descriptor(name), "default_model", "")
-            model = next((m for m in (selected, default) if m in models), models[0])
+            model = next((m for m in ((default, selected) if fast else (selected, default)) if m in models), models[0])
         else:
-            model = settings.get(name + "_model") or getattr(builtin, "auxiliary_model", "") or models[0]
+            selected = settings.get(name + "_model")
+            auxiliary = getattr(builtin, "auxiliary_model", "")
+            model = (auxiliary or selected if fast else selected or auxiliary) or models[0]
         if name == provider:
             ordered.insert(0, (name, override or model))
         else:
@@ -96,7 +100,10 @@ def routes(*, available=None, selection=None, settings=None, allow_cli=False,
     positions = {name: i for i, name in enumerate(plugins)}
     ranked = iter(sorted((pair for pair in ordered if pair[0] in plugins and pair[0] != provider),
                          key=lambda pair: positions[pair[0]]))
-    return [next(ranked) if name in plugins and name != provider else (name, model) for name, model in ordered]
+    result = [next(ranked) if name in plugins and name != provider else (name, model) for name, model in ordered]
+    if fast and allow_cli:
+        result.sort(key=lambda pair: _is_cli(adapters.get_adapter(pair[0]), pair[0]))
+    return result
 
 
 def _loopback(url: str) -> bool:

@@ -35,9 +35,13 @@ test("loads on open and lets a host add, edit and delete opt-in repositories", a
   const checkbox = el.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
   const delivery = el.querySelector<HTMLSelectElement>("select")!;
   expect(checkbox.checked).toBe(false);
+  expect(el.querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
   expect(delivery.value).toBe("silent");
   edit(el.querySelector("input")!, "gitlab:git.example.org:org/team/repo");
   click(checkbox);
+  const fullAccess = el.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[1];
+  expect(fullAccess.checked).toBe(false);
+  expect(el.querySelector(`#${fullAccess.getAttribute("aria-describedby")}`)?.textContent).toContain("第一阶段仍严格隔离");
   act(() => {
     delivery.value = "summary";
     delivery.dispatchEvent(new Event("change", { bubbles: true }));
@@ -46,7 +50,7 @@ test("loads on open and lets a host add, edit and delete opt-in repositories", a
   await submit(el);
   expect(api.mock.calls[1][0]).toBe(url);
   expect(JSON.parse(String(api.mock.calls[1][1]?.body))).toEqual({ revision: "first", repos: [{
-    repo: "gitlab:git.example.org:org/team/repo", two_stage_review: true, delivery: "summary", path: "",
+    repo: "gitlab:git.example.org:org/team/repo", two_stage_review: true, stage2_full_access: false, delivery: "summary", path: "",
     wiki_pages: ["eng/red-lines", "eng/standards"],
   }] });
   expect(el.textContent).toContain("1 个仓库已启用");
@@ -54,6 +58,36 @@ test("loads on open and lets a host add, edit and delete opt-in repositories", a
   click(button(el, "移除仓库"));
   await submit(el);
   expect(JSON.parse(String(api.mock.calls[2][1]?.body))).toEqual({ revision: "saved", repos: [] });
+});
+
+test("saves Full Access explicitly and clears it when two-stage review is switched off", async () => {
+  const api = vi.fn(async (_path: string, init?: RequestInit) =>
+    response(init?.method === "PUT" ? JSON.parse(String(init.body)) : initial));
+  await setLanguages({ ui_locale: "en", reply_language: "en" }, false);
+  try {
+    const { el } = mount(<EventReviewSettings api={api} />);
+    await open(el);
+    click(button(el, "Add repository"));
+    edit(el.querySelector("input")!, "org/widget");
+    const switches = () => el.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    click(switches()[0]);
+    expect(el.textContent).toContain("Allow Full Access in Stage 2");
+    expect(el.textContent).toContain("The host still does not automatically post PR comments.");
+    click(switches()[1]);
+    await submit(el);
+    expect(JSON.parse(String(api.mock.calls[1][1]?.body)).repos[0].stage2_full_access).toBe(true);
+    expect(switches()[1].checked).toBe(true);
+    click(switches()[0]);
+    expect(switches()).toHaveLength(1);
+    await submit(el);
+    expect(JSON.parse(String(api.mock.calls[2][1]?.body)).repos[0]).toMatchObject({
+      two_stage_review: false, stage2_full_access: false,
+    });
+    click(switches()[0]);
+    expect(switches()[1].checked).toBe(false);
+  } finally {
+    await setLanguages({ ui_locale: "zh-CN", reply_language: "zh-CN" }, false);
+  }
 });
 
 test("a stale save keeps the draft visible and cannot overwrite the newer configuration", async () => {

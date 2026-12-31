@@ -111,6 +111,8 @@ class OpenAICompatAdapter:
             "stream": turn.stream_response,
             "max_tokens": turn.max_output_tokens or (512 if turn.auxiliary else 2048),
         }
+        if turn.isolated_auxiliary and turn.effort.lower() in ("minimal", "low"):
+            body["reasoning_effort"] = turn.effort.lower()
         if turn.stream_response:
             body["stream_options"] = {"include_usage": True}
         native_search = turn.web_backend == "native"
@@ -273,6 +275,9 @@ class OllamaAdapter:
             ),
             "stream": turn.stream_response,
         }
+        # Bound structured screening without changing the ordinary review generation budget.
+        if turn.isolated_auxiliary and turn.json_mode and turn.max_output_tokens is not None:
+            payload["options"] = {"num_predict": turn.max_output_tokens}
         if turn.images:
             user = next(message for message in reversed(payload["messages"]) if message["role"] == "user")
             user["images"] = [data for _, data in turn.encoded_images]

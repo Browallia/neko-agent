@@ -15,17 +15,28 @@ from backend.agent import taint_policy
 from backend.core import attention, config, event_analysis, event_review, storage
 from backend.core import event_review_context as review_context
 from backend.core import event_review_prompt as prompt_rules
+from backend.core.web_search_config import WebSearchConfig
 from backend.plugins import secrets
-from backend.runtime import adapters, aux_llm, budget_guard, closeout, step_summary
-from backend.runtime.adapters import claude, codex, copilot, dsh, openai_compat
+from backend.runtime import (
+    adapters,
+    aux_llm,
+    budget_guard,
+    closeout,
+    codex_catalog,
+    step_summary,
+)
+from backend.runtime.adapters import agy, claude, codex, copilot, dsh, openai_compat
 from backend.runtime.adapters.base import RunnerResult, RuntimeTurn
 from backend.runtime.adapters.process import wait_or_cancel
 from backend.runtime.provider_registry import ManagedAdapter
 from backend.safety.secret_detector import SECRET
 
 logger = logging.getLogger(__name__)
-STAGE1_MAX_BYTES = 64 * 1024
-STAGE1_RAW_OUTPUT_LIMIT = 16 * 1024
+STAGE1_EVIDENCE_PACK_LIMIT = 64 * 1024  # Preserve the previous evidence selection for the overflow check.
+STAGE1_MAX_BYTES = 32 * 1024
+STAGE1_RAW_OUTPUT_LIMIT = 8 * 1024
+STAGE1_MAX_OUTPUT_TOKENS = 768
+STAGE1_TIMEOUT_SEC = 20
 STAGE2_CHAT_CONTEXT_MAX_BYTES = 6 * 1024
 STAGE2_EXPERIENCE_MAX_CHARS = 1200
 MAX_STAGE1_ATTEMPTS = 2
@@ -36,7 +47,7 @@ class TwoStageConfig:
     enabled: bool = False
     stage1_provider: str = ""
     stage1_model: str = ""
-    timeout_sec: int = 30
+    timeout_sec: int = STAGE1_TIMEOUT_SEC
     allow_cli: bool = False
     context_space: str = ""
     context_filter: Literal["relevant", "recent", "off"] = "relevant"
@@ -45,6 +56,23 @@ class TwoStageConfig:
     dedup_head_sha: bool = True
     repo_path: str = ""
     global_route: tuple[str, str] = ("", "")
+    stage2_full_access: bool = False
+
+
+@dataclass(frozen=True)
+class _Stage2Permission:
+    search: WebSearchConfig
+
+
+def stage2_full_access_settings(task):
+    # Process-local grant, created only after the private review gate passes.
+    # A boolean or object supplied in a serialized task cannot grant access.
+    grant = task.get("_stage2_permission")
+    if (isinstance(grant, _Stage2Permission) and grant.search.full_access
+            and task.get("_two_stage_stage2") is True and task.get("owner") == "main"
+            and task.get("task_mode") == "review" and (task.get("dispatch_key") or "").startswith("event:")):
+        return grant.search
+    return None
 
 
 def is_private(task):
@@ -65,13 +93,15 @@ def load_config(reference):
     timeout, turns = stage.get("timeout_sec"), repo.get("max_chat_turns")
     if not isinstance(space, str) or (space and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", space)):
         space, mode = "", "off"  # An invalid scope must never broaden a query.
+    enabled = repo.get("two_stage_review") is True
     return TwoStageConfig(
-        repo.get("two_stage_review") is True, repo.get("stage1_provider", ""), repo.get("stage1_model", ""),
-        max(5, min(timeout, 60)) if type(timeout) is int else 30, stage.get("allow_cli") is True,
+        enabled, repo.get("stage1_provider", ""), repo.get("stage1_model", ""),
+        max(5, min(timeout, 60)) if type(timeout) is int else STAGE1_TIMEOUT_SEC, stage.get("allow_cli") is True,
         space, mode if mode in ("relevant", "recent", "off") else "relevant",
         max(0, min(turns, 8)) if type(turns) is int else 6,
         "summary" if repo.get("delivery") == "summary" else "silent", repo.get("dedup_head_sha") is not False,
         repo.get("path", ""), (stage.get("provider", ""), stage.get("model", "")),
+        stage2_full_access=enabled and repo.get("stage2_full_access") is True,
     )
 
 
@@ -171,13 +201,19 @@ def supports_isolation(adapter):
     return type(adapter) in (*transports, claude.ClaudeBareAdapter, copilot.CopilotAcpAdapter, dsh.DshAdapter)
 
 
+def supports_stage2_full_access(adapter):
+    # AGY uses the host's native worker; unknown/plugin-defined runners do not
+    # get a grant (or private context) just because they advertise a capability.
+    return type(adapter) is agy.AgyAdapter or supports_isolation(adapter)
+
+
 def build_stage1_evidence(raw_clean, extra_secrets=()):
-    return event_analysis._prepare_evidence(raw_clean, extra_secrets, limit=STAGE1_MAX_BYTES, refill=False,
+    return event_analysis._prepare_evidence(raw_clean, extra_secrets, limit=STAGE1_EVIDENCE_PACK_LIMIT, refill=False,
                                             caps=dict(metadata=6144, comments=18432, files=12288, ci=4096))
 
 
 def resolve_stage1_routes(cfg):
-    pool = dict(aux_llm.routes(allow_cli=cfg.allow_cli))
+    pool = dict(aux_llm.routes(allow_cli=cfg.allow_cli, purpose="event_screening"))
     ordered = {}
     for provider, model in ((cfg.stage1_provider, cfg.stage1_model), cfg.global_route):
         if isinstance(provider, str) and provider in pool:
@@ -187,13 +223,24 @@ def resolve_stage1_routes(cfg):
     return [*ordered.items(), *((p, m) for p, m in pool.items() if p not in ordered)][:MAX_STAGE1_ATTEMPTS]
 
 
+def _stage1_effort(provider, model):
+    levels = {level.lower(): level for level in codex_catalog.supported_efforts(provider, model)}
+    # Do not align "low" upward to high/medium on models without a fast mode.
+    return next((levels[name] for name in ("minimal", "low") if name in levels), "")
+
+
 async def run_stage1(task, cfg, evidence, extra, cancel):
-    messages = [{"role": "system", "content": prompt_rules.STAGE1_SYSTEM + json.dumps(Stage1Result.model_json_schema())},
+    system = prompt_rules.STAGE1_SYSTEM
+    if len(system.encode()) + len(evidence.encode()) > STAGE1_MAX_BYTES:
+        # Do not give the model less evidence than before and interpret a pass as equivalent.
+        return Stage1Decision(reason_code="stage1_evidence_limit")
+    messages = [{"role": "system", "content": system},
                 {"role": "user", "content": evidence}]
     for provider, model in await asyncio.to_thread(resolve_stage1_routes, cfg):
         adapter = adapters.get_adapter(provider)
         if adapter is None or not supports_isolation(adapter) or (not cfg.allow_cli and aux_llm._is_cli(adapter, provider)):
             continue
+        effort = await asyncio.to_thread(_stage1_effort, provider, model)
         reservation = await asyncio.to_thread(
             budget_guard.reserve_api_call, "subtask", provider, model, messages,
             pipeline=f"chain:{task['message_id']}", execution=f"subtask:{task['id']}:{task['attempt']}:stage1",
@@ -201,7 +248,8 @@ async def run_stage1(task, cfg, evidence, extra, cancel):
         )
         turn = RuntimeTurn(messages=messages, model=model, workdir=task["workdir"], sandbox="read-only",
                            auxiliary=True, isolated_auxiliary=True, web_backend="off", json_mode=True,
-                           system_static=messages[0]["content"], timeout=cfg.timeout_sec, max_output_tokens=4096)
+                           effort=effort, system_static=system, timeout=cfg.timeout_sec,
+                           max_output_tokens=STAGE1_MAX_OUTPUT_TOKENS)
         text, tokens, usage = "", None, {}
         async def collect(adapter, turn, provider):
             nonlocal text, tokens, usage
@@ -278,7 +326,7 @@ def build_stage2_inputs(task, attachment, cfg, stage1, cwd, base_messages):
     facts = event_analysis._prepare_evidence(stage1.facts.model_dump(), extra, limit=4096, tag="stage1_facts")
     prompt = prompt_rules.STAGE2_TASK
     inputs = dict(_event_web=False, _two_stage_stage2=True, auxiliary=True, title="PR review", prompt=prompt,
-                  _experience_digest=exp, _event_evidence="\n".join((attachment.baseline.render(), facts, evidence)))
+                  _experience_digest=exp, _event_evidence="\n".join((facts, evidence)))
     messages = [{"role": "system", "content": "\n\n".join(filter(None, (base_messages[0]["content"], exp)))},
                 *chat, {"role": "user", "content": prompt}]
     return inputs, messages, {"delivery": cfg.delivery, "silent": cfg.delivery == "silent", "stage2_complete": True}
@@ -298,6 +346,12 @@ async def run_two_stage_event_review(task, attachment, cwd, messages, runner, on
     def stop(code):
         result = build_reject_result(Stage1Decision(reason_code=code), reference=reference, head_sha=head)
         return replace(result, text=None, error="深度评审未完成") if deep else result
+
+    def current_settings():
+        settings = storage.get_settings()
+        if cfg == load_config(reference) and meta[3].get("trusted_event_source") == settings.get("trusted_event_source"):
+            return settings
+        return None
 
     try:
         cfg = load_config(reference)
@@ -319,7 +373,7 @@ async def run_two_stage_event_review(task, attachment, cwd, messages, runner, on
             return RunnerResult(text=None, error="任务已停止")
         if not stage1.passed:
             return build_reject_result(stage1, reference=reference, head_sha=head)
-        if cfg != load_config(reference) or meta[3].get("trusted_event_source") != storage.get_settings().get("trusted_event_source"):
+        if (settings := current_settings()) is None:
             return stop("trust_changed")
         deep = True
         with storage.database() as db:
@@ -330,6 +384,26 @@ async def run_two_stage_event_review(task, attachment, cwd, messages, runner, on
         for key in ("_budget_checkpoint", "_handoff_prompt", "_followup_prompt", "_history_messages", "_dependency_digest", "_on_idle"):
             task.pop(key, None)
         await on_progress("正在进行本地深度评审…")
+        repo_dir = None
+        if cfg.stage2_full_access and cfg.repo_path and WebSearchConfig.parse(settings).full_access:
+            try:
+                repo_dir = await asyncio.to_thread(review_context.validated_repo_dir, cfg.repo_path)
+            except (OSError, ValueError, RuntimeError):
+                pass  # Keep the dedicated scratch cwd; never use a task-supplied path.
+        full_access = False
+        if cfg.stage2_full_access:
+            if (settings := current_settings()) is None:
+                return stop("trust_changed")
+            search = WebSearchConfig.parse(settings)
+            full_access = search.full_access
+            if full_access:
+                overrides.update(_stage2_permission=_Stage2Permission(search), auxiliary=False,
+                                 workdir=str(repo_dir) if repo_dir else cwd)
+        # Evidence stays in the scratch directory even when the worker starts in the repository.
+        baseline = attachment.baseline.render(full_access=full_access)
+        overrides["_event_evidence"] = baseline + "\n" + overrides["_event_evidence"]
+        if cancel_event.is_set():
+            return RunnerResult(text=None, error="任务已停止")
         result = await wait_or_cancel(runner({**task, **overrides, "main": False}, context,
                                             lambda _: asyncio.sleep(0), cancel_event), cancel_event)
         if result.error or not result.text or not result.text.strip():
@@ -339,7 +413,7 @@ async def run_two_stage_event_review(task, attachment, cwd, messages, runner, on
         usage = {k: v for k, v in (result.meta or {}).items() if type(v) is int and
                  k in ("duration_ms", "input_tokens", "output_tokens", "cached_input_tokens", "total_tokens")}
         return replace(result, text=attention.clean(secrets.redact(result.text, extra)),
-                       meta={"sandbox": "read-only", **usage, **meta})
+                       meta={"sandbox": "danger-full-access" if full_access else "read-only", **usage, **meta})
     except asyncio.CancelledError:
         if asyncio.current_task().cancelling():
             raise

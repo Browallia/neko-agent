@@ -234,6 +234,8 @@ def _search_settings(lead: LeadTurn | None, *, auxiliary=False) -> WebSearchConf
 
 
 def _worker_search_settings(task):
+    if settings := event_review_pipeline.stage2_full_access_settings(task):
+        return settings
     if task.get("_two_stage_stage2"):
         return WebSearchConfig(mode="off")
     if _event_task(task) and task.get("_event_web"):
@@ -250,15 +252,33 @@ def _event_task(task):
     return task.get("owner") == "main" and (task.get("dispatch_key") or "").startswith("event:")
 
 
+def _isolated_event_task(task):
+    return _event_task(task) and event_review_pipeline.stage2_full_access_settings(task) is None
+
+
+def _unsupported_private_review(task, adapter):
+    if not task.get("_two_stage_stage2"):
+        return False
+    if event_review_pipeline.stage2_full_access_settings(task):
+        return not event_review_pipeline.supports_stage2_full_access(adapter)
+    return not event_review_pipeline.supports_isolation(adapter)
+
+
 def _event_review_system(task, system=""):
     if _event_task(task) and task.get("task_mode") == "review":
-        return "\n\n".join(filter(None, (system, event_review_prompt.CONTRACT,
-                                          event_review_prompt.STAGE2_ADDENDUM if task.get("_two_stage_stage2") else "")))
+        addendum = ""
+        if task.get("_two_stage_stage2"):
+            addendum = (event_review_prompt.STAGE2_FULL_ACCESS_ADDENDUM
+                        if event_review_pipeline.stage2_full_access_settings(task)
+                        else event_review_prompt.STAGE2_ADDENDUM)
+        return "\n\n".join(filter(None, (system, event_review_prompt.CONTRACT, addendum)))
     return system
 
 
 def subtask_sandbox(task: dict, *, dsh=False) -> str:
     """Resolve physical permissions independently of the repository edit contract."""
+    if event_review_pipeline.stage2_full_access_settings(task):
+        return "danger-full-access"
     if _event_task(task) or task.get("_lead") or task.get("auxiliary") or task.get("local_analysis"):
         return "read-only"
     mode = str(task.get("task_mode") or "execute").strip().lower()
@@ -506,8 +526,8 @@ def _link_cancel_or_steer(
     return combined, asyncio.create_task(watch())
 
 
-async def _stream_agy_builtin(adapter, turn, settings, cancel_event):
-    plugins_available = not turn.auxiliary and bool(plugins.schemas())
+async def _stream_agy_builtin(adapter, turn, settings, cancel_event, *, event_task=False):
+    plugins_available = not event_task and not turn.auxiliary and bool(plugins.schemas())
     if turn.web_backend != "builtin" and not plugins_available:
         async with aclosing(adapter.stream(turn, cancel_event)) as events:
             async for event in events:
@@ -585,8 +605,8 @@ async def run_agy(
     if isinstance(workdir, RunnerResult):
         return workdir
     adapter = adapters.get_adapter("agy")
-    if task.get("_two_stage_stage2") and not event_review_pipeline.supports_isolation(adapter):
-        return RunnerResult(text=None, error="执行器不支持隔离评审")
+    if _unsupported_private_review(task, adapter):
+        return RunnerResult(text=None, error="执行器不支持当前私密评审模式")
     assert adapter is not None
 
     search_settings = _worker_search_settings(task)
@@ -607,6 +627,7 @@ async def run_agy(
     turns_run = 0
 
     sandbox = subtask_sandbox(task)
+    isolated_event = _isolated_event_task(task)
     model = (task.get("target_model") or "").strip() or "default"
     raw_effort = (task.get("target_effort") or "").strip()
     effort = ""
@@ -622,8 +643,8 @@ async def run_agy(
             workdir=workdir,
             effort=effort,
             sandbox=sandbox,
-            allow_native_tools=not task.get("main") and not _event_task(task),
-            auxiliary=_event_task(task), isolated_auxiliary=_event_task(task),
+            allow_native_tools=not task.get("main") and not isolated_event,
+            auxiliary=isolated_event, isolated_auxiliary=isolated_event,
             subtask_id=None if task.get("main") else task.get("id"),
             development=bool(_code_worker(task) and sandbox == "workspace-write"),
             timeout=config.SUBTASK_TIMEOUT,
@@ -641,7 +662,7 @@ async def run_agy(
         steered = False
         try:
             def stream(request, cancel):
-                return _stream_agy_builtin(adapter, request, search_settings, cancel)
+                return _stream_agy_builtin(adapter, request, search_settings, cancel, event_task=_event_task(task))
 
             async for event in subtask_provenance.stream(
                 task, adapter, turn, search_settings, round_cancel, run=stream,
@@ -814,10 +835,11 @@ async def run_codex(
     )
     direct_chat = bool(lead and lead.direct_input)
     sandbox = subtask_sandbox(task)
+    isolated_event = _isolated_event_task(task)
 
     pid = task.get("target_provider", "codex")
     adapter = adapter or adapters.get_adapter(pid)
-    if adapter is None or task.get("_two_stage_stage2") and not event_review_pipeline.supports_isolation(adapter):
+    if adapter is None or _unsupported_private_review(task, adapter):
         return RunnerResult(text=None, error="执行器已停用")
     async def metered_request(messages):
         return await asyncio.to_thread(
@@ -841,8 +863,8 @@ async def run_codex(
         effort=effort,
         isolated_checkout=bool(task.get("_isolated_checkout")),
         sandbox=sandbox,
-        allow_native_tools=not lead and not task.get("main") and not _event_task(task),
-        auxiliary=_event_task(task), isolated_auxiliary=_event_task(task),
+        allow_native_tools=not lead and not task.get("main") and not isolated_event,
+        auxiliary=isolated_event, isolated_auxiliary=isolated_event,
         subtask_id=None if task.get("main") else task.get("id"),
         development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
@@ -988,8 +1010,8 @@ async def run_claude(
         return workdir
     provider = task.get("target_provider", "claude")
     adapter = adapters.get_adapter(provider)
-    if task.get("_two_stage_stage2") and not event_review_pipeline.supports_isolation(adapter):
-        return RunnerResult(text=None, error="执行器不支持隔离评审")
+    if _unsupported_private_review(task, adapter):
+        return RunnerResult(text=None, error="执行器不支持当前私密评审模式")
     is_dsh = provider == "dsh"
     is_copilot = provider == "copilot"
     language = task.get("_ui_locale", i18n.DEFAULT_LANGUAGE)
@@ -1020,6 +1042,7 @@ async def run_claude(
         levels = await asyncio.to_thread(codex_catalog.supported_efforts, provider, model)
         effort = codex_catalog.align_effort(raw_effort, levels)
     sandbox = dsh_subtask_sandbox(task) if is_dsh else subtask_sandbox(task)
+    isolated_event = _isolated_event_task(task)
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
         system_static=_event_review_system(task, language_rule),
@@ -1027,8 +1050,8 @@ async def run_claude(
         workdir=workdir,
         effort=effort,
         sandbox=sandbox,
-        allow_native_tools=not task.get("main") and not _event_task(task),
-        auxiliary=_event_task(task), isolated_auxiliary=_event_task(task),
+        allow_native_tools=not task.get("main") and not isolated_event,
+        auxiliary=isolated_event, isolated_auxiliary=isolated_event,
         subtask_id=None if task.get("main") else task.get("id"),
         development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
@@ -1232,7 +1255,7 @@ async def run_api_model(
         adapter = OpenAICompatAdapter(compat.url, compat.headers, native_web_search=compat.native_web_search)
     else:
         adapter = adapters.get_adapter(provider)
-    if adapter is None or task.get("_two_stage_stage2") and not event_review_pipeline.supports_isolation(adapter):
+    if adapter is None or _unsupported_private_review(task, adapter):
         return RunnerResult(text=None, error=f"不支持的执行器：{provider}")
 
     started = time.monotonic()
@@ -1251,7 +1274,7 @@ async def run_api_model(
     local_capable = compat is not None or custom_tools and (
         mode == "execute" or (analysis and search_settings.full_access)
     )
-    use_local_tools = local_capable and not auxiliary and not lead and not event_task
+    use_local_tools = local_capable and not auxiliary and not lead and not _isolated_event_task(task)
     use_web_tools = search_settings.mode in ("auto", "builtin") and (not entry or custom_tools)
     use_plugin_tools = not auxiliary and not event_task and not task.get("main") and (not entry or custom_tools) and bool(plugins.schemas())
     calls_tools = bool(lead) or use_local_tools or use_web_tools or use_plugin_tools
@@ -1298,7 +1321,7 @@ async def run_api_model(
         workdir=workdir,
         json_mode=bool(task.get("json_mode")),
         auxiliary=bool(task.get("auxiliary")),
-        isolated_auxiliary=bool(task.get("_two_stage_stage2")),
+        isolated_auxiliary=bool(task.get("_two_stage_stage2")) and not event_review_pipeline.stage2_full_access_settings(task),
         stream_response=bool(runtime_registry.get(provider)),
         effort=task.get("target_effort") or "",
         provider_id=provider,
@@ -1644,7 +1667,8 @@ async def run_subtask(
     provider = task["target_provider"]
     lead: LeadTurn | None = task.get("_lead")
     if _event_task(task):
-        # No plugin grants, user worktree, persistent thread or external MCP for event workers.
+        # No Neko plugin grants or resumed user sessions. Only the private review
+        # pipeline may opt Stage 2 into a host-configured cwd and native tools.
         native = provider in ("agy", "codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)
         runner = (
             {"agy": run_agy, "claude": run_claude, "copilot": run_claude, "dsh": run_claude}.get(provider, run_codex)
@@ -1654,7 +1678,7 @@ async def run_subtask(
             await asyncio.to_thread(fs_security.protect_private_path, Path(cwd), is_dir=True)
             isolated = dict(task, workdir=cwd, native_session_id="", require_session=False)
             for key in ("_plugin_mcp", "_lead", "_isolated_checkout", "_checkout_git_dir",
-                        "_event_evidence", "_event_web", "_handoff_prompt", "_experience_digest"):
+                        "_event_evidence", "_event_web", "_handoff_prompt", "_experience_digest", "_stage2_permission"):
                 isolated.pop(key, None)
             source = await asyncio.to_thread(event_analysis._task_source, task) if task.get("id") else None
             reference = source["reference"] if source else None

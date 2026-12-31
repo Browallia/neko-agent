@@ -3,7 +3,7 @@ import type keys from "../zh/settings.ts";
 export default {
   "外部事件评审（安全与隐私）": "External event reviews (safety & privacy)",
   "{0} 个仓库已启用": "Repositories enabled: {0}",
-  "两段式评审默认关闭，只用于明确启用且来源可信的仓库。结合主聊与项目经验的复审强制只读、禁用联网工具，不会自动发布 PR 评论。复审上下文仍会发送给所选模型服务商。": "Two-stage reviews are off by default and only run for repositories you enable with a trusted source. Deep reviews can use chat and project context. They are read-only, have no web tools, and never post PR comments automatically. Context still goes to the selected model provider.",
+  "两段式评审默认关闭，只用于明确启用且来源可信的仓库。复审可参考主聊与项目经验，默认只读且禁用联网工具，不会自动发布 PR 评论。复审上下文仍会发送给所选模型服务商。": "Two-stage reviews are off by default and only run for repositories you enable with a trusted source. Deep reviews can use chat and project context. By default they are read-only with no web tools. The host does not automatically post PR comments. Review context still goes to the selected model provider.",
   "请先在「访问权限与联网」中选择可信评审来源。": "Choose a trusted review source under Access & web first.",
   "请使用宿主访问权限查看或修改评审设置。": "Use host access to view or change review settings.",
   "仓库名称无效，请填写 owner/repo 或 forge:host:owner/repo。": "Enter a valid repository as owner/repo or forge:host:owner/repo.",
@@ -17,6 +17,9 @@ export default {
   "尚未配置评审仓库。": "No repositories configured for review.",
   "评审仓库": "Repository to review",
   "启用两段式评审": "Enable two-stage reviews",
+  "第二阶段允许完整权限（Full Access）": "Allow Full Access in Stage 2",
+  "第一阶段仍严格隔离，只有通过安检才会复审。开启此项且宿主处于完整权限模式时，复审将获得与手动触发相同的完整本地权限，可读写本机文件、运行命令和联网。仅建议用于完全信任且愿意自担风险的仓库。宿主仍不会自动发布 PR 评论。": "Stage 1 stays isolated and must pass before Stage 2 runs. If enabled here and the host is in Full Access mode, Stage 2 has the same full local permissions as a manually started run, including the ability to read and write local files, run commands, and use the network. Enable only for repositories you fully trust and only if you accept the risk. The host still does not automatically post PR comments.",
+  "请先启用两段式评审，再允许第二阶段使用完整权限。": "Enable two-stage reviews before allowing Full Access in Stage 2.",
   "复审回执": "Deep review delivery",
   "静默留痕": "Keep a silent record",
   "本地私密摘要": "Local private summary",

@@ -108,6 +108,11 @@ async function setup(t, width, theme, { proxy = false, paired = false } = {}) {
       doctor.push(req.postDataJSON());
       return ok({ human, assistant_prompt: paired ? undefined : diagnosis });
     }
+    if (path.pathname === "/api/settings/event-review") {
+      return ok({ revision: "fixture", repos: [{
+        repo: "org/widget", two_stage_review: false, stage2_full_access: false, delivery: "silent", path: "", wiki_pages: [],
+      }] });
+    }
     if (path.pathname === "/api/voice/transcribe") { voice.push(req.postData()); return ok({ enabled: true, text: say }); }
     if (path.pathname === "/api/chat/send") {
       const message = req.postDataJSON();
@@ -265,6 +270,17 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"]) {
     assert.deepEqual(doctor, [{ force: false }, { force: true }]);
     await page.keyboard.press("Escape");
     await models.waitFor();
+    await models.getByText("外部事件评审（安全与隐私）", { exact: true }).click();
+    const repo = models.getByRole("group", { name: "org/widget" });
+    const permission = repo.getByRole("checkbox", { name: "第二阶段允许完整权限（Full Access）" });
+    await repo.waitFor();
+    assert.equal(await permission.count(), 0);
+    await repo.getByRole("checkbox", { name: "启用两段式评审" }).check();
+    await permission.waitFor();
+    assert.equal(await permission.isChecked(), false);
+    await check(page, ".event-review-repo");
+    await permission.scrollIntoViewIfNeeded();
+    await shot(page, `event-review-access-${suffix}`);
     await page.keyboard.press("Escape");
     if (mobile) {
       await composer.getByRole("button", { name: "语音速记" }).waitFor();

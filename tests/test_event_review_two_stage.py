@@ -3,7 +3,8 @@
 import asyncio
 import json
 import stat
-from contextlib import asynccontextmanager
+import subprocess
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -113,14 +114,20 @@ def fixture(source, monkeypatch, tmp_path):
     monkeypatch.setattr(runners.adapters, "get_adapter", lambda p: stage1_api if p == "fixture-api" else real_adapter(p))
 
     async def second(adapter, turn, settings, cancel, *, prepare=web_routing.prepare_turn, **_):
-        turn = prepare(turn, settings.mode)
-        path = Path(turn.workdir, "event-context.txt")
-        text, mode = await asyncio.to_thread(lambda: (path.read_text(), stat.S_IMODE(path.stat().st_mode)))
-        stage2.append((turn, settings, text, mode))
-        if isinstance(responses.second, BaseException):
-            raise responses.second
-        yield RuntimeEvent("delta", responses.second)
-        yield RuntimeEvent("done", None, {"finish_reason": "stop"})
+        async def record(prepared, _cancel):
+            path = Path(prepared.workdir, "event-context.txt")
+            text, mode = await asyncio.to_thread(
+                lambda: (path.read_text(), stat.S_IMODE(path.stat().st_mode)) if path.exists() else ("", None),
+            )
+            stage2.append((prepared, settings, text, mode))
+            if isinstance(responses.second, BaseException):
+                raise responses.second
+            yield RuntimeEvent("delta", responses.second)
+            yield RuntimeEvent("done", None, {"finish_reason": "stop"})
+
+        async with aclosing(web_routing.stream_with_web(adapter, turn, settings, cancel, prepare=prepare, run=record)) as stream:
+            async for ev in stream:
+                yield ev
 
     monkeypatch.setattr(runners.subtask_provenance, "stream_with_web", second)
     revision = 0
@@ -182,12 +189,15 @@ def assert_silent(task):
 @pytest.mark.parametrize("value", [None, False, "true", 1])
 def test_two_stage_disabled_by_default_preserves_isolated_review(fixture, monkeypatch, value):
     fixture.options["two_stage_review"] = value
+    fixture.options["stage2_full_access"] = True
+    assert not two.load_config(REF).stage2_full_access
     monkeypatch.setattr(closeout, "recall_experience_digest", Mock(side_effect=AssertionError("experience")))
     monkeypatch.setattr(storage, "context_messages", Mock(side_effect=AssertionError("main chat")))
     task = fixture.dispatch()
     row, audit = run(task)
     assert row["status"] == "done" and audit is None and not fixture.stage1
     assert "RAW COMMENT" in fixture.stage2[0][0].user_text
+    assert fixture.stage2[0][0].sandbox == "read-only"
 
 
 @pytest.mark.parametrize("case", ["source", "fingerprint", "sha", "missing", "research", "dispatch", "revoked-config"])
@@ -213,7 +223,7 @@ def test_two_stage_gate_fails_closed_on_untrusted_source_sha_mismatch_or_missing
     assert_silent(task)
 
 
-@pytest.mark.parametrize("raw", [None, " ", "x" * 16385, "prose " + json.dumps(PASS),
+@pytest.mark.parametrize("raw", [None, " ", "x" * 8193, "prose " + json.dumps(PASS),
     json.dumps({k: v for k, v in PASS.items() if k != "reason"}), json.dumps(dict(PASS, extra=True)),
     json.dumps(dict(PASS, injection_risk="suspected")), json.dumps(dict(PASS, blocking_issue="p0")),
     json.dumps(dict(PASS, blocking_issue="spam")), json.dumps(dict(PASS, facts=None)),
@@ -229,6 +239,8 @@ def test_stage1_parser_fails_closed_matrix(raw):
 @pytest.mark.parametrize("reject,fields", [("prompt_injection", {"injection_risk": "confirmed"}),
                                            ("obvious_p0", {"blocking_issue": "p0"})])
 def test_stage1_reject_has_zero_privacy_and_silent_settlement(fixture, monkeypatch, reject, fields):
+    fixture.options["stage2_full_access"] = True
+    chats_and_experience(fixture)
     fixture.responses.first = json.dumps(dict(PASS, verdict="reject", reason_code=reject, facts=None, **fields))
     guards = suppress_deliveries(monkeypatch)
     task = fixture.dispatch()
@@ -240,7 +252,8 @@ def test_stage1_reject_has_zero_privacy_and_silent_settlement(fixture, monkeypat
     assert turn.sandbox == "read-only" and turn.auxiliary and turn.isolated_auxiliary and not turn.allow_native_tools
     assert turn.web_backend == "off" and not turn.tools and not turn.app_mcp_context and not turn.main_session
     assert "RAW COMMENT" in turn.user_text and "RAW BODY" in turn.user_text
-    assert all(marker not in str(turn.messages) for marker in (EXTRA, "WIKI REDLINE", str(fixture.repo), "TRIAGE ASSIGNMENT"))
+    assert all(marker not in str(turn.messages) for marker in
+               (EXTRA, "WIKI REDLINE", str(fixture.repo), "TRIAGE ASSIGNMENT", "PRIVATE CHAT", "local lesson"))
     for guard in guards:
         guard.assert_not_called()
     with storage.database() as db:
@@ -251,6 +264,7 @@ def test_stage1_reject_has_zero_privacy_and_silent_settlement(fixture, monkeypat
 @pytest.mark.parametrize("case,code", [("no_route", "stage1_no_route"), ("timeout", "stage1_timeout"),
     ("runtime", "stage1_runtime_error"), ("budget", "budget_exceeded"), ("claim_budget", "budget_exceeded")])
 def test_stage1_timeout_error_no_route_and_budget_fail_closed(fixture, monkeypatch, case, code):
+    fixture.options["stage2_full_access"] = True
     if case == "no_route":
         monkeypatch.setattr(aux_llm, "routes", lambda **_: [])
     if case in ("timeout", "runtime"):
@@ -308,8 +322,12 @@ def test_stage2_strips_comments_and_isolates_context_and_experience(fixture, pro
 
 
 @pytest.mark.parametrize("provider", ["codex", "ollama", "claude"])
-def test_stage2_locks_readonly_no_web_and_local_only_publish(fixture, monkeypatch, provider):
+@pytest.mark.parametrize("opt_in,host_mode", [(None, "full_access"), (True, "standard"), ("true", "full_access")])
+def test_stage2_locks_readonly_no_web_and_local_only_publish(fixture, monkeypatch, provider, opt_in, host_mode):
     fixture.route.provider = provider
+    if opt_in is not None:
+        fixture.options["stage2_full_access"] = opt_in
+    storage.set_settings({"execution_permission_mode": host_mode})
     if provider == "claude":
         monkeypatch.setattr(config, "CLAUDE_BIN", "claude-test")
         monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test")
@@ -324,6 +342,90 @@ def test_stage2_locks_readonly_no_web_and_local_only_publish(fixture, monkeypatc
     assert "local private display only" in turn.system_prompt
     for guard in guards:
         guard.assert_not_called()
+
+
+@pytest.mark.parametrize("provider", ["agy", "codex", "claude", "ollama"])
+def test_stage2_full_access_uses_bound_repo_and_remains_private(fixture, monkeypatch, provider):
+    subprocess.run(["git", "init", "--quiet", str(fixture.repo)], check=True)
+    fixture.options["stage2_full_access"] = True
+    fixture.route.provider = provider
+    storage.set_settings({"web_search_mode": "off"})
+    monkeypatch.setattr(config, "CLAUDE_BIN", "claude-test")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test")
+    chats_and_experience(fixture)
+    guards = suppress_deliveries(monkeypatch)
+    task = fixture.dispatch()
+    row, audit = run(task)
+    assert row["status"] == "done" and audit["verdict"] == "pass" and audit["stage2_complete"]
+    assert audit["publish_policy"] == "local_only"
+    assert json.loads(row["runner_meta"])["sandbox"] == "danger-full-access"
+    (precheck,) = fixture.stage1
+    assert precheck.workdir != str(fixture.repo) and precheck.sandbox == "read-only"
+    assert precheck.auxiliary and precheck.isolated_auxiliary and not precheck.allow_native_tools and precheck.web_backend == "off"
+    (turn, settings, _, _), = fixture.stage2
+    assert turn.workdir == str(fixture.repo) and settings.full_access
+    assert turn.sandbox == "danger-full-access" and not turn.auxiliary and not turn.isolated_auxiliary
+    if provider != "ollama":
+        assert turn.allow_native_tools
+    assert not turn.app_mcp_context and not turn.session_id and not turn.main_session
+    assert two.prompt_rules.STAGE2_FULL_ACCESS_ADDENDUM in turn.system_prompt
+    payload = str(turn.messages)
+    assert all(marker in payload for marker in ("<stage1_facts", "<trusted_review_baseline", "new parser", "PRIVATE CHAT", "local lesson"))
+    assert "RAW COMMENT" not in payload and not (fixture.repo / "event-context.txt").exists()
+    assert_silent(task)
+    for guard in guards:
+        guard.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["", "relative/path", "non_git", "protected"])
+def test_stage2_full_access_falls_back_to_scratch(fixture, path):
+    fixture.options.update(stage2_full_access=True,
+                           path=str(fixture.repo) if path == "non_git" else str(config.ROOT) if path == "protected" else path)
+    row, audit = run(fixture.dispatch())
+    assert row["status"] == "done" and audit["publish_policy"] == "local_only"
+    (turn, settings, evidence, mode), = fixture.stage2
+    assert Path(turn.workdir).name.startswith("event-worker-") and not Path(turn.workdir).exists()
+    assert turn.allow_native_tools and turn.sandbox == "danger-full-access"
+    assert settings.mode == "auto" and turn.web_backend != "off"
+    assert "new parser" in evidence and mode == 0o400
+
+
+def test_serialized_stage2_permission_cannot_bypass_isolation():
+    task = dict(owner="main", task_mode="review", dispatch_key="event:1:triage",
+                _two_stage_stage2=True, _stage2_permission={"search": {"execution_permission_mode": "full_access"}})
+    assert runners.subtask_sandbox(task) == "read-only"
+    assert runners._worker_search_settings(task).mode == "off"
+    assert runners._unsupported_private_review(task, agy.AgyAdapter())
+
+
+def test_stage2_full_access_never_grants_unknown_adapter(fixture, monkeypatch):
+    fixture.options["stage2_full_access"] = True
+    fixture.route.provider = "fixture-unknown"
+    adapter = SimpleNamespace(stream=Mock(side_effect=AssertionError("unexpected private context")))
+    get_adapter = runners.adapters.get_adapter
+    monkeypatch.setattr(runners.adapters, "get_adapter", lambda p: adapter if p == "fixture-unknown" else get_adapter(p))
+    row, audit = run(fixture.dispatch())
+    assert row["status"] == "failed" and audit["reason_code"] == "stage2_runtime_error"
+    assert audit["publish_policy"] == "local_only" and fixture.stage1 and not fixture.stage2
+    adapter.stream.assert_not_called()
+
+
+def test_stage2_rechecks_host_mode_before_granting_full_access(fixture, monkeypatch):
+    subprocess.run(["git", "init", "--quiet", str(fixture.repo)], check=True)
+    fixture.options["stage2_full_access"] = True
+    validate = two.review_context.validated_repo_dir
+
+    def downgrade(path):
+        repo = validate(path)
+        storage.set_settings({"execution_permission_mode": "standard"})
+        return repo
+
+    monkeypatch.setattr(two.review_context, "validated_repo_dir", downgrade)
+    row, audit = run(fixture.dispatch())
+    assert row["status"] == "done" and audit["stage2_complete"]
+    (turn, settings, _, _), = fixture.stage2
+    assert turn.workdir != str(fixture.repo) and turn.sandbox == "read-only"
+    assert turn.isolated_auxiliary and not turn.allow_native_tools and settings.mode == "off"
 
 
 @pytest.mark.parametrize("delivery,failure", [("silent", False), ("summary", False), ("summary", True)])
@@ -363,11 +465,59 @@ def test_stage1_section_and_wrapped_byte_budgets():
     raw = {key: "<多>" * 30000 for key in ("metadata", "comments", "files", "ci", "diff")}
     raw["metadata"] = EXTRA + raw["metadata"]
     wrapped = two.build_stage1_evidence(raw, (EXTRA,))
-    assert len(wrapped.encode()) <= two.STAGE1_MAX_BYTES and EXTRA not in wrapped
+    assert len(wrapped.encode()) <= two.STAGE1_EVIDENCE_PACK_LIMIT and EXTRA not in wrapped
     data = json.loads(wrapped.splitlines()[1])
     assert data["host_truncated"] and len(data["diff"]) > 1000
     for key, cap in {"metadata": 6144, "comments": 18432, "files": 12288, "ci": 4096}.items():
         assert len(aux_llm.external_data("x", data[key]).splitlines()[1].encode()) <= cap
+
+
+def test_stage1_rejects_evidence_over_fast_budget_without_launching(fixture):
+    fixture.data.update(comments=["c" * 16000], diff="+" * 20000)
+    fixture.options["stage2_full_access"] = True
+    row, audit = run(fixture.dispatch())
+    assert row["status"] == "done" and audit["fail_closed"]
+    assert audit["reason_code"] == "stage1_evidence_limit"
+    assert not fixture.stage1 and not fixture.stage2
+
+
+def test_stage1_uses_fast_parameters_with_supported_effort(fixture, monkeypatch):
+    monkeypatch.setattr(two.codex_catalog, "supported_efforts", lambda *a: ("high", "low", "minimal"))
+    assert run(fixture.dispatch())[1]["stage2_complete"]
+    (turn,) = fixture.stage1
+    assert turn.effort == "minimal"
+    assert turn.max_output_tokens == 768 and turn.timeout_seconds == 20
+    assert len(turn.system_prompt.encode()) < 1024
+    monkeypatch.setattr(two.codex_catalog, "supported_efforts", lambda *a: ("medium", "high"))
+    assert two._stage1_effort("fixture-api", "fast") == ""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["ollama", "openai-compat"])
+async def test_stage1_http_adapters_send_output_cap(monkeypatch, tmp_path, provider):
+    local = provider == "ollama"
+    adapter = (openai_compat.OllamaAdapter("http://127.0.0.1:11434") if local else
+               openai_compat.OpenAICompatAdapter("https://example.org/chat/completions"))
+    requests = []
+
+    def upstream(request):
+        requests.append(json.loads(request.content))
+        message = {"content": json.dumps(PASS)}
+        data = {"message": message, "done": True} if local else {"choices": [{"message": message, "finish_reason": "stop"}]}
+        return httpx.Response(200, json=data)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(openai_compat.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(upstream), **kw))
+    turn = RuntimeTurn(messages=[{"role": "user", "content": "fixture"}], model="fast", workdir=str(tmp_path),
+                       auxiliary=True, isolated_auxiliary=True, json_mode=True, web_backend="off",
+                       effort="" if local else "low", max_output_tokens=768, stream_response=False)
+    assert "done" in [ev.kind async for ev in adapter.stream(turn)]
+    (payload,) = requests
+    if local:
+        assert payload["options"]["num_predict"] == 768
+    else:
+        assert payload["max_tokens"] == 768 and payload["reasoning_effort"] == "low"
+    assert not {"tools", "tool_choice", "web_search_options"} & payload.keys()
 
 
 def test_stage2_chat_turn_and_total_budget(fixture):
@@ -387,7 +537,7 @@ def test_stage2_chat_turn_and_total_budget(fixture):
 
 
 def test_stage1_route_order_and_config_clamps(fixture, monkeypatch):
-    monkeypatch.setattr(aux_llm, "routes", lambda *, allow_cli: [("fallback", "first"), ("repo", "default"), ("global", "default")])
+    monkeypatch.setattr(aux_llm, "routes", lambda **_: [("fallback", "first"), ("repo", "default"), ("global", "default")])
     fixture.settings["stage1"].update(provider="global", model="global-fast", timeout_sec=1, allow_cli="true")
     fixture.options.update(stage1_provider="repo", stage1_model="repo-fast", context_space="../bad")
     cfg = two.load_config(REF)
@@ -427,8 +577,10 @@ def test_stage1_rejects_cli_tool_steps_even_after_valid_json(fixture, kind):
         assert_silent(task)
 
 
-@pytest.mark.parametrize("stage", [1, 2])
-def test_agy_is_rejected_before_launch_in_both_stages(fixture, monkeypatch, stage):
+@pytest.mark.parametrize("stage,opt_in,host_mode", [(1, True, "full_access"), (2, False, "full_access"), (2, True, "standard")])
+def test_agy_is_rejected_when_stage_requires_isolation(fixture, monkeypatch, stage, opt_in, host_mode):
+    fixture.options["stage2_full_access"] = opt_in
+    storage.set_settings({"execution_permission_mode": host_mode})
     adapter = agy.AgyAdapter()
     assert not two.supports_isolation(adapter) and not two.supports_isolation(object())
     monkeypatch.setattr(adapter, "stream", Mock(side_effect=AssertionError("AGY launched")))
@@ -436,7 +588,7 @@ def test_agy_is_rejected_before_launch_in_both_stages(fixture, monkeypatch, stag
     monkeypatch.setattr(runners.adapters, "get_adapter", lambda p: adapter if p == "agy" else get_adapter(p))
     if stage == 1:
         fixture.settings["stage1"]["allow_cli"] = True
-        monkeypatch.setattr(aux_llm, "routes", lambda *, allow_cli: [("agy", "default")] if allow_cli else [])
+        monkeypatch.setattr(aux_llm, "routes", lambda *, allow_cli, **_: [("agy", "default")] if allow_cli else [])
     else:
         fixture.route.provider = "agy"
     task = fixture.dispatch()

@@ -1,4 +1,4 @@
-"""Bounded host-only review context. Never give the worker a Git or Wiki reader."""
+"""Bounded host-only review context and repository path validation."""
 
 import asyncio
 import logging
@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 
-from backend.core import config, event_review, storage
+from backend.core import config, event_review, fs_security, storage
 from backend.plugins import secrets
 from backend.runtime import aux_llm
 from backend.safety.secret_detector import SECRET
@@ -37,9 +37,11 @@ class Baseline:
     base_match: str = "unknown"
     local_data: bool = False
 
-    def render(self):
+    def render(self, *, full_access=False):
+        coverage = ("Local tools do not prove the checkout matches the pinned PR snapshot. "
+                    if full_access else "No full local code, companion repositories or test execution. ")
         return (f"Host review coverage: context_mode={self.context_mode}; base_match={self.base_match}. "
-                "No full local code, companion repositories or test execution. "
+                f"{coverage}"
                 "Governance documents are allowlisted and subject to size and safety limits.\n" + self.text)
 
 
@@ -111,6 +113,21 @@ def _git_directory(path):
         if entry.is_symlink() or entry.exists():
             raise ValueError("external Git metadata")
     return git_dir
+
+
+def validated_repo_dir(path):
+    """Check the host-configured cwd without executing Git or following config includes."""
+    if not isinstance(path, str) or not path.isprintable():
+        raise ValueError("invalid Git path")
+    repo = _safe_directory(Path(path).expanduser())
+    git_dir = _git_directory(repo)
+    if not ((git_dir / "objects").is_dir() and (git_dir / "refs").is_dir() and (git_dir / "HEAD").is_file()):
+        raise ValueError("not a supported Git repository")
+    with fs_security.open_confined_regular(git_dir, Path("HEAD")) as source:
+        ref = source.read(1025).strip()
+    if len(ref) > 1024 or not re.fullmatch(rb"(?:ref: refs/[!-~]+|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref):
+        raise ValueError("invalid Git HEAD")
+    return repo
 
 
 def _safe_text(raw, extra):

@@ -357,22 +357,27 @@ baseline_files = ["AGENTS.md", "CONTRIBUTING.md", ".neko/review-checklist.md"]
 [event_review.stage1]
 provider = ""  # 留空使用可用的辅助模型；可显式选 provider 和 model
 model = ""
-timeout_sec = 30  # 5–60 秒
-allow_cli = false  # 默认只用 HTTP；CLI 必须支持隔离（两关均不允许 AGY）
+timeout_sec = 20  # 5–60 秒
+allow_cli = false  # 第一关默认只用 HTTP；CLI 必须支持隔离，始终不允许 AGY
 
 [event_review.repos."github:github.com:org/repo"]
 two_stage_review = true
+stage2_full_access = false  # 默认关闭；仅在两段式评审与宿主 Full Access 同时开启时生效
 stage1_provider = ""  # 可覆盖全局预审路由
 stage1_model = ""
 context_space = ""   # 非空时，只读取该空间下的 Topic 对话
 context_filter = "relevant"  # relevant、recent 或 off；recent 无空间时会读取近期主聊
 max_chat_turns = 6    # 0–8；0 表示不读主聊
-path = "/path/to/trusted/repo"  # 可选；未配置安全路径则不召回项目经验
+path = "/path/to/trusted/repo"  # 可选；用于项目经验召回，也可作为 Full Access 复审的工作目录
 delivery = "silent"  # summary 仅向本地主聊发一条不含正文的完成回执
 dedup_head_sha = true  # 同 PR 同 head 已有结论时自动跳过；手动重试可重审
 ```
 
-第一关只发送脱敏的 PR 证据，拒绝或异常仅在任务抽屉留痕。第二关不传原始 PR 描述和评论，仅在内存中组装经裁剪的主聊和同仓开发经验。**这些素材会发送给配置的第二关模型服务商**；不适合发送的项目请设 `context_filter = "off"` 并省略 `path`，或使用可信的本地模型。第二关禁用联网检索、原生工具和插件工具；不会发 PR 评论、触发插件通知、创建决策卡或写入 Wiki。
+第一关只发送脱敏的 PR 证据，拒绝或异常仅在任务抽屉留痕。第二关不传原始 PR 描述和评论，仅在内存中组装经裁剪的主聊和同仓开发经验。**这些素材会发送给配置的第二关模型服务商**；不适合发送的项目请设 `context_filter = "off"` 并省略 `path`，或使用可信的本地模型。默认第二关只读隔离，禁用联网检索、原生工具和插件工具，且执行器必须支持隔离（例如不允许 AGY）。
+
+第一关默认优先使用快速辅助模型和 HTTP 路由，不沿用主聊的模型偏好；执行器支持时选用 `minimal` / `low`。第一关总提示与打包后的证据超过 32 KiB 时停止自动评审，不会进一步截断后放行；可以改为手动评审。
+
+宿主可为完全信任的仓库显式开启 `stage2_full_access = true`。只有第一关通过且宿主当前处于 Full Access 模式时，第二关才会以普通手动任务的完整权限运行，允许使用宿主支持的原生执行器与工具（包括 AGY），不会向插件发放工具权限。工作目录使用校验通过的本机 Git 仓库路径；路径未填写或无效时使用临时目录，**不会**因此限制完整权限。第一关仍严格隔离，PR diff 仍是未受信的待审证据，经过安检并不代表其内容可以安全执行。第二关的提示要求只读核查，但完整权限不是只读沙箱：执行器可以访问其他本机文件、写入或联网。只在接受这些风险时启用。宿主始终将结果保留在本地，不自动发布 PR 评论、触发插件通知、创建决策卡或写入 Wiki；这不等于在系统层阻断完整权限执行器的网络和写入能力。
 
 ## 常见更新问题排查
 

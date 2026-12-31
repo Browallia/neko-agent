@@ -18,7 +18,7 @@ from backend.core import config, event_review, file_lock, fs_security
 from backend.ops.server_runtime import private_config
 
 router = APIRouter(prefix="/api/settings/event-review")
-_FIELDS = ("two_stage_review", "delivery", "path", "wiki_pages")
+_FIELDS = ("two_stage_review", "stage2_full_access", "delivery", "path", "wiki_pages")
 _HOST_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 _MAX_CONFIG = 1024 * 1024
 
@@ -27,6 +27,7 @@ class Repository(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     repo: str = Field(min_length=1, max_length=512)
     two_stage_review: bool = False
+    stage2_full_access: bool = False
     delivery: Literal["silent", "summary"] = "silent"
     path: str = Field(default="", max_length=4096)
     wiki_pages: list[str] = Field(default_factory=list, max_length=24)
@@ -61,20 +62,11 @@ def _validate(repos):
         if identity in seen:
             raise HTTPException(400, "event_review_duplicate")
         seen.add(identity)
+        if row.stage2_full_access and not row.two_stage_review:
+            raise HTTPException(400, "event_review_full_access_requires_two_stage")
         if row.path:
             try:
-                if not row.path.isprintable():
-                    raise ValueError("control character")
-                git_dir = event_review_context._git_directory(row.path)
-                # Git recognizes a repository by its HEAD, object and ref stores.
-                # Check without launching Git or following config includes.
-                head = git_dir / "HEAD"
-                if not (head.is_file() and (git_dir / "objects").is_dir() and (git_dir / "refs").is_dir()):
-                    raise ValueError("not a supported Git repository")
-                with fs_security.open_confined_regular(git_dir, Path("HEAD")) as source:
-                    ref = source.read(1025).strip()
-                if len(ref) > 1024 or not re.fullmatch(rb"(?:ref: refs/[!-~]+|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref):
-                    raise ValueError("invalid Git HEAD")
+                event_review_context.validated_repo_dir(row.path)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise HTTPException(400, {"code": "event_review_path", "message":
                     "Path must point to a supported Git repository outside protected directories."}) from exc

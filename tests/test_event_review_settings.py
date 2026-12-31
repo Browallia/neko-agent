@@ -49,7 +49,8 @@ def test_defaults_roundtrip_add_edit_delete(host, tmp_path):
                           {"repo": "gitlab:Git.Example.org:8443:org/group/widget", "path": str(other)}])
     assert response.status_code == 200, response.text
     stored = response.json()
-    assert stored["repos"][0] == dict(repo="org/widget", two_stage_review=False, delivery="silent", path=str(repo), wiki_pages=[])
+    assert stored["repos"][0] == dict(repo="org/widget", two_stage_review=False, stage2_full_access=False,
+                                     delivery="silent", path=str(repo), wiki_pages=[])
     assert stored["repos"][1]["repo"] == "gitlab:git.example.org:8443:org/group/widget"
     assert client.get(URL, headers=OWNER).json() == stored
     response = put(host, [dict(repo="org/widget", two_stage_review=True, delivery="summary", wiki_pages=["eng/red-lines"])])
@@ -64,6 +65,9 @@ def test_defaults_roundtrip_add_edit_delete(host, tmp_path):
 @pytest.mark.parametrize("row,status", [
     ({"repo": "org/widget", "delivery": "public"}, 422),
     ({"repo": "org/widget", "two_stage_review": "true"}, 422),
+    ({"repo": "org/widget", "two_stage_review": True, "stage2_full_access": "true"}, 422),
+    ({"repo": "org/widget", "two_stage_review": True, "stage2_full_access": 1}, 422),
+    ({"repo": "org/widget", "two_stage_review": False, "stage2_full_access": True}, 400),
     ({"repo": ""}, 422), ({"repo": "org/widget\n"}, 400), ({"repo": "../widget"}, 400),
     ({"repo": "https://example.org/org/widget"}, 400), ({"repo": "gitlab:.invalid:org/widget"}, 400),
     ({"repo": "github:example.org:99999:org/widget"}, 400),
@@ -79,6 +83,18 @@ def test_rejects_malformed_bindings_without_writing(host, row, status):
 def test_duplicate_keys_rejected(host):
     response = put(host, [{"repo": "Org/Widget"}, {"repo": "org/widget"}])
     assert response.status_code == 400 and response.json()["detail"] == "event_review_duplicate"
+
+
+def test_full_access_setting_roundtrips_and_can_be_removed(host):
+    client, config_file = host
+    row = dict(repo="org/widget", two_stage_review=True, stage2_full_access=True)
+    saved = put(host, [row])
+    assert saved.status_code == 200 and saved.json()["repos"][0]["stage2_full_access"] is True
+    assert tomllib.loads(config_file.read_text())["event_review"]["repos"]["org/widget"]["stage2_full_access"] is True
+    assert client.get(URL, headers=OWNER).json() == saved.json()
+    disabled = put(host, [{**row, "stage2_full_access": False}])
+    assert disabled.status_code == 200 and disabled.json()["repos"][0]["stage2_full_access"] is False
+    assert "stage2_full_access" not in tomllib.loads(config_file.read_text())["event_review"]["repos"]["org/widget"]
 
 
 @pytest.mark.parametrize("kind", ["host", "ssh", "gnupg", "aws", "configuration", "etc", "non_git", "relative", "symlink"])
@@ -150,7 +166,8 @@ def test_read_and_write_require_host_authority(host):
     revision = client.get(URL, headers=OWNER).json()["revision"]
     for headers, status in (({}, 401), ({"Authorization": "Bearer paired"}, 403)):
         assert client.get(URL, headers=headers).status_code == status
-        assert put(host, [{"repo": "org/widget"}], revision=revision, headers=headers).status_code == status
+        assert put(host, [dict(repo="org/widget", two_stage_review=True, stage2_full_access=True)],
+                   revision=revision, headers=headers).status_code == status
     assert not config_file.exists()
 
 

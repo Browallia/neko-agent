@@ -17,6 +17,15 @@ def test_cli_requires_opt_in():
     assert aux_llm.routes(**args, allow_cli=True) == [("codex", "m"), ("dsh", "m"), ("ollama", "local")]
 
 
+def test_event_screening_prefers_fast_http_route_over_main_model(monkeypatch):
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "fast")
+    monkeypatch.setattr(preferences, "read", lambda: pytest.fail("screening read main model preference"))
+    assert aux_llm.routes(
+        available={"codex": ["cli"], "ollama": ["strong", "fast"]},
+        settings={"ollama_model": "strong"}, allow_cli=True, purpose="event_screening",
+    ) == [("ollama", "fast"), ("codex", "cli")]
+
+
 def test_profile_needs_both_permissions(monkeypatch):
     from backend.plugins.sdk import (
         ModelDescriptor,
