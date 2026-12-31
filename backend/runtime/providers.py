@@ -372,11 +372,14 @@ def _start_copilot_probe(key: tuple, *, force: bool = False) -> _CopilotProbe:
 
 
 def _mark_copilot_uninstalled() -> None:
-    global _copilot_last_check, _copilot_probe_until
+    global _copilot_probe, _copilot_last_check, _copilot_probe_until
     with _copilot_probe_lock:
         last = _copilot_last_check
         _copilot_last_check = None
         _copilot_probe_until = 0.0
+        probe, _copilot_probe = _copilot_probe, None
+    if probe is not None:
+        probe.cancel()
     if last and last[1] == "ready":
         events.publish("providers")
 

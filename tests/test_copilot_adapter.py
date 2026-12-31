@@ -2452,6 +2452,64 @@ def test_uninstalled_copilot_revokes_readiness_and_notifies_once(tmp_path, monke
     asyncio.run(scenario())
 
 
+def test_uninstall_cancels_in_flight_probe_before_reinstall(tmp_path, monkeypatch):
+    binary = tmp_path / "copilot.exe"
+    binary.touch()
+    _set_launcher_fixture_modes(binary)
+    monkeypatch.setenv("COPILOT_BIN", str(binary))
+    started, release = asyncio.Event(), asyncio.Event()
+    calls, published = [], []
+
+    async def health(**kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            started.set()
+            with pytest.raises(asyncio.CancelledError):
+                await release.wait()
+            # Simulate a late success despite cancellation, after a same-path reinstall.
+            await release.wait()
+        elif len(calls) == 3:
+            return RuntimeHealth(False, "not_logged_in")
+        return RuntimeHealth(True, "ready")
+
+    monkeypatch.setattr(copilot_mod, "probe_isolated_health", health)
+
+    async def scenario():
+        async with asyncio.timeout(5), _panel_client(monkeypatch) as client:
+            try:
+                assert (await providers.probe_copilot_async())["status"] == "ready"
+                assert (await providers.probe_copilot_async(force=True, budget_sec=0))["probing"]
+                await started.wait()
+                old = providers._copilot_probe
+
+                def publish(kind):
+                    assert not providers._copilot_probe_lock.locked()
+                    assert providers._copilot_probe is None and old.future.cancelled()
+                    published.append(kind)
+
+                monkeypatch.setattr(events, "publish", publish)
+                binary.unlink()
+                assert not providers.copilot_ready()
+                assert providers._copilot_last_check is None
+                assert published == ["providers"]
+
+                binary.touch()
+                _set_launcher_fixture_modes(binary)
+                result = await client.get("/api/providers/auth?refresh=1")
+                assert result.json()["copilot"]["status"] == "logged_out"
+                assert providers._copilot_probe is not old
+                release.set()
+                await old.task
+                assert providers._copilot_last_check[1] == "logged_out"
+                assert not providers.copilot_ready()
+                assert published == ["providers"]
+            finally:
+                release.set()
+                await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("race", ["config_option_update", "attestation_expired"])
 def test_slow_refresh_notifies_logout_despite_intervening_change(tmp_path, monkeypatch, race):
     record = _fake(tmp_path, monkeypatch, "live_catalog")
