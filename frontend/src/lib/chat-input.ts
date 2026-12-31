@@ -70,6 +70,7 @@ export async function postChat(
     if (reference) {
       form.append("reply_to", String(reference.reply_to));
       form.append("quoted_role", reference.quoted_role);
+      if (reference.is_excerpt) form.append("quoted_text", reference.quoted_text);
     }
   }
   const response = await api(attachments.length ? "chat/upload" : "chat/send", {
@@ -80,6 +81,7 @@ export async function postChat(
       provider: selected,
       reply_to: reference?.reply_to,
       quoted_role: reference?.quoted_role,
+      quoted_text: reference?.is_excerpt ? reference.quoted_text : undefined,
       decision_reply: decisionReply,
       mentions: pointers,
     }),

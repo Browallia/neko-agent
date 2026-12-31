@@ -11,6 +11,7 @@ export type Quote = {
   reply_to: number;
   quoted_role: "user" | "assistant";
   quoted_text: string;
+  is_excerpt?: boolean;
 };
 export type ToolTrace = {
   id?: string;

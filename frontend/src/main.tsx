@@ -3677,7 +3677,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           <div className="mine" data-neko-part="bubble-user">
                             <MentionLabels items={t.mentions} onOpen={openSearchItem} />
                             <QuoteBlock value={t} />
-                            <ChatMarkdown text={t.content} user />
+                            <ChatMarkdown text={t.content} user quoteTurn={t.id} />
                             <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                             {t.steer_status === "queued" && (
                               <small className="chat-queue-label">{tr("排队中")}</small>
@@ -3699,7 +3699,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {isInlineOnlySubtask ? (
                             <>
                               <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} json={json} />
-                              {inlineReply && <ChatMarkdown text={inlineReply} reportPath={inlineReport} />}
+                              {inlineReply && <ChatMarkdown text={inlineReply} reportPath={inlineReport} quoteTurn={t.reply?.trim() ? t.id : undefined} />}
                             </>
                           ) : (
                             <>
@@ -3709,7 +3709,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                 </CatThinking>
                               ) : reply ? (
-                                <ChatMarkdown text={reply} reportPath={t.report_path || t.subtask_report_path} />
+                                <ChatMarkdown text={reply} reportPath={t.report_path || t.subtask_report_path} quoteTurn={t.id} />
                               ) : t.decision || t.reply_media?.length ? null : (
                                 tr("回复已中断")
                               )}
@@ -4081,7 +4081,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               api={api} mentions={mentions} onMentions={setMentions}
               voiceConfigured={stats?.settings?.stt_configured === true} onVoiceConnection={() => setDevicesOpen(true)}
               voiceDraftBusy={voiceDraftBusy} permissions={composerPermissions}
-              quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
+              selectionFeed={mobile ? undefined : feed} quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
               files={files} draft={draft}
               followupDraft={followupDraft ? {
                 apply: () => fillFollowup(followupDraft, true), dismiss: () => setFollowupDraft(undefined),

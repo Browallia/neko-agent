@@ -109,6 +109,8 @@ export default {
   "话题": "Topic",
   "正在读取话题…": "Loading topics…",
   "引用": "Quote",
+  "已选片段": "Selected text",
+  "取消选择": "Clear selection",
   "引用原文": "Quoted message",
   "已写入 Wiki": "Wiki updated",
   "写入 Wiki": "Update Wiki",

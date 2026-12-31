@@ -1,5 +1,6 @@
 import { tr } from "../i18n/index.ts";
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { SelectionQuoteBar } from "./selection-quote-bar";
 import { ChatInput, SendButton } from "./chat-entry";
 import { ArrowUpRight, AtSign, CircleAlert, Mic, Paperclip, Puzzle, ShieldCheck, X } from "lucide-react";
 import { clipboardImages } from "../lib/chat-input";
@@ -24,6 +25,7 @@ type Props = {
   voiceDraftBusy?: RefObject<boolean>;
   onVoiceConnection: () => void;
   quote?: Quote;
+  selectionFeed?: RefObject<HTMLElement | null>;
   quotePreview: ReactNode;
   files: File[];
   draft: string;
@@ -45,7 +47,7 @@ type Props = {
 };
 
 export function ChatComposer({
-  api, mentions, onMentions, permissions, voiceConfigured, voiceDraftBusy, onVoiceConnection, quote, quotePreview, files, draft, disabled, input, failedChat,
+  api, mentions, onMentions, permissions, voiceConfigured, voiceDraftBusy, onVoiceConnection, quote, quotePreview, selectionFeed, files, draft, disabled, input, failedChat,
   onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
   followupDraft, pluginDraft, pluginTextTooLong, onPluginChoice, onClearPluginQuote, onReturnWorkbench,
 }: Props) {
@@ -121,6 +123,7 @@ export function ChatComposer({
           <button type="button" className="workbench-quote-close" aria-label={tr("保留原草稿")} onClick={followupDraft.dismiss}><X aria-hidden="true" /></button>
         </div>
       </div>}
+      <SelectionQuoteBar feed={selectionFeed} input={input} onQuote={onQuote} />
       {quote && (
         <div className="quote-preview">
           {quotePreview}

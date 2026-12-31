@@ -95,6 +95,7 @@ from backend.core import (
     storage,
     telemetry,
 )
+from backend.core.reply_limits import QUOTE_EXCERPT_MAX_CHARS
 from backend.core.storage import (
     MEM,
     TURN_SQL,
@@ -642,6 +643,10 @@ async def validation_error(request: Request, exc: RequestValidationError):
         err["loc"][:2] == ("body", "mentions") for err in exc.errors()
     ):
         return JSONResponse({"detail": "引用格式无效，每条消息最多引用 5 项资料"}, status_code=422)
+    if request.url.path.rstrip("/") in {"/api/chat/send", "/api/chat/upload", "/api/chat"} and any(
+        err["loc"][:2] == ("body", "quoted_text") for err in exc.errors()
+    ):
+        return JSONResponse({"detail": "无法读取引用，请重新选择"}, status_code=422)
     return await request_validation_exception_handler(request, exc)
 
 
@@ -785,6 +790,7 @@ class Chat(BaseModel):
     provider: Provider = "auto"
     reply_to: int | None = Field(None, gt=0, le=2**63 - 1)
     quoted_role: QuotedRole = "user"
+    quoted_text: str | None = None
     text: str = Field(min_length=1, max_length=1800)
     decision_reply: DecisionReply | None = None
     mentions: MentionInputs = Field(default_factory=list)
@@ -895,7 +901,7 @@ def memory(domain: str):
         return {"domain": domain, "memory": read_memory(key)}
 
 
-def read_quote(reply_to, role):
+def read_quote(reply_to, role, excerpt: str | None = None):
     with database() as db:
         row = db.execute(
             "SELECT content, reply FROM messages WHERE id=? AND morning_briefing IS NULL",
@@ -906,6 +912,16 @@ def read_quote(reply_to, role):
     text = row["reply"] if role == "assistant" else row["content"] or "［附件］"
     if not text or not text.strip():
         raise HTTPException(400, "无法引用空消息")
+    if excerpt is not None:
+        # The source identifies the message; the excerpt is client-provided text.
+        if "\x00" in excerpt:
+            raise HTTPException(400, "引用中含有无法使用的字符，请重新选择")
+        excerpt = re.sub(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f\u200b\u2060\ufeff]", "", excerpt)
+        excerpt = excerpt.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ").strip()
+        if excerpt:
+            cleaned = SECRET.sub("[已脱敏]", excerpt)
+            limit = QUOTE_EXCERPT_MAX_CHARS
+            return cleaned if len(cleaned) <= limit else cleaned[:limit - 1] + "…"
     return SECRET.sub("[已脱敏]", text)
 
 
@@ -948,8 +964,9 @@ def offline(provider):
 
 
 def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=None,
-         decision_result=None, client_id=None, mentions_json=None):
-    quoted_text = read_quote(reply_to, quoted_role) if reply_to else None
+         decision_result=None, client_id=None, mentions_json=None, quoted_text=None):
+    if reply_to and quoted_text is None:
+        quoted_text = read_quote(reply_to, quoted_role)
     routing_text = " ".join([text, *(name for name, _, _ in attachments)]) if attachments else text
     if not offline(provider):
         cloud = provider == "deepseek" or (
@@ -1860,6 +1877,7 @@ def send(body: Chat, request: Request):
         body.quoted_role,
         decision_reply=body.decision_reply,
         mention_inputs=body.mentions,
+        quote_excerpt=body.quoted_text,
     )
 
 
@@ -1882,6 +1900,7 @@ def upload(
     provider: Annotated[Provider, Form()] = "auto",
     reply_to: int | None = Form(None, gt=0, le=2**63 - 1),
     quoted_role: Annotated[QuotedRole, Form()] = "user",
+    quoted_text: Annotated[str | None, Form()] = None,
     mentions: str = Form("[]", max_length=2048),
 ):
     mention_inputs = parse_mention_form(mentions)
@@ -1900,10 +1919,11 @@ def upload(
         if not data or len(data) > MAX_ATTACHMENT_BYTES:
             raise HTTPException(413, f"请选择非空且不超过 {media.MAX_ATTACHMENT_MIB} MiB 的文件")
         attachments.append((name, attachment_mime(data), data))
-    return respond(request, text.strip(), provider, reply_to, quoted_role, attachments, mention_inputs=mention_inputs)
+    return respond(request, text.strip(), provider, reply_to, quoted_role, attachments,
+                   mention_inputs=mention_inputs, quote_excerpt=quoted_text)
 
 
-def local_action(text, reply_to, quoted_role):
+def local_action(text, reply_to, quoted_role, quoted=None):
     """Exact shortcuts keep common commands available without a tool-calling model."""
     match = re.fullmatch(
         r"(?:请)?(?:帮我)?(?:新建|创建|建)(?:一?个)?[『「“]?([^『「“』」”]{1,40}?)[』」”]?空间[。！]?",
@@ -1947,7 +1967,7 @@ def local_action(text, reply_to, quoted_role):
         result = echoes.create_echo(
             echoes.Echo(
                 message_id=reply_to,
-                decision_quote=read_quote(reply_to, quoted_role),
+                decision_quote=quoted if quoted is not None else read_quote(reply_to, quoted_role),
                 days=days,
             )
         )
@@ -2036,7 +2056,10 @@ def respond(
     decision_reply: DecisionReply | None = None,
     *,
     mention_inputs=(),
+    quote_excerpt=None,
 ):
+    if quote_excerpt is not None and not reply_to:
+        raise HTTPException(422, "请先选择要引用的消息")
     if "\x00" in text or SECRET.search(text):
         raise HTTPException(400, "可能含有密钥或密码，请移除后再发送")
     validated_decision = None
@@ -2151,6 +2174,9 @@ def respond(
             text, provider, allow_deep_regex=not will_use_cloud_agent
         )
     )
+    quoted = read_quote(reply_to, quoted_role, quote_excerpt) if reply_to and (
+        not is_compact_cmd or quote_excerpt is not None
+    ) else None
     action = None
     if not (
         attachments
@@ -2159,9 +2185,7 @@ def respond(
         or will_use_cloud_agent
         or decision_reply is not None
     ):
-        if reply_to:
-            read_quote(reply_to, quoted_role)
-        action = local_action(text, reply_to, quoted_role)
+        action = local_action(text, reply_to, quoted_role, quoted)
     if action:
         domain, reply = action
         with database() as db:
@@ -2174,7 +2198,7 @@ def respond(
                     subtasks.now(),
                     reply_to,
                     quoted_role if reply_to else None,
-                    read_quote(reply_to, quoted_role) if reply_to else None,
+                    quoted,
                     mentions_json,
                 ),
             ).lastrowid
@@ -2202,7 +2226,6 @@ def respond(
         if request_key and len(request_key) > 256:
             raise HTTPException(400, "Idempotency-Key too long")
         dispatch_key = f"chat:{request_key}" if request_key else None
-        quoted = read_quote(reply_to, quoted_role) if reply_to else None
         if mentions_json:
             with storage.readonly_database() as db:
                 db.execute("BEGIN")
@@ -2234,7 +2257,7 @@ def respond(
                 turn, cloud = save(
                     text, provider, attachments, reply_to, quoted_role,
                     decision_reply=decision_reply, decision_result=resolution, client_id=client_id,
-                    mentions_json=mentions_json,
+                    mentions_json=mentions_json, quoted_text=quoted,
                 )
             except ReplayedDecision as replay:
                 return _decision_chat_response(request, replay.turn)
