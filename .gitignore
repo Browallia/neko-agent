@@ -108,6 +108,7 @@ tests/*
 !tests/plugins/*.py
 !tests/orchestration/*.py
 !tests/conftest.py
+!tests/test_storage_template.py
 !tests/test_r1_r7.py
 !tests/test_v2_harness_wiki.py
 !tests/test_chat_workflow.py
@@ -118,6 +119,7 @@ tests/*
 !tests/test_semantic_routing.py
 !tests/test_safety_harness.py
 !tests/test_subtask_config.py
+!tests/test_subtask_routing.py
 !tests/test_dsh_adapter.py
 !tests/test_copilot_adapter.py
 
@@ -156,6 +158,7 @@ tests/*
 !tests/test_server_ctl.py
 !tests/test_version_release.py
 !tests/test_guardrails.py
+!tests/test_security_invariants.py
 
 !tests/test_updater.py
 !tests/test_devices.py
@@ -183,20 +186,18 @@ tests/*
 !tests/test_voice_transcribe.py
 
 !tests/test_memory_provenance_snapshots.py
+!tests/test_memory_conflicts.py
 !tests/test_memory_poisoning_guard.py
+!tests/test_taint_policy.py
 !tests/test_memory_refs_attribution.py
 !tests/test_read_wiki_outline_as_of.py
 !tests/test_lead_runtime.py
 !tests/test_owned_tasks.py
 !tests/test_project_context.py
+!tests/test_main_chat_inflight.py
 !tests/test_strict_task_workdir.py
 !tests/test_task_workspace.py
 !tests/test_aux_llm_routes.py
 !tests/test_context_precompute_backoff.py
 !tests/test_scheduler_busy.py
 !tests/test_windows_platform.py
-
-!tests/test_host_sessions.py
-!tests/test_preference_stdio.py
-!tests/test_project_gateway.py
-!tests/session-upstream.mjs

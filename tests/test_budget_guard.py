@@ -22,13 +22,13 @@ from backend.runtime.local_tools import ToolRegistry, ToolSpec
 
 
 @pytest.fixture
-def source(tmp_path, monkeypatch):
+def source(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.setattr(continuations, "_budget_route", lambda: ("codex", "test"))
     monkeypatch.delenv("NEKO_BUDGET_GUARD_DISABLED", raising=False)
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         return db.execute(
             "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES('work','任务','',?,0)",
@@ -501,6 +501,7 @@ def test_codex_deepseek_bridge_counts_paid_requests_at_upstream_boundary(source,
         assert tuple(row) == ("metered_api", 12, 1, 4, 9)
 
 
+@pytest.mark.real_storage_init
 def test_upgrade_preserves_existing_tasks_messages_and_plans(source):
     with storage.database() as db:
         first = enqueue(db, source)
@@ -566,6 +567,7 @@ def test_effective_tokens_discounts_cached_input_and_enforces_cli_subscription(s
         assert budget.check(db, "local_free", pipeline=pipeline, dreaming=dreaming) is None
 
 
+@pytest.mark.real_storage_init
 def test_legacy_gross_cli_ledger_rows_do_not_trigger_pause_on_upgrade(source):
     with storage.database() as db:
         for column in ("effective_tokens", "cached_tokens"):
@@ -585,6 +587,7 @@ def test_legacy_gross_cli_ledger_rows_do_not_trigger_pause_on_upgrade(source):
         assert (hit.reason, hit.used) == ("tokens", 250)
 
 
+@pytest.mark.real_storage_init
 def test_custom_legacy_preset_token_migration_preserves_manual_values(source):
     limits(daily_tokens=1_500_000, pipeline_tokens=250_000, dreaming_tokens=300_000, daily_runs=120)
     with storage.database() as db:
@@ -657,6 +660,7 @@ def test_dreaming_subscription_usage_is_settled_and_can_fall_back_to_local(sourc
         assert tuple(row.fetchone()) == (966, 111, 951)
 
 
+@pytest.mark.real_storage_init
 def test_legacy_preset_migration_refreshes_stored_limits(source):
     storage.set_settings({"budget_preset": "relaxed", "budget_daily_tokens": 5_000_000, "budget_pipeline_runs": 60})
     with storage.database() as db:
@@ -668,6 +672,7 @@ def test_legacy_preset_migration_refreshes_stored_limits(source):
         assert saved["budget_pipeline_runs"] == "150"
 
 
+@pytest.mark.real_storage_init
 @pytest.mark.parametrize("preset", ["balanced", "custom"])
 def test_v2_daily_upgrade_preserves_explicit_old_defaults(source, preset):
     old = dict(

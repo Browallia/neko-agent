@@ -43,7 +43,7 @@ export function BrandImage({ provider, model, className, fallback = null }:
   const logo = modelLogo(provider, model);
   if (!logo) return fallback;
   return <img src={logo} alt="" className={className} data-provider={provider}
-    data-mono-brand={logo === openai || logo === ollama || logo === copilot ? "" : undefined} />;
+    data-mono-brand={logo === openai || logo === ollama ? "" : undefined} />;
 }
 
 export function ModelBrand({ provider, model }: BrandProps) {

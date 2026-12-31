@@ -48,6 +48,10 @@ def _builtin_web_tool(name: str) -> bool:
     )
 
 
+def _tool_step_meta(name: str) -> dict:
+    return {"builtin_web": _builtin_web_tool(name), "tool_name": name}
+
+
 def _claude_tool_kind(name: str) -> str:
     low = (name or "").strip().lower()
     if low in ("bash", "shell", "execute", "run_command", "terminal"):
@@ -120,6 +124,7 @@ class ClaudeBareAdapter:
     """Isolated Claude Code CLI adapter using --bare stream-json protocol."""
 
     name = "claude"
+    observes_native_web = True
     native_web_search = True
     supports_mcp = True
     binds_native_session_before_tools = True
@@ -376,6 +381,9 @@ class ClaudeBareAdapter:
                         yield RuntimeEvent("meta", None, {"runtime_ready": (ready_ms, mode)})
                     streamed = False
                     message_id = 0
+                    message_start = None
+                    milestone_emitted = False
+                    public_updates = turn.subtask_id is not None and not turn.auxiliary
                     turn_chunks: list[str] = []
                     blocks: dict[int, dict[str, Any]] = {}
                     pending_tools: dict[str, dict[str, Any]] = {}
@@ -436,11 +444,20 @@ class ClaudeBareAdapter:
                             idx = event.get("index", 0)
                             if etype == "message_start":
                                 message_id += 1
+                                message_start = len(turn_chunks)
+                                milestone_emitted = False
                                 streamed = False
                             elif etype == "content_block_start":
                                 block = event.get("content_block") or {}
                                 btype = block.get("type")
                                 if btype in ("tool_use", "server_tool_use"):
+                                    # A tool in the current native message classifies its preceding
+                                    # public text as intermediate. A plain delta is never enough.
+                                    if public_updates and message_start is not None and not milestone_emitted:
+                                        text = "".join(turn_chunks[message_start:])
+                                        if text.strip():
+                                            milestone_emitted = True
+                                            yield RuntimeEvent("progress", text, {"phase": "intermediate"})
                                     tname = str(block.get("name") or "")
                                     tid = str(block.get("id") or f"claude-tool-{turn_num}-{idx}")
                                     skind = _claude_tool_kind(tname)
@@ -462,7 +479,7 @@ class ClaudeBareAdapter:
                                         status="running",
                                     )
                                     yield RuntimeEvent(
-                                        "step", step, {"builtin_web": _builtin_web_tool(tname), "tool_name": tname}
+                                        "step", step, _tool_step_meta(tname)
                                     )
                                 elif btype == "thinking":
                                     tid = f"claude-thinking-{turn_num}-{idx}"
@@ -531,7 +548,7 @@ class ClaudeBareAdapter:
                                         status="running",
                                     )
                                     yield RuntimeEvent(
-                                        "step", step, {"builtin_web": _builtin_web_tool(info["name"])}
+                                        "step", step, _tool_step_meta(info["name"])
                                     )
                         elif kind == "assistant":
                             message = frame.get("message") or {}
@@ -543,6 +560,21 @@ class ClaudeBareAdapter:
                                     )
                                 )
                             msg_content = message.get("content")
+                            # A tool-bearing assistant frame is an intermediate turn, not the final answer.
+                            # Complete frames also cover runners that omit partial stream events.
+                            if public_updates and not milestone_emitted and isinstance(msg_content, list) and (
+                                message.get("stop_reason") == "tool_use" or any(
+                                    isinstance(block, dict) and block.get("type") in ("tool_use", "server_tool_use")
+                                    for block in msg_content
+                                )
+                            ):
+                                public_text = "\n".join(
+                                    block["text"] for block in msg_content if isinstance(block, dict)
+                                    and block.get("type") == "text" and isinstance(block.get("text"), str)
+                                )
+                                if public_text.strip():
+                                    milestone_emitted = True
+                                    yield RuntimeEvent("progress", public_text, {"phase": "intermediate"})
                             if isinstance(msg_content, list):
                                 for b_idx, blk in enumerate(msg_content):
                                     if not isinstance(blk, dict):
@@ -569,7 +601,7 @@ class ClaudeBareAdapter:
                                             status="running",
                                         )
                                         yield RuntimeEvent(
-                                            "step", step, {"builtin_web": _builtin_web_tool(tname), "tool_name": tname}
+                                            "step", step, _tool_step_meta(tname)
                                         )
                         elif kind in ("user", "tool_result"):
                             items = (
@@ -583,6 +615,10 @@ class ClaudeBareAdapter:
                                         continue
                                     if kind == "user" and blk.get("type") != "tool_result":
                                         continue
+                                    # The next assistant frame is a new response even if
+                                    # the CLI omits partial message_start notifications.
+                                    message_start = None
+                                    milestone_emitted = False
                                     tid = str(blk.get("tool_use_id") or blk.get("id") or "")
                                     info = pending_tools.pop(tid, None)
                                     if info is None:
@@ -605,8 +641,7 @@ class ClaudeBareAdapter:
                                         status="failed" if is_err else "done",
                                         duration_ms=dur_ms,
                                     )
-                                    builtin_web = _builtin_web_tool(info["name"])
-                                    meta = {"builtin_web": builtin_web}
+                                    meta = _tool_step_meta(info["name"])
                                     if is_decision_card_tool(info["name"], arguments=info.get("input")):
                                         meta["decision_card_tool"] = True
                                     yield RuntimeEvent("step", step, meta)
@@ -614,7 +649,7 @@ class ClaudeBareAdapter:
                                     # use the built-in tools in this turn. Turn-level rejection
                                     # is handled by the result frame.
                                     if (
-                                        is_err and info["kind"] == "web" and not builtin_web
+                                        is_err and info["kind"] == "web" and not meta["builtin_web"]
                                         and turn.web_backend == "native"
                                     ):
                                         raise NativeSearchFailure("Claude 原生搜索失败")
@@ -671,6 +706,8 @@ class ClaudeBareAdapter:
                                     current_msg_id = next_msg.id
                                     streamed = False
                                     turn_chunks = []
+                                    message_start = None
+                                    milestone_emitted = False
                                     blocks.clear()
                                     pending_tools.clear()
                                     if control.on_message_started:

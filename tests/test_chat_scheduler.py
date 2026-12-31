@@ -23,6 +23,7 @@ async def _idle(scheduler):
                 return
 
 
+@pytest.mark.real_storage_init
 @pytest.mark.parametrize("saved", ["4000", "invalid"])
 def test_retired_setting_does_not_delay_chat(agent_home, monkeypatch, saved):  # noqa: F811
     key = "chat_coalesce_window_ms"

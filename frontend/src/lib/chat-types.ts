@@ -1,3 +1,4 @@
+import type { BriefingMemoryConflict } from "./memory-conflicts";
 import type { MemoryRef } from "./memory-trust";
 import type { MentionRef } from "./batch-a";
 import type { LooseEnd } from "./batch-d";
@@ -11,6 +12,7 @@ export type Quote = {
   reply_to: number;
   quoted_role: "user" | "assistant";
   quoted_text: string;
+  is_excerpt?: boolean;
 };
 export type ToolTrace = {
   id?: string;
@@ -209,6 +211,7 @@ export type MorningBriefing = {
   headline?: string;
   sections: (
     | { kind: "todos"; items: BriefingTodo[] }
+    | { kind: "memory_conflicts"; items: BriefingMemoryConflict[] }
     | { kind: "loose_ends"; items: LooseEnd[] }
     | { kind: "topics"; items: BriefingTopic[] }
     | { kind: "echoes"; items: { id: number; decision_quote?: string; due_date?: string; space_slug?: string }[] }

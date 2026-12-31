@@ -35,31 +35,6 @@ _POLL = 2
 _LEASE = 60
 
 
-def progress_step(name, result):
-    """Only public, host-confirmed identifiers and states, never tool arguments or output."""
-    if name not in ("dispatch_subtask", "get_subtask_result", "send_subtask_message", "cancel_subtask"):
-        return None
-    item = result.get("subtask") or result
-    tid = item.get("id") or item.get("subtask_id")
-    if not tid:
-        return None
-    status = item.get("status")
-    if name == "dispatch_subtask":
-        title = f"已交给后台任务 #{tid} 处理"
-    elif name == "send_subtask_message":
-        title = (f"已将更正加入任务 #{tid} 的队列" if item.get("action") == "queued_pending"
-                 else f"已向任务 #{tid} 发送更正")
-    elif name == "cancel_subtask":
-        title = f"已请求停止任务 #{tid}"
-    elif status == "done":
-        title = f"正在核对任务 #{tid} 的结果"
-    else:
-        label = {"queued": "正在排队", "running": "正在执行", "waiting_approval": "等待确认",
-                 **_LABELS}.get(status, "状态已更新")
-        title = f"任务 #{tid} {label}"
-    return {"kind": "task", "title": title, "task_id": tid, "attempt": item.get("attempt")}
-
-
 def _validate_owner(owner):
     if not isinstance(owner, str) or not _OWNER.fullmatch(owner):
         raise PermissionError("无效的会话来源")
@@ -105,26 +80,23 @@ def find_dispatch(db, owner, request_id, fingerprint):
     return dict(row) if row else None
 
 
-def dispatch(owner, request_id, args, *, instruction=None, operation=None):
+def dispatch(owner, request_id, args, *, instruction=None):
     """Replay a committed dispatch even if the route or checkout is now offline."""
     validate_origin(owner, request_id)
-    fingerprint = operation.fingerprint if operation else _fingerprint("dispatch_subtask", args)
+    fingerprint = _fingerprint("dispatch_subtask", args)
     fields = dict(args)
     deps = _IDS.validate_python(fields.pop("depends_on", []))
     policy = fields.pop("on_dep_fail", "fail")
     mode = fields.pop("dependency_mode", "queue")
     body = subtasks.Dispatch.model_validate(fields)
     with storage.database() as db:
-        if operation:
-            operation.check(db)
         if existing := find_dispatch(db, owner, request_id, fingerprint):
             return _public(existing)
-    if body.target_provider != "auto" and subtasks.route_exhausted(body.target_provider, body.target_model):
+    if body.target_provider != "auto" and subtasks.is_runner_quota_exhausted(body.target_provider):
         raise HTTPException(429, "指定执行器额度不足，未改派。")
     task = subtasks.enqueue_for_message(
         None, None, **body.model_dump(), depends_on=deps, on_dep_fail=policy, dependency_mode=mode,
         _owner=owner, _dispatch_key=request_id, _dispatch_fingerprint=fingerprint, _instruction=instruction,
-        _operation=operation,
     )
     return _public(task)
 
@@ -254,18 +226,13 @@ def _evaluate(db, plan, rows, *, downstream=()):
 def on_requeue(db, row):
     # Don't fold an older attempt into a later pipeline delivery. Pending
     # explicit waits follow the task across attempts and are evaluated afresh.
-    expired = db.execute(
+    db.execute(
         """UPDATE owned_outbox SET status='expired',updated_at=?
-           WHERE owner=? AND status IN ('ready','held','queued','running') AND EXISTS (
+           WHERE owner=? AND status IN ('ready','held','queued') AND EXISTS (
                SELECT 1 FROM json_each(payload,'$.items')
                WHERE value->>'id'=? AND value->>'attempt'<?
-           ) RETURNING delivery_id""", (subtasks.now(), row["owner"], row["id"], row["attempt"]),
-    ).fetchall()
-    if expired:
-        from backend.runtime.live_input import revoke_inputs
-
-        for (delivery,) in expired:
-            revoke_inputs(db, row["owner"], "task", delivery)
+           )""", (subtasks.now(), row["owner"], row["id"], row["attempt"]),
+    )
 
 
 def on_result(db, row):
@@ -356,27 +323,22 @@ def _read(owner, name, args):
     return {"ok": True, "subtask": task}
 
 
-def invoke(owner, request_id, name, args, *, instruction=None, operation=None, control=False):
+def invoke(owner, request_id, name, args, *, instruction=None):
     """The host binds owner and a stable *tool call* id, never model arguments."""
     validate_origin(owner, request_id)
     if not isinstance(args, dict) or args.keys() & {"owner", "owner_id", "dispatch_key", "request_id"}:
         raise ValueError("无效的任务参数")
     if name == "dispatch_subtask":
-        task = dispatch(owner, request_id, args, instruction=instruction, operation=operation)
+        task = dispatch(owner, request_id, args, instruction=instruction)
         return {"ok": True, "subtask_id": task["id"], **task}
     if name in ("list_subtasks", "get_subtask_result", "list_continuations"):
         return _read(owner, name, args)
     if name not in ("cancel_subtask", "retry_subtask", "send_subtask_message",
                     "schedule_continuation", "cancel_continuation"):
         raise ValueError("会话不支持此工具")
-    from backend.runtime.live_input import transaction
-
     fingerprint = _fingerprint(name, args)
-    with transaction() if control else storage.database() as db:
-        if not control:
-            db.execute("BEGIN IMMEDIATE")
-        if operation and (replay := operation.reserve(db)) is not None:
-            return replay
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
         prior = db.execute("SELECT * FROM owned_calls WHERE owner=? AND request_id=?",
                            (owner, request_id)).fetchone()
         if prior:
@@ -384,25 +346,14 @@ def invoke(owner, request_id, name, args, *, instruction=None, operation=None, c
                 raise ValueError("请求标识已用于其他操作")
             if not prior["response"]:
                 raise ValueError("历史请求结果已过期，请查看任务记录")
-            result = json.loads(prior["response"])
-            if operation:
-                operation.complete(db, result, task_id=result.get("subtask_id"))
-            return result
+            return json.loads(prior["response"])
         if name == "schedule_continuation":
             result = {"ok": True, "plan": _schedule(db, owner, args)}
         elif name == "cancel_continuation":
             result = {"ok": True, "plan": _cancel_plan(db, owner, _ID.validate_python(args.get("plan_id")))}
         else:
             tid = _ID.validate_python(args.get("subtask_id"))
-            target = _rows(db, owner, [tid])[0]
-            if operation or control:
-                allowed = ("queued", "running")
-                if name == "cancel_subtask":
-                    allowed += ("waiting_approval", "paused_budget")
-                elif name != "send_subtask_message" or args.get("mode") != "steer":
-                    raise HTTPException(409, "项目纠偏只能发送到正在处理的任务")
-                if target["attempt"] != args.get("expected_attempt") or target["status"] not in allowed:
-                    raise HTTPException(409, "任务状态或执行次数已改变，请刷新后重试")
+            _rows(db, owner, [tid])
             result = {"ok": True, "subtask_id": tid}
             if name == "cancel_subtask":
                 row = subtasks._cancel(db, tid)
@@ -417,41 +368,11 @@ def invoke(owner, request_id, name, args, *, instruction=None, operation=None, c
             result.update(status=row["status"], attempt=row["attempt"])
         db.execute("INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at) VALUES(?,?,?,?,strftime('%s','now'))",
                    (owner, request_id, fingerprint, json.dumps(result)))
-        if operation:
-            operation.complete(db, result, task_id=result.get("subtask_id"))
     if name == "cancel_subtask":
         subtasks._signal_cancel(tid, row)
     elif name == "send_subtask_message":
         subtasks._signal_message(sent["action"], row, sent["message"])
     return result
-
-
-def attach_results(db, owner, execution, results):
-    """Reserve only successful, ordinary single-result deliveries. Commit is a separate fence."""
-    for tid, attempt in results:
-        db.execute(
-            """UPDATE owned_outbox SET reply_execution=?
-               WHERE owner=? AND instruction IS NULL AND status IN ('ready','queued','running')
-                 AND payload->>'kind'='task' AND json_array_length(payload,'$.items')=1
-                 AND payload->>'$.items[0].id'=? AND payload->>'$.items[0].attempt'=?
-                 AND payload->>'$.items[0].status'='done'
-                 AND NOT EXISTS (SELECT 1 FROM owned_executions e
-                     WHERE e.execution_id=owned_outbox.reply_execution AND e.state='done')""",
-            (execution, owner, tid, attempt),
-        )
-
-
-def committed_result(owner, delivery_id):
-    # The plugin may have committed a reply just before a crash. Recovery marks
-    # the matching execution done only after checking its durable receipt.
-    with storage.database() as db:
-        return db.execute(
-            """SELECT 1 FROM owned_outbox o JOIN owned_executions e
-               ON e.execution_id=o.reply_execution AND e.owner=o.owner
-               WHERE o.owner=? AND o.delivery_id=? AND e.state='done' AND e.source='user'
-               AND o.status IN ('ready','queued','running')""",
-            (owner, delivery_id),
-        ).fetchone() is not None
 
 
 def result_seen(owner, delivery_id):
@@ -496,9 +417,6 @@ def _claim(plugin_id=None):
                 return dict(row), payload
             db.execute("UPDATE owned_outbox SET status='expired',updated_at=? WHERE id=?",
                        (subtasks.now(), row["id"]))
-            from backend.runtime.live_input import revoke_inputs
-
-            revoke_inputs(db, row["owner"], "task", row["delivery_id"])
 
 
 def _ack(row, receipt):
@@ -509,21 +427,6 @@ def _ack(row, receipt):
         status = row["status"]
         delay = min(60, 2 ** min(6, row["attempts"] - 1))
     with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        live = db.execute("SELECT state FROM owned_inputs WHERE owner=? AND request_id=? AND source='task'",
-                          (row["owner"], row["delivery_id"])).fetchone()
-        if live:
-            if live[0] == "done":
-                status = "done"
-            elif live[0] in ("revoked", "stopped"):
-                status = "cancelled"
-            elif live[0] == "prepared":
-                status = row["status"]
-            elif status not in ("queued", "running"):
-                status = "queued"
-        elif status == "done" and db.execute("SELECT 1 FROM owned_sessions WHERE owner=? AND live=1",
-                                             (row["owner"],)).fetchone():
-            status = row["status"]
         db.execute(
             """UPDATE owned_outbox SET status=?,updated_at=?,next_at=?
                WHERE id=? AND attempts=? AND status=? AND next_at=? AND next_at>?""",

@@ -4,6 +4,8 @@ import sys
 import uuid
 
 import httpx
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend import app as web
@@ -206,6 +208,7 @@ print(json.dumps({{"type": "stream_event", "event": {{"type": "content_block_sto
 print(json.dumps({{"type": "stream_event", "event": {{"type": "content_block_start", "index": 1, "content_block": {{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {{}}}}}}}}), flush=True)
 print(json.dumps({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 1, "delta": {{"type": "input_json_delta", "partial_json": '{{"command": "pytest -q"}}'}}}}}}), flush=True)
 print(json.dumps({{"type": "stream_event", "event": {{"type": "content_block_stop", "index": 1}}}}), flush=True)
+print(json.dumps({{"type": "assistant", "message": {{"stop_reason": "tool_use", "content": [{{"type": "thinking", "thinking": "private"}}, {{"type": "text", "text": "Checking the test results."}}]}}}}), flush=True)
 print(json.dumps({{"type": "user", "message": {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "tu_1", "content": "3 passed", "is_error": False}}]}}}}), flush=True)
 print(json.dumps({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 2, "delta": {{"type": "text_delta", "text": "turn1-ok"}}}}}}), flush=True)
 print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "usage": {{"input_tokens": 10, "output_tokens": 5}}}}), flush=True)
@@ -244,6 +247,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "u
         )
         return await runners.run_claude(
             {
+                "id": 1,
                 "title": "claude-test",
                 "prompt": "first prompt",
                 "target_provider": "claude",
@@ -261,6 +265,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "u
     assert res.error is None
     assert "turn1-ok" in res.text and "turn2-ok" in res.text
     assert completed == [(1, "turn1-ok", "done"), (2, "turn2-ok", "done")]
+    assert [s["detail"] for s in seen_steps if s["kind"] == "milestone"] == ["Checking the test results."]
     assert any(s["kind"] == "thinking" and "先定位目标文件" in s["title"] for s in seen_steps)
     assert any(
         s["kind"] == "command"
@@ -296,6 +301,9 @@ for line in sys.stdin:
             print(json.dumps({{"method": "item/started", "params": {{"threadId": "{tid_uuid}", "turnId": turn_id, "item": {{"id": "c1", "type": "commandExecution", "command": "bash -lc 'git status'"}}}}}}), flush=True)
             print(json.dumps({{"method": "item/commandExecution/outputDelta", "params": {{"threadId": "{tid_uuid}", "turnId": turn_id, "itemId": "c1", "delta": "On branch main\\n"}}}}), flush=True)
             print(json.dumps({{"method": "item/completed", "params": {{"threadId": "{tid_uuid}", "turnId": turn_id, "item": {{"id": "c1", "type": "commandExecution", "command": "bash -lc 'git status'", "status": "completed", "exitCode": 0}}}}}}), flush=True)
+            print(json.dumps({{"method": "item/agentMessage/delta", "params": {{"threadId": "{tid_uuid}", "turnId": turn_id, "itemId": "phase-1", "delta": "Checked the "}}}}), flush=True)
+            print(json.dumps({{"method": "item/agentMessage/delta", "params": {{"threadId": "{tid_uuid}", "turnId": turn_id, "itemId": "phase-1", "delta": "repository."}}}}), flush=True)
+            print(json.dumps({{"method": "item/completed", "params": {{"threadId": "{tid_uuid}", "turnId": turn_id, "item": {{"id": "phase-1", "type": "agentMessage", "phase": "commentary"}}}}}}), flush=True)
             # Wait for turn/interrupt
         else:
             text = msg["params"]["input"][0]["text"]
@@ -322,7 +330,7 @@ for line in sys.stdin:
 
     async def on_step(step):
         seen_steps.append(step)
-        if step["item_id"] == "c1" and step["status"] == "done":
+        if step["kind"] == "milestone":
             steer_ev.set()
 
     async def ignore(_):
@@ -337,6 +345,7 @@ for line in sys.stdin:
         )
         return await runners.run_codex(
             {
+                "id": 1,
                 "title": "codex-steer",
                 "prompt": "查 backend",
                 "target_provider": "codex",
@@ -353,9 +362,10 @@ for line in sys.stdin:
     res = asyncio.run(run())
     assert res.error is None
     assert res.text == "steered:改查 frontend"
+    assert [s["detail"] for s in seen_steps if s["kind"] == "milestone"] == ["Checked the repository."]
     assert res.meta["thread_id"] == tid_uuid
     assert any(
-        s["item_id"] == "c1" and s["status"] == "done" and "git status" in s["title"]
+        s.get("item_id") == "c1" and s["status"] == "done" and "git status" in s["title"]
         and "On branch main" in (s["output_preview"] or "")
         for s in seen_steps
     )
@@ -494,6 +504,25 @@ def test_drawer_resume_preserves_session_and_does_not_spam_main_chat(monkeypatch
     assert exec_data["messages"][-1]["content"] == "答复:补充看下 tests 目录"
 
 
+@pytest.mark.parametrize("mode", ["queue", "steer"])
+def test_main_chat_send_message_rejects_pending_approval(memory_trust_home, mode):
+    with storage.database() as db:
+        tid = db.execute(
+            """INSERT INTO subtasks(owner,title,prompt,target_provider,target_model,created_at,status,attempt)
+               VALUES ('main','Review','Review','codex','default',?,'waiting_approval',2)""",
+            (subtasks.now(),),
+        ).lastrowid
+
+    with pytest.raises(HTTPException) as exc:
+        subtasks.send_message(tid, "请补充核对范围", mode=mode, source="main_chat")
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "任务正在等待安全确认。"
+    with storage.database() as db:
+        row = db.execute("SELECT status,attempt FROM subtasks WHERE id=?", (tid,)).fetchone()
+        assert tuple(row) == ("waiting_approval", 2)
+        assert db.execute("SELECT 1 FROM subtask_messages WHERE subtask_id=?", (tid,)).fetchone() is None
+
+
 def test_send_subtask_message_tool_http_api_and_context_pinning(monkeypatch, tmp_path):
     _init_temp_home(monkeypatch, tmp_path)
     monkeypatch.setattr(web, "TOKEN", "test-secret-token")
@@ -588,6 +617,7 @@ import json
 print(json.dumps({{"event": "init", "conversation_id": "conv-1"}}), flush=True)
 print(json.dumps({{"event": "step_update", "step_update": {{"step_id": "s1", "step_type": "tool_call", "tool_name": "run_command", "status": "running", "command": "pytest -q"}}}}), flush=True)
 print(json.dumps({{"event": "step_update", "step_update": {{"step_id": "s1", "step_type": "tool_call", "tool_name": "run_command", "status": "completed", "command": "pytest -q", "exit_code": 0, "output": "5 passed"}}}}), flush=True)
+print(json.dumps({{"event": "step_update", "step_update": {{"step_type": "agent_response", "phase": "commentary", "status": "completed", "text": "Tests are passing."}}}}), flush=True)
 print(json.dumps({{"event": "result", "result": {{"response": "agy-done", "usage": {{"total_tokens": 11}}}}}}), flush=True)
 """)
     script.chmod(0o700)
@@ -604,6 +634,7 @@ print(json.dumps({{"event": "result", "result": {{"response": "agy-done", "usage
     async def run():
         return await runners.run_agy(
             {
+                "id": 1,
                 "title": "agy-step-test",
                 "prompt": "run tests",
                 "target_provider": "agy",
@@ -619,8 +650,9 @@ print(json.dumps({{"event": "result", "result": {{"response": "agy-done", "usage
     res = asyncio.run(run())
     assert res.error is None
     assert res.text == "agy-done"
+    assert [s["detail"] for s in seen_steps if s["kind"] == "milestone"] == ["Tests are passing."]
     assert any(
-        s["item_id"] == "s1" and s["kind"] == "command" and s["status"] == "done" and "5 passed" in (s["output_preview"] or "")
+        s.get("item_id") == "s1" and s["kind"] == "command" and s["status"] == "done" and "5 passed" in (s["output_preview"] or "")
         for s in seen_steps
     )
 
@@ -656,3 +688,44 @@ def test_http_dispatch_key_owns_one_receipt(batch_a_client, monkeypatch):
             assert db.execute("SELECT count(*) FROM messages WHERE context_kind='subtask_receipt'").fetchone()[0] == 2
 
     asyncio.run(check())
+
+
+def test_claude_full_assistant_frames_emit_each_tool_round_milestone(monkeypatch, tmp_path):
+    _init_temp_home(monkeypatch, tmp_path)
+    script = tmp_path / "claude"
+    frames = [{"type": "system", "subtype": "init", "session_id": str(uuid.uuid4())}]
+    for index, text in enumerate(("Inspecting the workspace.", "Checking the test output.", "Comparing the results.")):
+        tool_id = f"tool-{index}"
+        assistant = {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+            {"type": "thinking", "thinking": "not public"}, {"type": "text", "text": text},
+            {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": "git status"}},
+        ]}}
+        result = {"type": "tool_result", "tool_use_id": tool_id, "content": "tool output"}
+        frames.extend([assistant, {
+            "type": "user", "message": {"role": "user", "content": [result]},
+        } if index == 0 else result])
+    frames.extend([
+        {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Final answer."}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "Final answer."},
+    ])
+    script.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\nprint({chr(10).join(map(json.dumps, frames))!r}, flush=True)\n")
+    script.chmod(0o700)
+    monkeypatch.setattr(config, "CLAUDE_BIN", str(script))
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "sk-ant-test")
+    seen = []
+
+    async def on_step(step):
+        if step["kind"] == "milestone":
+            seen.append(step["detail"])
+
+    async def ignore(_):
+        pass
+
+    result = asyncio.run(runners.run_claude(
+        {"id": 1, "title": "Test", "prompt": "Check the workspace", "target_provider": "claude",
+         "target_model": "default", "workdir": str(tmp_path)},
+        [], ignore, asyncio.Event(), on_step=on_step,
+    ))
+    assert result.error is None
+    assert result.text == "Final answer."
+    assert seen == ["Inspecting the workspace.", "Checking the test output.", "Comparing the results."]

@@ -115,7 +115,16 @@ Overly large modules that hold multiple unrelated responsibilities make edits co
 - **Review major changes before merging to `main` and cutting releases**: Changes touching architecture boundaries, storage migrations, security/permission models, or core interaction flows require design and diff review before merging to `main`. Avoid pushing chains of unreviewed patches directly to `main` or cutting multiple speculative releases in a single day—validate real usage and let changes stabilize before releasing.
 - **Release checklist**: Before tagging `vX.Y.Z`, ensure all four version files match, add user-facing release notes under `## [X.Y.Z]` in `CHANGELOG.md`, and run `python -m scripts.build_release --check --tag vX.Y.Z` (see [`docs/deployment-and-ops.md`](docs/deployment-and-ops.md)).
 
+### PR Design Gate
+
+Run `python -m scripts.check_guardrails --base-ref main --pr-gate` before opening a PR. The gate checks net growth from the merge base, excluding tests, docs, Markdown and lockfiles. It requires `design-approved` when production code grows by more than 800 lines, a monitored core file grows by more than 50 lines, a production file adds a `CREATE TABLE` statement, or `backend/safety/policy.py` changes. Split large core additions into focused modules where possible.
+
+For a change that needs approval, link a short Design Issue that explains who owns the state and why existing primitives cannot be reused. A maintainer can add `design-approved` after review. To reproduce an already approved check locally, set `NEKO_DESIGN_APPROVED=true`; this does not bypass architecture or version checks.
+
 ### Required Local Checks Before Opening a PR
+
+Install backend development dependencies in your virtual environment with
+`python -m pip install -r requirements.txt --group dev` (pip 25.1 or newer).
 
 ```bash
 # Backend lint and guardrail checks
@@ -124,11 +133,23 @@ Overly large modules that hold multiple unrelated responsibilities make edits co
 
 # Backend targeted tests (during iteration) and full suite (before PR)
 .venv/bin/python -m pytest -q tests/<target_test>.py
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -n auto -m "not slow"
+.venv/bin/python -m pytest -n auto
 
 # Frontend checks, type check, unit tests, and production build
 (cd frontend && npm ci && node scripts/check-plugin-ids.mjs && npx tsc --noEmit && npm test && npx vitest run && npm run build)
 ```
+
+`not slow` is an iteration shortcut only; CI and pre-PR checks include the slow
+integration tests. Point `PERSONAL_AGENT_HOME` at a fresh temporary directory
+for these runs, as CI does. On CPU-quota-limited runners, use `-n <workers>` or set
+`PYTEST_XDIST_AUTO_NUM_WORKERS` if auto-detection overestimates available CPUs.
+On Windows, use `.venv\Scripts\python.exe` instead of `.venv/bin/python`.
+
+Fixtures that only need a clean current-schema database can opt in to
+`init_test_db`. Tests of migrations, repairs, or permissions should call
+`storage.init()` directly; if they share an opt-in fixture, mark them
+`@pytest.mark.real_storage_init` so that fixture also runs the real initializer.
 
 For changes affecting browser interaction, file uploads, layout, or themes, also run `(cd frontend && npm run test:browser)`.
 

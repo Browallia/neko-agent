@@ -1,3 +1,4 @@
+import type { DreamConflictPair } from "./memory-conflicts";
 import { tr } from "../i18n/index.ts";
 export type TopicStatus = "active" | "done" | "paused" | "archived";
 export const topicStatusLabels: Record<TopicStatus, string> = {
@@ -100,6 +101,7 @@ export type DreamReport = {
   version: 2; day: string; headline: string; stats: DreamStats; topics: DreamTopicItem[];
   todos: DreamTodoItem[]; insights: DreamInsightItem[]; proposals: DreamProposalItem[];
   brief_note: string; conflicts_text: string;
+  memory_conflicts?: DreamConflictPair[];
   daily_delta?: boolean;
   plugin_signals?: DreamPluginSignal[];
   cross_domain_notes?: DreamCrossDomainNote[];
@@ -175,6 +177,7 @@ export function filterDreamReport(report: DreamReport, space: string, now = Date
     },
     brief_note: "",
     conflicts_text: "",
+    memory_conflicts: undefined,
     plugin_signals: undefined,
     cross_domain_notes: undefined,
     plugin_signal_meta: undefined,
@@ -183,7 +186,7 @@ export function filterDreamReport(report: DreamReport, space: string, now = Date
 
 export function dreamDetailsAvailable(report: DreamReport): boolean {
   return Boolean(report.todos.length || report.topics.length || report.insights.length ||
-    report.proposals.length || report.conflicts_text || report.brief_note || report.plugin_signals?.length ||
+    report.proposals.length || report.memory_conflicts?.length || report.conflicts_text || report.brief_note || report.plugin_signals?.length ||
     report.cross_domain_notes?.length || report.plugin_signal_meta?.cloud_skipped?.length);
 }
 

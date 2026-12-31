@@ -400,9 +400,12 @@ def _update(packet, sid, projection):
             if state == "failed"
             else "running"
         )
+        title = text_value(update.get("title"))
+        # The shipped DSH ACP bridge copies the committed tool registry name to
+        # title on the initial generic call. Later titles are display-only.
+        name = title if kind == "tool_call" and update.get("kind") == "other" else ""
         return projection.tool(
-            update.get("toolCallId"),
-            text_value(update.get("title")),
+            update.get("toolCallId"), name, title=title,
             status=status,
             detail=json.dumps(update.get("rawInput") or {}, ensure_ascii=False)
             if kind == "tool_call"

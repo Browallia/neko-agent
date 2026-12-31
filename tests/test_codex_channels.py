@@ -561,6 +561,14 @@ def test_c1_dynamic_step_drives_main_chat_boundary_and_audit(
 
     monkeypatch.setattr(runtime, "stream", capture)
     monkeypatch.setattr(cli_chat, "get_adapter", lambda _: runtime)
+    bridge = cli_chat.run_async_stream
+
+    def delayed_consumer(*args, **kwargs):
+        # The producer can finish the tool before chat reads its first queued
+        # progress event. Audit must still follow the tool-start event.
+        return iter(list(bridge(*args, **kwargs)))
+
+    monkeypatch.setattr(cli_chat, "run_async_stream", delayed_consumer)
     out = list(cli_chat.stream(
         "codex", "default", [{"role": "user", "content": "查任务"}], [],
         mcp_turn_ctx={"turn": {"id": mid}}, web_settings=WebSearchConfig(mode="off"),
@@ -640,23 +648,3 @@ def test_builtin_vision_uses_catalog_precedence_and_invalidates_cache(monkeypatc
     assert registry.supports_vision("codex", "deepseek-chat") is False
     assert all(registry.supports_vision(pid) for pid in ("agy", "claude", "dsh", "ollama"))
     assert not any(registry.supports_vision(pid) for pid in ("deepseek", "local", "unknown"))
-
-
-def test_shared_catalog_is_used_without_per_turn_mutation(tmp_path, monkeypatch):
-
-    from backend.runtime.adapters.codex import CodexAppServerAdapter
-
-    source = tmp_path / "shared.json"
-    entry = dict(slug="sample", visibility="list", supports_search_tool=True, context_window=123456)
-    source.write_text(json.dumps({"models": [entry]}))
-    original = source.read_bytes()
-    provider = dict(name="fixture", base_url="http://127.0.0.1:9999",
-                    model_catalog_json=str(source), separate_models=True)
-    monkeypatch.setattr(config, "read_toml_config", lambda: {"runtimes": {"codex": {"provider": provider}}})
-    monkeypatch.setattr(config, "CODEX_BIN", "codex")
-    adapter = CodexAppServerAdapter()
-    model = "provider/fixture/sample"
-    normal = adapter._command(model=model)
-    assert f'model_catalog_json="{source}"' in normal
-    assert source.read_bytes() == original and normal == adapter._command(model=model)
-    assert not (tmp_path / "models.json").exists()

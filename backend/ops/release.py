@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import PurePosixPath
 from urllib.parse import urljoin
 
-from backend.core import public_network
+from backend.core import fs_security, public_network
 
 RELEASES = "https://github.com/Browallia/neko-agent/releases"
 DEFAULT_MANIFEST = f"{RELEASES}/latest/download/release-manifest.json"
@@ -200,6 +200,27 @@ def artifact_bytes(manifest):
     return data
 
 
+WINDOWS_DEVICES = {
+    "con", "prn", "aux", "nul", "conin$", "conout$",
+    *(f"{prefix}{n}" for prefix in ("com", "lpt") for n in "123456789¹²³"),
+}
+
+
+def _windows_archive_parts(path, spellings):
+    # Record implicit parent directories too: Foo/a and foo/b would merge.
+    folded = []
+    for part in path.parts:
+        name = part.casefold()
+        if (part.endswith((".", " ")) or any(c in '<>:"|?*' or ord(c) < 32 for c in part)
+                or name.split(".", 1)[0].rstrip(" ") in WINDOWS_DEVICES):
+            raise UpdateError("unsafe Windows Release archive member")
+        folded.append(name)
+        spelling, spellings = spellings.setdefault(name, (part, {}))
+        if spelling != part:
+            raise UpdateError("unsafe case collision in Windows Release archive")
+    return tuple(folded)
+
+
 def unpack(data, target):
     # Bound the entire gzip stream, including metadata records parsed by tarfile.
     with tempfile.TemporaryFile() as expanded, gzip.GzipFile(fileobj=io.BytesIO(data)) as zipped:
@@ -212,18 +233,26 @@ def unpack(data, target):
         expanded.seek(0)
         with tarfile.open(fileobj=expanded, mode="r:") as archive:
             seen = set()
+            spellings = {}
+            target = target.resolve(strict=True)
+            windows = sys.platform == "win32"
             for count, member in enumerate(archive, 1):
                 path = PurePosixPath(member.name)
                 if (
                     count > MAX_FILES or path.is_absolute() or ".." in path.parts
                     or not path.parts or "\\" in member.name or len(member.name) > 4096
-                    or any(part in {".git", ".venv", ".env", ".neko-venv"} for part in path.parts)
-                    or path in seen or not (member.isdir() or member.type in tarfile.REGULAR_TYPES)
+                    or member.size < 0 or not (member.isdir() or member.type in tarfile.REGULAR_TYPES)
                     or member.issparse()
                 ):
                     raise UpdateError("unsafe Release archive member")
-                seen.add(path)
+                parts = _windows_archive_parts(path, spellings) if windows else path.parts
+                if parts in seen or any(part in {".git", ".venv", ".env", ".neko-venv"} for part in parts):
+                    raise UpdateError("unsafe Release archive member")
+                seen.add(parts)
                 dst = target.joinpath(*path.parts)
+                resolved = dst.resolve()
+                if not resolved.is_relative_to(target) or resolved == target:
+                    raise UpdateError("unsafe Release archive path")
                 if member.isdir():
                     dst.mkdir(parents=True, exist_ok=True)
                 else:
@@ -248,7 +277,9 @@ def validate_slot(slot, manifest):
         raise UpdateError("Release build identity differs from its commit")
     if digest(slot / "requirements.txt") != manifest["deps_sha256"]:
         raise UpdateError("Release requirements SHA-256 did not match")
-    if not (slot / "frontend/dist/index.html").is_file() or not os.access(slot / "start.sh", os.X_OK):
+    launcher = ((slot / "start.ps1").is_file() if sys.platform == "win32"
+                else os.access(slot / "start.sh", os.X_OK))
+    if not (slot / "frontend/dist/index.html").is_file() or not launcher:
         raise UpdateError("Release is missing its frontend or executable launcher")
     return metadata
 
@@ -369,11 +400,11 @@ def venv_python(path):
 
 def prepare_venv(path, requirements):
     python = venv_python(path)
-    if path.exists() or path.is_symlink():
-        if path.is_symlink() or not path.is_dir():
+    if os.path.lexists(path):
+        if fs_security.is_symlink_or_reparse(path) or not path.is_dir():
             raise UpdateError("dependency cache must be a local directory")
         if (path / ".neko-ready").is_file():
-            if not os.access(python, os.X_OK):
+            if not python.is_file() or (sys.platform != "win32" and not os.access(python, os.X_OK)):
                 raise UpdateError("dependency cache is incomplete")
             return python
         shutil.rmtree(path)

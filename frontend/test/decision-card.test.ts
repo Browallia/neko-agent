@@ -148,6 +148,44 @@ function mountCard(t: TestContext, questions: DecisionQuestion[]) {
   return { container, replies, closures, render, button, click: (selector: string) => act(() => button(selector).click()) };
 }
 
+test("preference confirmation shows the exact preview and directly submits the selected option", async t => {
+  const { setLanguages } = await import("../src/i18n/index.ts");
+  await setLanguages({ ui_locale: "en", reply_language: "auto" }, false);
+  t.after(() => setLanguages({ ui_locale: "zh", reply_language: "auto" }, false));
+  const preview = "Add preference: keep <literal> text";
+  const choices = [
+    ["remember", "Save preference (recommended)"],
+    ["once", "Apply this time only"],
+    ["keep", "Don’t save"],
+  ] as const;
+  const question: DecisionQuestion = {
+    id: "q1", prompt: preview, options: choices.map(([id]) => ({ id, label: `wire label ${id}` })),
+  };
+  const { container, replies, render, click } = mountCard(t, [question]);
+  render({ inbox: true, decision: {
+    title: "wire title", status: "pending", preference_confirm: true,
+    preference_write: { tool: "manage_behavior", action: "add", content: "keep <literal> text" },
+    questions: [question],
+  } });
+  assert.equal(container.querySelector(".dc-card")?.getAttribute("aria-label"), "Confirm long-term preference update");
+  const group = container.querySelector(".dc-options[role='group']");
+  assert.equal(group?.getAttribute("aria-label"), preview);
+  assert.ok(container.textContent?.includes(preview));
+  assert.equal(container.querySelector("literal"), null);
+  assert.equal(container.querySelector("[role='radio']"), null);
+  assert.equal(replies.length, 0);
+  for (const [index, [id, label]] of choices.entries()) {
+    const selector = `.dc-option-row:nth-child(${index + 1}) .dc-option`;
+    assert.equal(container.querySelector(`${selector} .dc-option-label`)?.textContent, label);
+    click(selector);
+    assert.equal(container.querySelector(".dc-inline-confirm"), null);
+    assert.equal(replies.length, index + 1);
+    assert.deepEqual(replies[index][1], { message_id: 42, mode: "option", answers: [
+      { question_id: "q1", mode: "option", option_id: id, label: `wire label ${id}`, custom_text: "" },
+    ] });
+  }
+});
+
 test("single options only select, move the inline confirmation, and submit the current choice once while pending", t => {
   const { container, replies, render, button, click } = mountCard(t, [scope]);
   const first = ".dc-option-row:first-child";

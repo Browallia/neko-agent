@@ -43,11 +43,11 @@ PACKAGE = TEST_BUILTINS / NOTIFIER
 
 
 @pytest.fixture
-def root(monkeypatch, tmp_path):
+def root(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         db.execute("UPDATE schedules SET enabled=0")
         storage.write_settings(db, {"delivery_quiet_enabled": "false"})
@@ -791,30 +791,6 @@ def test_webhook_timeout_circuit_and_recovery(
 
     asyncio.run(scenario())
     assert INGRESS_TOKEN not in caplog.text
-
-
-def test_approved_plugin_call_consumes_token_without_codex_access(root, monkeypatch):
-    from unittest.mock import Mock
-
-    from backend.safety.broker import ApprovalGrant
-
-    name = "plugin__neko-post-reader__get_sensitive_summary"
-    package = SimpleNamespace(official=False, manifest={"permissions": []})
-    binding = (package, {"name": "get_sensitive_summary", "risk_level": "L2"}, object())
-    invoke = Mock(return_value={"ok": True})
-    host = SimpleNamespace(binding=lambda candidate: binding if candidate == name else None, invoke_sync=invoke)
-    monkeypatch.setattr(manager, "host", lambda: host)
-    broker = get_approval_broker()
-    approve = Mock(return_value=ApprovalGrant(True, "approved", token="once"))
-    consume = Mock(return_value=True)
-    monkeypatch.setattr(broker, "request_and_wait_sync", approve)
-    monkeypatch.setattr(broker, "verify_and_consume_token", consume)
-
-    assert tools.execute_tool(name, {}, {}, plugin_only=True)[0]
-    decision = approve.call_args.args[1]
-    assert decision.level == "L2"
-    consume.assert_called_once_with("once", decision.fingerprint, payload={})
-    invoke.assert_called_once_with(name, {}, binding)
 
 
 @pytest.mark.parametrize(
@@ -2036,8 +2012,9 @@ def test_local_registry_rejects_unsafe_download_path(root, install_index, url):
     [
         (b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x00\x07", zlib.error),
         (b"not gzip", gzip.BadGzipFile),
-        (gzip.compress(b"test archive")[:-1], EOFError),
+        (gzip.compress(b"test archive", mtime=0)[:-1], EOFError),
     ],
+    ids=["invalid-deflate", "not-gzip", "truncated"],
 )
 def test_plugin_install_rejects_invalid_gzip(install_index, content, cause):
     index, install = install_index

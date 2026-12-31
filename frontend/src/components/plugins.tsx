@@ -75,6 +75,7 @@ export type PluginViewMeta = {
 };
 
 export type PluginHostPreferences = {
+  owner_tools?: { enabled: boolean };
   briefing: {
     daily_enabled: boolean;
     weekly_enabled: boolean;

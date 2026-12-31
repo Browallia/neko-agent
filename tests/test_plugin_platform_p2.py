@@ -25,7 +25,7 @@ HOST_AUTH = {"Authorization": f"Bearer {HOST_TOKEN}"}
 
 
 @pytest.fixture()
-def env_root(tmp_path, monkeypatch):
+def env_root(tmp_path, monkeypatch, init_test_db):
     data = tmp_path / "data"
     data.mkdir()
     monkeypatch.setattr(config, "ROOT", data)
@@ -33,7 +33,7 @@ def env_root(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "MEM", data / "memory")
     monkeypatch.setattr(manager, "BUILTINS", tmp_path / "builtins")
     monkeypatch.setattr(web, "TOKEN", HOST_TOKEN)
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         db.execute("UPDATE schedules SET enabled=0")
     yield data

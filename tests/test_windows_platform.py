@@ -23,7 +23,7 @@ from backend.core import (
     network_addresses,
     process_control,
 )
-from backend.ops import server_ctl, server_runner
+from backend.ops import release, server_ctl, server_runner, update_deploy, win_junction
 from backend.ops import server_runtime as runtime
 
 windows = pytest.mark.skipif(sys.platform != "win32", reason="native Windows contract")
@@ -457,20 +457,272 @@ def test_process_identity_and_job_object_cleanup():
 
 
 @windows
-def test_windows_file_tools_do_not_advertise_or_run_an_unsandboxed_command(tmp_path):
+def test_windows_workspace_command_and_file_tools(tmp_path, monkeypatch):
     from backend.runtime import local_tools
 
-    tools = local_tools.LocalTools(tmp_path, env={})
+    monkeypatch.setenv("HOST_TEST_TOKEN", "not-for-the-child")
+    tools = local_tools.LocalTools(tmp_path)
     registry = tools.register_into(local_tools.ToolRegistry())
-    assert "run_command" not in registry.names()
-    assert all(item["function"]["name"] != "run_command" for item in local_tools.TOOLS)
-    with pytest.raises(PermissionError, match="Windows"):
-        asyncio.run(tools.run_command_result("echo should-not-run"))
-    with pytest.raises(PermissionError, match="Windows"):
-        tools._command_sandbox()
+    assert "run_command" in registry.names()
+    assert any(item["function"]["name"] == "run_command" for item in local_tools.TOOLS)
+    code, output = asyncio.run(tools.run_command_result("Write-Output '中文 🐈'"))
+    assert code == 0 and output.splitlines() == ["中文 🐈"]
+    code, output = asyncio.run(tools.run_command_result(
+        "Write-Output $env:USERPROFILE; Write-Output $env:TEMP; "
+        "if (Test-Path Env:HOST_TEST_TOKEN) { throw 'ambient token' }"
+    ))
+    profile, temp = map(Path, output.splitlines())
+    assert code == 0 and profile != Path.home() and temp != Path(os.environ["TEMP"])
+    assert profile.parent == temp.parent and not temp.parent.exists()
     tools.write_file("sub/data.txt", "before")
     tools.edit_file("sub/data.txt", "before", "after")
     assert (tmp_path / "sub" / "data.txt").read_text(encoding="utf-8") == "after"
+
+
+@windows
+def test_windows_command_cwd_rejects_drive_root_and_junctions(tmp_path):
+    from backend.runtime.local_tools import LocalTools
+
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    inside = workspace / "inside"
+    inside.mkdir()
+    tools = LocalTools(workspace)
+    with pytest.raises(PermissionError):
+        LocalTools(Path(workspace.anchor))
+    with pytest.raises(PermissionError):
+        tools.path("..", command_cwd=True)
+    for name, target in (("external", outside), ("internal", inside)):
+        link = workspace / name
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                       check=True, capture_output=True)
+        with pytest.raises(PermissionError):
+            tools.path(name, command_cwd=True)
+        with pytest.raises(PermissionError):
+            LocalTools(link)
+
+
+@pytest.mark.parametrize("command", [
+    "Invoke-Expression 'Write-Output ignored'", "pwsh -EncodedCommand YQ==", "reg.exe DELETE HKCU",
+    "icacls .", "certutil -urlcache", "Remove-Item -Recurse C:/", "rd /s C:/Windows",
+    "format C:", "format.com D:", "Format-Volume -DriveLetter D",
+    "rm -Recurse $env:USERPROFILE", "rmdir ~", "Start-Process something -Verb RunAs",
+    "Get-Content .\\sec`rets.json", "Get-Content native\\copilot\\config.json",
+    "Get-Content .docker\\config.json", "Get-Content .azure\\config", "Get-Content audit/safety.jsonl",
+    "Get-Content .\\nested\\.env", "Get-Content 'spaced folder\\.ENV'",
+    "Get-Content '{agent_root}/private-file'",
+])
+def test_windows_command_danger_and_credential_checks(memory_trust_home, tmp_path, monkeypatch, command):
+    from backend.runtime.local_tools import LocalTools
+
+    tools = LocalTools(tmp_path)
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    for folder in ("nested", "spaced folder"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / (".ENV" if folder.startswith("spaced") else ".env")).write_text("APP_TOKEN=test-fixture")
+    with pytest.raises(PermissionError):
+        tools._validate_command(command.format(agent_root=memory_trust_home), tmp_path)
+
+
+@pytest.mark.parametrize("script", [
+    "Get-Process | Format-Table", "Get-Process | Format-List", "Get-Date -Format yyyy",
+    "git log --format=%H", "git format-patch", "ruff format", "npm run format", "str.format()",
+])
+def test_windows_command_allows_nondisk_formatting(tmp_path, script):
+    from backend.runtime._windows_command import validate_windows_command
+
+    validate_windows_command(script, (), tmp_path)
+
+
+def test_windows_command_preflight_and_env(tmp_path, monkeypatch):
+    import base64
+
+    from backend.runtime import _windows_command as command
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "pwsh.exe").touch()
+    trusted = tmp_path / "system"
+    trusted.mkdir()
+    (trusted / "pwsh.exe").touch()
+    monkeypatch.delenv("SYSTEMROOT", raising=False)
+    assert command.resolve_powershell(workspace, os.pathsep.join(map(str, (workspace, trusted)))) == str(trusted / "pwsh.exe")
+    with pytest.raises(PermissionError):
+        command.resolve_powershell(workspace, str(workspace))
+    script = "Write-Output '中文 🐈'"
+    argv = command.build_powershell_argv("pwsh.exe", script)
+    assert argv[1:-1] == ["-NoProfile", "-NonInteractive", "-NoLogo", "-EncodedCommand"]
+    body = base64.b64decode(argv[-1]).decode("utf-16-le")
+    assert body.endswith(script)
+    assert "try { [Console]::OutputEncoding = $OutputEncoding } catch {}" in body
+    assert "[Console]::InputEncoding" not in body
+    with pytest.raises(ValueError):
+        command.build_powershell_argv("pwsh.exe", "a" * 8193)
+    with pytest.raises(ValueError):
+        command.build_powershell_argv("pwsh.exe", "🐈" * 8192)
+    with command.private_scratch() as root:
+        fs_security.verify_private_path(root, secret=True, is_dir=True)
+        env = command.build_windows_env({"Path": "tools", "Gh_ToKeN": "fixture", "HOME": "real-home"}, root)
+        assert env["PATH"] == "tools" and "GH_TOKEN" not in env
+        assert env["USERPROFILE"] == env["HOME"] == str(root / "home")
+        assert env["TEMP"] == env["TMP"] == str(root / "tmp")
+    assert not root.exists()
+
+
+def test_windows_private_scratch_retries_transient_cleanup_failure(monkeypatch):
+    from backend.runtime import _windows_command as command
+
+    delays = []
+    cleanup = command.tempfile.TemporaryDirectory.cleanup
+
+    def flaky_cleanup(scratch):
+        if len(delays) < 3:
+            raise PermissionError("temporary file is still in use")
+        cleanup(scratch)
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(command, "sleep", delays.append)
+    monkeypatch.setattr(command.tempfile.TemporaryDirectory, "cleanup", flaky_cleanup)
+    with command.private_scratch() as root:
+        assert root.is_dir()
+    assert delays == [0.05, 0.1, 0.2] and not root.exists()
+
+
+@pytest.mark.parametrize(("script", "level"), [("Write-Output 'hello'", "L0"), ("git commit -m 'fixture'", "L1")])
+def test_windows_standard_command_uses_exact_one_time_approval(memory_trust_home, tmp_path, monkeypatch, script, level):
+    from backend.core import storage
+    from backend.runtime import local_tools
+    from backend.safety.broker import ApprovalBroker
+    from backend.safety.policy import PolicyEngine, SafetyContext, safety_context
+
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(storage, "web_search_settings", lambda: SimpleNamespace(full_access=False))
+    policy = PolicyEngine()
+    broker = ApprovalBroker(policy)
+    monkeypatch.setattr("backend.safety.policy.get_policy_engine", lambda: policy)
+    monkeypatch.setattr("backend.safety.broker.get_approval_broker", lambda: broker)
+    calls = []
+
+    async def run_command(command, **kwargs):
+        calls.append(command)
+        return "finished"
+
+    tools = local_tools.LocalTools(tmp_path)
+    monkeypatch.setattr(tools, "run_command", run_command)
+    registry = tools.register_into(local_tools.ToolRegistry())
+    args = {"command": script, "cwd": "."}
+    ctx = SafetyContext(workdir=str(tools.base))
+    with safety_context(ctx):
+        baseline = policy.evaluate("run_command", args, cwd=str(tools.base))
+    assert baseline.level == level
+    if level == "L1":
+        assert baseline.suggested_rule is not None
+    call = {"function": {"name": "run_command", "arguments": args}}
+
+    request = broker.request_and_wait
+
+    async def confirm(name, decision, **kwargs):
+        assert decision.level == "L1" and decision.suggested_rule is None
+        assert decision.preview == args["command"]
+        assert decision.fingerprint == baseline.fingerprint
+        assert decision.canonical_resource == baseline.canonical_resource
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
+        create_pending = broker._create_pending_record
+
+        def capture(*args, **kwargs):
+            record = create_pending(*args, **kwargs)
+            loop.call_soon_threadsafe(ready.set_result, record)
+            return record
+
+        monkeypatch.setattr(broker, "_create_pending_record", capture)
+        approval = asyncio.create_task(request(name, decision, **kwargs))
+        pending = await asyncio.wait_for(ready, 5)
+        assert not calls
+        assert pending["command_preview"] == args["command"]
+        with pytest.raises(ValueError):
+            broker.resolve(pending["id"], "rule")
+        broker.resolve(pending["id"], "once")
+        grant = await approval
+        tokens.append(grant.token)
+        return grant
+
+    tokens = []
+    monkeypatch.setattr(broker, "request_and_wait", confirm)
+    with safety_context(ctx):
+        assert "finished" in asyncio.run(registry.execute(call))
+    assert calls == [args["command"]]
+    assert not broker.verify_and_consume_token(tokens[0], baseline.fingerprint, action="run_command",
+                                              payload=args, attempt=None, resource=baseline.canonical_resource)
+
+
+def test_windows_host_probe_executes_fixed_argv_without_shell(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from backend.agent import checks
+
+    exe = str(tmp_path / "sample.exe")
+    monkeypatch.setattr(process_control, "IS_WINDOWS", True)
+    monkeypatch.setattr(checks, "configured", lambda: {("sample.exe", "version"): exe})
+    monkeypatch.setenv("HOST_TEST_TOKEN", "host-fixture")
+    calls = []
+
+    @asynccontextmanager
+    async def launch(argv, cwd, env, **kwargs):
+        calls.append(Path(cwd))
+        assert argv == [exe, "--version"] and "HOST_TEST_TOKEN" not in env
+        assert env["TEMP"] == str(Path(cwd) / "tmp")
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"Sample 1.0\n")
+        reader.feed_eof()
+
+        async def wait():
+            return 0
+
+        yield SimpleNamespace(stdin=SimpleNamespace(close=lambda: None), stdout=reader, wait=wait)
+
+    monkeypatch.setattr(checks, "managed_process", launch)
+    for result in (checks.check_cli("sample.exe", "version"), asyncio.run(checks.watch_probe("sample.exe", "version"))):
+        assert result["ok"] and result["output"] == "Sample 1.0"
+    assert len(calls) == 2 and not any(path.exists() for path in calls)
+
+
+@windows
+@pytest.mark.parametrize("cancel", [False, True])
+def test_windows_command_reaps_descendants(tmp_path, cancel):
+    from backend.runtime.local_tools import LocalTools
+
+    pid_file = tmp_path / "pid.txt"
+    exe = getattr(sys, "_base_executable", sys.executable).replace("'", "''")
+    child_args = "-c \"import time; time.sleep(60)\""
+    # A noninteractive PowerShell process launches a child that would outlive it
+    # in the absence of a Job, and reports that child's PID before waiting.
+    command = (f"$p = Start-Process -FilePath '{exe}' -ArgumentList '{child_args}' -PassThru; "
+               "$p.Id | Set-Content pid.txt; Start-Sleep -Seconds 60")
+
+    async def scenario():
+        token = asyncio.Event()
+        task = asyncio.create_task(LocalTools(tmp_path).run_command_result(
+            command, timeout_sec=12 if cancel else 4, cancel_event=token,
+        ))
+        async with asyncio.timeout(10):
+            while not task.done():
+                if pid_file.exists() and pid_file.stat().st_size:
+                    break
+                await asyncio.sleep(0.02)
+        if cancel:
+            assert not task.done()
+            token.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert (await task)[0] is None
+        pid = int(pid_file.read_text().strip())
+        assert not process_control.process_alive(pid)
+
+    asyncio.run(scenario())
 
 
 @windows
@@ -1175,7 +1427,8 @@ foreach ($config in @($service, $example)) {
         throw "Unexpected service account permissions: $($config.service.securityDescriptor)"
     }
 }
-@{service=$service.OuterXml; example=$example.OuterXml; task=$task.Task.OuterXml} | ConvertTo-Json -Compress
+$launcher = & $installer -Manager startup-task @params
+@{service=$service.OuterXml; example=$example.OuterXml; task=$task.Task.OuterXml; launcher=$launcher} | ConvertTo-Json -Compress
 """
     result = _powershell("-Command", script, check=False)
     assert result.returncode == 0, result.stderr
@@ -1202,54 +1455,135 @@ foreach ($config in @($service, $example)) {
     assert task.findtext(".//{*}RestartOnFailure/{*}Count") == "255"
     assert task.findtext(".//{*}RestartOnFailure/{*}Interval") == "PT1M"
     assert task.findtext(".//{*}Principal/{*}LogonType") == "Password"
+    launcher = definitions["launcher"]
+    assert launcher.index("while ($true)") < launcher.index("Set-Location -LiteralPath")
+    assert "'rolling_back'" in launcher
 
 
-@windows
-@pytest.mark.parametrize("source", [False, True], ids=["release-junction", "source-checkout"])
-def test_windows_updates_are_manual_without_disabling_restart(tmp_path, monkeypatch, source):
-    import _winapi
-
+@pytest.mark.parametrize("layout,policy,readonly,can_apply", [
+    ("slot", "standalone", False, True),
+    ("slot", "requires_policy", False, False),
+    ("slot", "standalone", True, False),
+    ("checkout", "standalone", False, False),
+    ("copied", "standalone", False, False),
+])
+def test_windows_update_capabilities(tmp_path, monkeypatch, layout, policy, readonly, can_apply):
     from fastapi.testclient import TestClient
 
     from backend import app as web
     from backend.api.updates import Discovery
-    from backend.ops import release, update_deploy, updater
+    from backend.ops import updater
 
     home = tmp_path / "data"
-    root = tmp_path / ("checkout" if source else "releases/v1.0.0")
+    root = tmp_path / ("releases/v1.0.0" if layout == "slot" else layout)
     root.mkdir(parents=True)
-    if source:
+    current = tmp_path / "current"
+    if not fs_security.IS_WINDOWS:
+        monkeypatch.setattr(update_deploy, "sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setattr(win_junction, "is_junction", lambda path: path == current and path.is_symlink())
+    if layout == "checkout":
         (root / ".git").mkdir()
-    else:
-        (root / "RELEASE_META.json").write_text("{}", encoding="utf-8")
-        _winapi.CreateJunction(str(root), str(tmp_path / "current"))
+    elif layout == "slot":
+        (root / "RELEASE_META.json").touch()
+        (root / "start.ps1").touch()
+        if fs_security.IS_WINDOWS:
+            win_junction.create_junction(current, root)
+        else:
+            current.symlink_to(root)
     monkeypatch.setattr(web.config, "ROOT", home)
     monkeypatch.setattr(web.config, "PROJECT_ROOT", root)
     monkeypatch.setattr(web, "TOKEN", "")
     monkeypatch.setenv("NEKO_UPDATE_ENABLED", "1")
-    monkeypatch.setenv("NEKO_UPDATE_READONLY", "0")
+    monkeypatch.setenv("NEKO_UPDATE_READONLY", str(int(readonly)))
     discovery = Discovery()
     discovery.latest = {"version": "999.0.0"}
     monkeypatch.setitem(web.app.state._state, "update_discovery", discovery)
-    monkeypatch.setitem(web.app.state._state, "server_launch", {"policy": ("standalone", [])})
-    assert release.venv_python(root / ".venv") == root / ".venv" / "Scripts" / "python.exe"
-    assert update_deploy.deployment(root) == "external"
-    expected = "git pull --ff-only" if source else "install.ps1"
-    for action in ("apply", "rollback"):
-        with pytest.raises(updater.UpdateError, match=expected):
-            updater.launch(home / "runtime", root, action)
-    with pytest.raises(updater.UpdateError, match=expected):
-        update_deploy.stage(root, home / "runtime", discovery.latest, "test")
+    monkeypatch.setitem(web.app.state._state, "server_launch", {"policy": (policy, [])})
     client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 1234))
     info = client.get("/api/version").json()
-    assert info["update_available"] and info["can_check"] and info["can_restart"]
-    assert not info["can_apply"] and info["update_block_reason"] == "windows_manual"
-    assert expected in info["manual_update_commands"][0]
-    if source:
-        assert r"Scripts\python.exe -m pip install -r requirements.txt" in info["manual_update_commands"][1]
-    result = client.post("/api/system/update/apply")
-    assert result.status_code == 409 and expected in result.json()["detail"]
-    assert not (home / "runtime").exists()
+    assert info["update_available"] and info["can_check"]
+    assert info["can_restart"] is (not readonly and policy == "standalone")
+    assert info["can_apply"] is can_apply
+    if layout == "slot":
+        assert info["deploy_mode"] == "release_slot"
+        assert "update_block_reason" not in info and "manual_update_commands" not in info
+
+        def launch(path, project, command, *, expected):
+            assert (path, project, command, expected) == (home / "runtime", root, "apply", "999.0.0")
+            return {"status": "downloading"}
+
+        monkeypatch.setattr(updater, "launch", launch)
+        assert client.post("/api/system/update/apply").status_code == (202 if can_apply else 403 if readonly else 409)
+    else:
+        assert info["deploy_mode"] == "external" and info["update_block_reason"] == "windows_manual"
+        expected = "git pull --ff-only" if layout == "checkout" else "install.ps1"
+        assert expected in info["manual_update_commands"][0]
+        result = client.post("/api/system/update/apply")
+        assert result.status_code == 409 and expected in result.json()["detail"]
+        for command in ("apply", "rollback"):
+            with pytest.raises(updater.UpdateError, match=expected):
+                updater.launch(home / "runtime", root, command)
+        assert not (home / "runtime").exists()
+
+
+@windows
+def test_windows_live_junction_switch_recovery_and_shared_venv(tmp_path, monkeypatch):
+    current = tmp_path / "current"
+    old, new = [tmp_path / "releases" / tag for tag in ("v1.0.0", "v1.1.0")]
+    cache = tmp_path / "venvs" / ("a" * 64)
+    python = release.venv_python(cache)
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"shared interpreter sentinel")
+    for slot in (old, new):
+        slot.mkdir(parents=True)
+        (slot / "start.ps1").touch()
+        (slot / "RELEASE_META.json").touch()
+        win_junction.create_junction(slot / ".venv", cache)
+    win_junction.create_junction(current, old)
+    assert update_deploy.deployment(old) == update_deploy.deployment(current) == "release_slot"
+    win_junction.replace_junction(current, new)
+    assert current.resolve() == new.resolve()
+    # Simulate both an exception in the second rename and a hard interruption
+    # between renames, with the old active link still parked alongside current.
+    rename = Path.rename
+
+    def fail_promotion(path, destination):
+        if path.name.startswith(".current.next."):
+            raise PermissionError("injected promotion failure")
+        return rename(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail_promotion)
+        with pytest.raises(PermissionError, match="injected"):
+            win_junction.replace_junction(current, old)
+    assert current.resolve() == new.resolve()
+    current.rename(tmp_path / ".current.prev.interrupted")
+    win_junction.create_junction(tmp_path / ".current.next.interrupted", old)
+    assert not current.exists()
+    update_deploy.recover_current(tmp_path.resolve())
+    assert current.resolve() == new.resolve()
+    assert not list(tmp_path.glob(".current.*"))
+    win_junction.replace_junction(current, old)
+    win_junction.create_junction(new / "..venv.next.interrupted", cache)
+    win_junction.create_junction(new / "..venv.prev.interrupted", cache)
+    win_junction.remove_slot(new)
+    assert not new.exists()
+    assert (old / ".venv").resolve() == cache.resolve()
+    assert python.read_bytes() == b"shared interpreter sentinel"
+
+
+@windows
+def test_windows_dependency_cache_uses_base_python(tmp_path, monkeypatch):
+    assert sys.prefix != sys.base_prefix  # The Windows CI job runs in its native venv.
+    cache = tmp_path / "venvs" / ("a" * 64)
+    requirements = tmp_path / "requirements.txt"
+    requirements.touch()
+    monkeypatch.setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+    python = release.prepare_venv(cache, requirements)
+    cfg = dict(line.split(" = ", 1) for line in (cache / "pyvenv.cfg").read_text(encoding="utf-8").splitlines())
+    assert Path(cfg["home"]).resolve() == Path(sys._base_executable).resolve().parent
+    assert not Path(cfg["home"]).resolve().is_relative_to(Path(sys.prefix).resolve())
+    assert python.is_file() and (cache / ".neko-ready").is_file()
 
 
 def test_build_release_includes_windows_launch_scripts():

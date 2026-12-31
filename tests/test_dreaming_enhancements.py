@@ -296,7 +296,7 @@ def test_optional_stage_output_errors_use_stage_fallback(
     memory_trust_home, monkeypatch, output_failure
 ):
     sid = schedule_id()
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
 
     def skills(*args, **kwargs):
         if output_failure == "validation":
@@ -317,7 +317,7 @@ def test_optional_stage_output_errors_use_stage_fallback(
 
 def test_required_stage_output_error_can_retry(memory_trust_home, monkeypatch):
     sid = schedule_id()
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     collect = dreaming.build_dream_report
 
     def invalid_output(*args, **kwargs):
@@ -371,7 +371,7 @@ def test_scheduled_budget_pause_publishes_report_and_completes_slot(
         }
     )
     monkeypatch.delenv("NEKO_BUDGET_GUARD_DISABLED", raising=False)
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     attention = [{"code": "service_log_errors", "errors": 1, "critical": 0}]
     monkeypatch.setattr(dreaming_health, "check", lambda: attention)
     calls = []
@@ -625,6 +625,7 @@ def test_proposal_feedback_api_and_prompt_isolation(batch_a_home, monkeypatch):
     assert dreaming.meta()["pending_proposals"] == []
 
 
+@pytest.mark.real_storage_init
 def test_legacy_feedback_is_preserved_but_not_a_signal(batch_a_home):
     with storage.database() as db:
         before = dreaming_schedule.watermarks(db, [])
@@ -653,7 +654,8 @@ def test_pending_legacy_correction_can_still_be_accepted(memory_trust_home):
     )
 
 
-def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch):
+@pytest.mark.parametrize("checkout", ["neko-task-123", "neko-task-123-retry-2"])
+def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch, checkout):
     root = memory_trust_home
     assert dreaming_health.check(NOW) == []
     log = root / "server.log"
@@ -674,7 +676,7 @@ def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch):
     (admin / "gitdir").write_text(
         str(scratch / "rollback-orphan" / ".git"), encoding="utf-8"
     )
-    grown = root / "task_workspaces" / "neko-task-123"
+    grown = root / "task_workspaces" / checkout
     grown.mkdir(parents=True)
     (grown / ".git").write_text("gitdir: /outside/allowlist\n", encoding="utf-8")
     for path in (admin, grown):
@@ -713,7 +715,7 @@ def test_read_only_health_and_morning_attention(memory_trust_home, monkeypatch):
 def test_diagnostics_do_not_leak_into_report_or_next_morning(
     memory_trust_home, monkeypatch
 ):
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     monkeypatch.setattr(
         dreaming_health,
         "check",
@@ -760,7 +762,7 @@ def test_retry_that_started_in_window_can_publish_after_expiry(
 
 
 def test_wiki_changes_during_run_are_not_consumed(memory_trust_home, monkeypatch):
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     sid = schedule_id()
     original = routines._curate
 

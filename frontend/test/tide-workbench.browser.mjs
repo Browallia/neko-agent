@@ -103,7 +103,7 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       assert.equal(await trigger.locator(".mp-mobile-effort").textContent(), "High");
       const logo = await trigger.locator("img").getAttribute("src");
       assert.match(logo, /gemini/i);
-      assert.equal(await track.locator(".subtask-model-tag img").first().getAttribute("src"), logo);
+      assert.equal(await track.locator(".subtask-model-tag").count(), 0);
       assert.equal(await track.locator(".subtask-bar").count(), 3);
       assert.equal(await page.locator(".workspace > header, .thread, .task-track, .composer").evaluateAll(els =>
         els.every(el => el.scrollWidth <= el.clientWidth)), true, `${width}: overflow`);
@@ -116,13 +116,14 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       assert.equal(await actions.count(), 6);
       assert.ok(await actions.evaluateAll((els, phone) => els.every(el => phone ? el.offsetWidth >= 44 && el.offsetHeight >= 44 : el.offsetHeight === 24), phone));
       await track.locator(".track-heading").click();
-      assert.equal(await track.locator(".tide-fold").evaluate(el => el.inert && el.offsetHeight === 0), true);
+      assert.equal(await track.locator(".task-rail").evaluate(el => el.hidden && el.offsetHeight === 0), true);
       await track.locator(".track-heading").click();
       await track.locator(".running .subtask-bar").click();
       await page.locator(".exec-mode-bar").waitFor();
-      assert.equal(await page.locator(".exec-mode-bar [role=radio]").count(), 2);
-      await page.locator(".exec-mode-pill.steer").click();
-      assert.equal(await page.locator(".exec-mode-pill.steer").getAttribute("aria-checked"), "true");
+      assert.equal(await page.locator(".exec-mode-bar input[type=radio]").count(), 2);
+      const steer = page.getByRole("radio", { name: "立刻调整" });
+      await steer.check();
+      assert.equal(await steer.isChecked(), true);
       await page.locator(".exec-input-row textarea").fill("补充任务信息");
       await page.locator(".exec-send-btn").click();
       await page.waitForFunction(() => !document.querySelector(".exec-input-row textarea").disabled);
@@ -136,18 +137,30 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       await page.locator(".composer textarea[aria-label=消息]").fill("补充要求");
       assert.equal(await page.locator(".composer button.send").count(), 1);
       assert.equal(await page.locator(".composer .stop-reply-btn").count(), 0);
-      const stop = page.locator("#turn3 .cat-thinking").getByRole("button", { name: "停止回复" });
+      const thinking = page.locator("#turn3 .cat-thinking");
+      const stop = thinking.getByRole("button", { name: "停止回复" });
+      const face = stop.locator(".cat-thinking__stop-face");
+      assert.doesNotMatch(await thinking.textContent(), /\b\d{2}:\d{2}\b/);
       assert.equal(await stop.textContent(), "");
-      assert.deepEqual(await stop.evaluate(el => [el.offsetWidth, el.offsetHeight]), [26, 26]);
+      assert.equal(await stop.getAttribute("title"), "停止回复");
+      const targetSize = phone ? 44 : 24;
+      assert.deepEqual(await stop.evaluate(el => [el.offsetWidth, el.offsetHeight]), [targetSize, targetSize]);
+      assert.deepEqual(await face.evaluate(el => [el.offsetWidth, el.offsetHeight]), [24, 24]);
       await page.locator(".cat-thinking__toggle").focus();
       await page.keyboard.press("Tab");
-      assert.ok(await stop.evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineWidth === "2px"));
+      assert.ok(await stop.evaluate(el => el.matches(":focus-visible")));
+      assert.equal(await face.evaluate(el => getComputedStyle(el).outlineWidth), "2px");
       const cancel = page.waitForRequest("**/api/chat/3/cancel");
-      await page.locator(".stop-reply-btn").click();
+      if (phone) {
+        // Exercise the transparent hit area outside the visible circle.
+        await thinking.locator(".stop-reply-btn").click({ position: { x: 4, y: 22 } });
+      } else {
+        await page.keyboard.press("Enter");
+      }
       assert.equal((await cancel).method(), "POST");
       assert.equal(await page.locator(".composer textarea[aria-label=消息]").inputValue(), "补充要求");
       await page.locator(".cc-trigger").click();
-      assert.equal(await page.locator(".cc-breakdown dd").nth(1).textContent(), "2,200");
+      assert.equal(await page.locator(".cc-breakdown dd").nth(1).textContent(), "2.2K");
       await page.keyboard.press("Escape");
       if (phone) await page.locator("header .brand").click();
       const nav = page.locator("aside");

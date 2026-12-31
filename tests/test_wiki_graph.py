@@ -20,6 +20,7 @@ def _compile(http_client, title: str, content: str, space: str = "work") -> dict
     return resp.json()
 
 
+@pytest.mark.real_storage_init
 def test_wiki_links_schema_migration_idempotent(env_home):  # noqa: F811
     """Legacy wiki_links tables without relation columns migrate cleanly and idempotently."""
     with storage.database() as db:

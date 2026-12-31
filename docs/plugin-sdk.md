@@ -11,8 +11,9 @@
 ```
 
 - `python_inproc` 只用于受信代码。同步调用由工作线程执行；超时不会强制终止线程，异步代码仍须主动让出事件循环。需要硬超时或崩溃隔离时选择 `python_process`，不能把不受信任的旧插件直接当作进程插件加载。
-- 进程模式不回退到进程内执行。Linux 上可使用支持用户和网络命名空间的 Bubblewrap。其他平台可设置 `NEKO_PLUGIN_SANDBOX_IMAGE` 指向本机 Podman 或 Docker 中预先准备的受信 Linux 镜像（提供 `python`，版本符合宿主最低要求）；宿主不自动拉取镜像。镜像不得内置凭据。
-- 进程只接收快照、公共 SDK、非密配置与调用参数，不挂载宿主工作区或数据库，不继承宿主令牌。通过标准输入输出传输换行分帧的 JSON-RPC 2.0，`initialize` 协商协议版本 1。每代进程串行执行，超时或协议异常会终止该代并撤下工具，手动重载建立新进程，不重放原请求。
+- 进程模式不回退到进程内执行。Linux 上可使用支持用户和网络命名空间的 Bubblewrap。其他平台可设置 `NEKO_PLUGIN_SANDBOX_IMAGE` 指向本机 Podman 或 Docker 中预先准备的受信 Linux 镜像（提供 `python`，版本符合宿主最低要求）；宿主不自动拉取镜像。镜像不得内置凭据。配置镜像后，如果镜像无效或任何容器步骤失败，宿主不会退回原生模式。
+- Windows 未配置镜像时，无需 Docker 或 Podman 即可运行官方或已审批且无待确认权限升级的进程插件。插件使用私有 NTFS 暂存目录、精简环境和 Windows Job Object（限制内存、禁止创建子进程并限制 UI，宿主退出时清理进程）。这不是文件系统或网络沙箱：代码仍以宿主账户运行，只能用于受信代码。设置 `NEKO_PLUGIN_SANDBOX_REQUIRED=1` 可禁止 Windows 原生模式。
+- 进程只接收快照、公共 SDK、非密配置与调用参数，不继承宿主令牌；容器和 Bubblewrap 模式不挂载宿主工作区或数据库。通过标准输入输出传输换行分帧的 JSON-RPC 2.0，`initialize` 协商协议版本 1。每代进程串行执行，超时或协议异常会终止该代并撤下工具，手动重载建立新进程，不重放原请求。
 - v1 支持工具、事件钩子、设置动作与 API 型 provider。`ctx.http` 代理缓冲的公网请求，仍由宿主校验网络权限（响应上限 1 MiB）。不传输原生 CLI profile、服务句柄、宿主密钥或任意宿主方法；依赖这些对象、路由器、存储或私有导入的插件需要适配，不能只改类型。不要将访问令牌放入普通配置。
 - `max_concurrency` 默认 4、范围 1–16。普通插件超额时立即拒绝，支持独立会话的插件可短暂等待，详见下文。`timeout_sec` 范围 1–120 秒。工具结果和单个 RPC 帧上限 2 MiB，插件 HTTP 接口响应上限 16 MiB。进程内 `ctx.http` 的出站限制见下文。
 
@@ -198,10 +199,18 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 
 ## 1.7.0 独立会话与事件回执
 
+- 需要将已排队的多条用户消息合成一次答复时，先检查 `ctx.runtime.supports_input_batch`。向 `run_turn` 传入按登记顺序排列的 `input_batch`，每项为 `[request_id, text]`，本轮编号和正文使用最后一条。只合并同一会话未领取的用户输入。重复、乱序或任一条无法核验时整批拒绝，不消费其中任何一条。消息队列和答复提交由插件管理。
+- `ctx.runtime.supports_owner_resume(provider)` 报告原生会话续接能力。指定 `native_session_id` 和 `require_session` 后，若宿主明确报告 `meta.session_unavailable`，本次输入尚未提交到这条原生会话。清除旧绑定，等待用户新指示，避免自动重放。其他失败不能推断输入未执行。
+- 宿主的插件偏好默认关闭本机工具。启用后，受信工作台可通过 `PluginRequest.userInput` 传递原生发送事件与输入框。宿主验证同源请求、目标会话与正文，批量发送时逐条核验。普通 HTTP、主聊转达、外部事件和回执没有本机工具授权。工具使用原有目录、MCP 和审批规则，关闭后阻止后续调用。
+- 具备历史权限的受信工作台可在用户操作时通过 `userAction` 请求会话选择页。只有对应的交互式请求能调用 `ctx.runtime.codex_session_choices(query=..., workdirs=..., offset=...)`。元数据仅用于用户选择，预览和关联限用户指定的会话。不要把目录发给模型。旧宿主隐藏选择器。不得由此取得原会话发送权限。
+- 可选的 `supports_readonly_followup` 表示已确认的交办只能在后续事件中作为背景，不能授予交互权限。
+- 独立会话选模型时用 `ctx.runtime.available_owner_routes()`。它按执行器的能力筛选当前模型目录，不影响普通任务的 `available_routes()`。目录不授予权限，执行时仍会重新检查。
 - 需要独立会话的插件同时申请 `runtime:invoke` 和 `runtime:owner`。在 `ctx.runtime.run_turn` 的任务中传入本插件内的 `owner_id` 和稳定的请求 UUID `request_id`。宿主按插件 ID 和会话 ID 分隔任务。执行中的子任务无法再委派。插件可通过 `ctx.runtime.list_tasks(owner_id)` 查询本会话任务。
 - 独立会话和插件接口分别计数。每个插件最多同时执行 4 轮，等待确认也计入这 4 轮。同一会话按提交顺序串行处理，排队时不会消耗用户输入或模型预算。运行和排队合计达到 64 轮后，新请求返回 `meta.deferred`，调用方可稍后用原请求编号重试。停用插件会取消运行和排队中的会话。
 - 有 `runtime:owner` 权限的插件，其接口、工具调用和活动响应流共用 `max_concurrency`。上限大于 1 时，GET 和 HEAD 请求留出一个名额供停止等操作使用。超额时最多 32 个调用可等待 250 毫秒，超出等候人数或时间会收到 429。仅在处理函数开始前等待，不自动重复执行。
-- 用户在工作台发送消息或主会话转交要求时，入队前调用 `ctx.runtime.bind_session_input(owner_id, request_id, text)`。工作台用 JSON POST 提交 UUID 和正文。执行时在 `run_turn` 传入同一编号和 `input_text`。宿主核对本次调用、会话和正文，每条消息只处理一次。任务回执沿用 `delivery_id`，无需重新登记。普通事件可以汇报，不自动获得派发权。
+- 用户在工作台发送消息或主会话转交要求时，入队前调用 `ctx.runtime.bind_session_input(owner_id, request_id, text)`。工作台用 JSON POST 提交 UUID 和正文。执行时在 `run_turn` 传入同一编号和 `input_text`。宿主核对本次调用、会话和正文，每条消息只处理一次。任务回执沿用 `delivery_id`，无需重新登记。外部事件和任务回执只用于查阅和汇报。即使关联了已确认的交办，宿主也不会让这些轮次续接用户的原生会话、继承交互审批、联网、修改数据或派发任务。
+- 宿主在同一事务中处理输入领取和本轮预算预留。若预留时预算不足，`run_turn` 返回 `meta.budget_blocked = true`，原输入仍可在预算恢复后使用。其他错误不能据此推断输入未消费。
+- 用户直接交办时，`get_subtask_result` 可传 `include_in_reply=true`，表示准备在答复中汇报该结果。成功答复的 `meta.reply_results` 列出本轮已读取且有结果的已完成任务，每项是任务编号和执行次数。插件须在真正保存答复的同一事务内记录这些引用。仅对无追加指示的单任务回执按相同任务和执行次数去重，失败、取消或空答复均不计入。
 - `workdir` 是默认起点。负责人可在用户交办范围内选择其他真实目录，插件工具可用 `ctx.runtime.caller_has_input()` 检查本次调用是否关联交办。执行仍沿用宿主的工作树和审批策略。
 - 插件工具可声明 `"owner_binding": {"id": "note_id", "omit": ["folders"]}`。宿主从提供给该会话的参数中去掉这些字段，调用时注入当前会话 ID。仅限此类会话的工具再声明 `"scope": "owner"`。其他工具仍按原规则对主会话开放。
 - 结果经 `on_task_delivery(owner_id, payload)` 回传。按 `delivery_id` 去重，返回 `accepted: true` 和 `status`。处理中返回 `queued` 或 `running`，终态为 `done`、`failed` 或 `archived`。停用后暂停转发，重新启用后继续。初始化时清理超过 30 天的终态回执及调用响应，保留请求指纹避免重复执行。
@@ -218,39 +227,6 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 | `runtime:codex_history` | `ctx.runtime.codex_history_home()` | 返回本机历史目录。插件必须限制到用户指定的会话，只读打开索引，不得读取凭据。 |
 
 这两项是受信任的进程内插件权限。宿主检查当前授权和实例，插件仍需核对用户指定的目录与会话。授权历史查阅不代表可以向原会话发送消息。
-
-### 宿主会话与后台任务
-
-独立会话和主会话使用同一个模型运行入口，沿用宿主当前的执行权限、联网配置和审批策略。两者各自提供工作目录、上下文和应用工具。项目负责人负责排查、协调和验收，正式代码修改默认通过 `dispatch_subtask` 派发。这个分工不构成文件写入限制，开启完全访问前请确认工作目录和授权范围。
-
-支持 `live_input_version == 1` 的宿主默认提供 `live_session(owner_id)`。用户插话时，宿主按顺序合并尚未处理的要求，并使旧执行失效。插件通过 `finish()` 提交最终答复后才能续接原生线程。插件重载或切换模型、目录后，从项目资料恢复上下文。旧客户端仍可使用 `bind_session_input`，同一项目启用即时输入后不能混用两种接口。
-
-即时会话中，负责人可以在调用 `get_subtask_result` 时设置 `include_in_reply=true`，将已完成的结果引用附在本轮用户答复中。插件提交这条答复后，传入 `skip_seen_receipt=True` 处理同一任务、同一次执行的普通回执时，宿主返回 `meta.receipt_seen`。插件应确认回执，不再插入助手消息。仅查看结果、答复失败或中断时仍会投递。多任务回执、需要确认的事项和已安排的后续工作独立处理。
-
-`on_step` 中的任务进度包含 `kind=task`、`task_id`、`attempt` 和面向用户的 `title`。请求失败时，`meta.failure_kind` 可取 `quota_exhausted`、`login_required`、`model_unavailable` 或 `temporary`。未识别的错误可以没有此字段。切换模型后应让用户核对原要求及已经执行的操作，避免重复写入。
-
-用户直发消息和有原交办的任务回执使用相同的应用工具。外部事件本身不能授予新权限。缺少原交办时，宿主在隔离环境中分析所给资料，不提供项目工具或复用原生线程。主会话的事件分诊可以使用宿主已核实的事件引用派发只读任务。
-
-实时会话的临时授权跨正常答复保留。停止、打断、暂停或退出即时输入时清除。插件自行管理暂停期间的收件箱时，可调用支持该方法的宿主提供的 `end_session()` 结束当前执行并清除授权，保留排队消息。需要丢弃未处理的输入时使用 `pause()`。
-
-`run_turn` 的 `on_delta("")` 表示清空预览，后续文本从头累加。`on_step` 接收含 `title` 的进展。插件应始终提供完整上下文，另可通过任务字段 `resumed_context=(prompt, messages)` 提供续接用的增量。宿主仅在上一轮已提交、原生会话编号和运行配置均匹配时选用增量。
-
-### 指定 Codex 会话的查阅与关联
-
-同时申请 `runtime:invoke`、`runtime:owner` 和 `runtime:codex_history`。两个工具都声明 `"owner_binding": {"id": "project_id"}`，不使用网络。项目会话的 `project_id` 由宿主注入。调用时必须仍是已授权的同一插件实例。
-
-| 工具 | 参数 | 风险与副作用 | SDK 操作 |
-| --- | --- | --- | --- |
-| `read_codex_session` | `session_id`，可选 `before`，主会话省略 `project_id` | `L0`、`none` | `read` |
-| `link_codex_session` | `session_id`、`project_id`、整数 `expected_revision` | `L1`、`write` | `link` |
-
-用户可发送“查阅 codex://threads/<完整 UUID>”或“关联 <完整 UUID> 到项目 A”。A 为项目编号。项目会话可用“关联 <完整 UUID> 到当前项目”。请把工具参数中的 UUID 转成带连字符的小写形式。宿主核对用户直接提供的编号和当前调用参数。消息中的动词不授予权限，关联操作按工具声明审批。缺少操作或目标时询问用户，避免自动重试。关联调用可以返回第一页和最新版本。已关联记录继续由 `inspect_project` 核对当前项目和关联。
-
-受信任工作台（`trusted_esm`）在原生提交、点击或回车事件回调内，清空输入框前调用 `bridge.api.fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({request_id, text: editor.value.trim()}), userInput: {event, editor}})`。React 使用 `event.nativeEvent`。`editor` 是当前输入框，路由唯一的路径参数为项目编号。沿用 `bind_session_input` 和 `run_turn`，两处传同一正文和请求编号。普通插件 API、桌面桥、模型转交、事件与回执不产生此授权。
-
-在读取正文、写入关联前及返回内容前调用 `ctx.runtime.require_codex_session_access(session_id, operation=operation, project_id=project_id)`，主会话纯读时项目传 `None`。成功返回 `None`，拒绝抛出 `PermissionError`。缺少此方法时提示升级宿主，禁止转用目录权限执行新工具。旧版合并工具沿用原审批。
-
-插件负责项目可见性、归档、版本、关联和数量限制。解除关联时调用 `ctx.runtime.invalidate_codex_session_access(session_id, project_id=project_id)`，使该项目和 UUID 的待处理与执行中授权失效。提交和返回前仍需复查数据库。宿主不保存历史正文，授权仅用于当前交办，插件重载后失效。
 
 ### 独立会话接续已确认的工作
 

@@ -16,7 +16,8 @@ def test_personal_context_excludes_project_and_local_tasks(batch_a_home):
              (2, None, 'neko-plugin-dev-projects/proj-1', 'private-project', 0),
              (3, 1, 'main', 'private-analysis', 1)],
         )
-        for text in (str(storage.context_messages(db, "system", "next", "work")), harness.active_ledger(db)):
+        envelope = harness.assemble_prompt(db, domain="work", turn={"id": 2}, text_for_model="next")
+        for text in (str(storage.context_messages(db, "system", "next", "work")), envelope.full_system_prompt):
             assert "personal-visible" in text
             assert "private-project" not in text and "private-analysis" not in text
         db.execute("UPDATE subtasks SET status='done' WHERE id IN (2,3)")

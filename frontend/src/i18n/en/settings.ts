@@ -300,7 +300,7 @@ export default {
   "继续聊天并推迟重启": "Keep chatting and defer restart",
   "暂停领取新任务，等待正在执行的任务安全结束后重启？": "Pause new tasks and restart after active work finishes safely?",
   "安全暂停任务并重启": "Pause safely and restart",
-  "等待前置节点 {0}，完成后可重试": "Waiting for {0}. Retry when finished.",
+  "另一项相关操作正在处理，请稍后重试": "A related action is still in progress. Please try again shortly.",
   "正在提交选择": "Submitting choice",
   "选择已排队": "Choice queued",
   "正在处理选择": "Processing choice",

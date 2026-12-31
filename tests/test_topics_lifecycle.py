@@ -781,6 +781,7 @@ def test_pointers_and_wiki_expansion_use_different_activity_windows(
         assert seen == ["进展呢 最新发布进展 近期复盘结果"]
 
 
+@pytest.mark.real_storage_init
 def test_migration_preserves_unattributed_legacy_completion_and_title_lock(env_home):
     now = datetime.now(UTC)
     with storage.database() as db:

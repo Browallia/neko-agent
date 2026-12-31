@@ -61,7 +61,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "dispatch_subtask",
-            "description": "Dispatch a background task.",
+            "description": "Queue subtask.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -77,14 +77,14 @@ TOOLS = [
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "Default execute; otherwise no repo edits. "
-                            "full_access: temp files; browser use if enabled."
+                            "Default execute; else no repo edits. "
+                            "full_access: temp files/browser use if enabled."
                         ),
                     },
                     "task_kind": {
                         "type": "string",
                         "enum": ["simple", "complex", "code"],
-                        "description": "simple for lookup or writing, complex for analysis, code for development.",
+                        "description": "simple: lookup/writing; complex: analysis; code: dev.",
                     },
                     "target_provider": {
                         "type": "string",
@@ -96,18 +96,18 @@ TOOLS = [
                     },
                     "target_effort": {
                         "type": "string",
-                        "description": "low/medium/high/xhigh; omit for auto.",
+                        "description": (
+                            "Routine execute/code (fixes, unit tests, merge/push): omit for medium. "
+                            "High only: complex architecture or hard root causes."
+                        ),
                     },
                     "workdir": {
                         "type": "string",
-                        "description": (
-                            "CLI cwd (absolute repo root for worktrees); "
-                            "reuse prior cwd or omit if it was omitted."
-                        ),
+                        "description": "Absolute worktree root. Reuse cwd; omit if it was omitted.",
                     },
                     "base_ref": {
                         "type": "string",
-                        "description": "Git base: local branch or full SHA; default current branch/HEAD.",
+                        "description": "Local branch/full SHA; default current branch/HEAD.",
                     },
                     "fresh_session": {
                         "type": "boolean",
@@ -230,7 +230,7 @@ TOOLS = [
         "function": {
             "name": "send_subtask_message",
             "description": (
-                "Add to or steer a running task, or resume a finished, failed or stopped task. Prefer this to dispatch for same-topic follow-ups."
+                "Sync new user preferences/constraints or verified findings to affected running tasks within scope; also resumes closed tasks."
             ),
             "parameters": {
                 "type": "object",
@@ -398,7 +398,10 @@ TOOLS = [
                         "type": "string",
                         "description": "Brief difference; for behavior/profile edits, supply preference_write separately",
                     },
-                    "preference_write": preference_writes.SCHEMA,
+                    "preference_write": {
+                        **preference_writes.SCHEMA,
+                        "description": "Copy the blocked preference_write verbatim. Omit preference_conflict for a simple save confirmation.",
+                    },
                     "title": {
                         "type": "string",
                         "description": "Max 24 chars",

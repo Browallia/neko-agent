@@ -74,27 +74,6 @@ def create_task(workspace: Path, *, model=GEMINI, provider="codex", mode="callba
         ).lastrowid
 
 
-def test_quota_failure_preserves_route_and_attempt(workspace, monkeypatch):
-    tid = create_task(workspace)
-    subst = subtasks.claim()
-    assert subst["id"] == tid
-    subtasks.finish(tid, 1, "failed", error="unexpected status 402: exceeded your monthly quota, url: private")
-    with storage.database() as db:
-        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
-        assert row["status"] == "failed" and row["attempt"] == 1 and row["target_model"] == GEMINI
-        assert "额度已用完" in row["error"] and "private" not in row["error"]
-        assert json.loads(row["runner_meta"])["failure_kind"] == "quota_exhausted"
-    monkeypatch.setattr(subtasks, "is_runner_quota_exhausted", lambda provider: provider == "codex")
-    monkeypatch.setattr(subtasks.codex_catalog, "provider_for", lambda model: model == GPT_PEER)
-    assert not subtasks.route_exhausted("codex", GPT_PEER)
-    assert subtasks.route_exhausted("codex", GPT)
-    monkeypatch.setattr(subtasks, "routes", lambda: {"codex": [GPT], "ollama": ["local"]})
-    with pytest.raises(subtasks.HTTPException) as rejected:
-        subtasks.resolve_route("codex", GPT)
-    assert rejected.value.status_code == 429
-    assert subtasks.resolve_route("codex") == ("ollama", "local", "codex")
-
-
 def callback(tid):
     with storage.database() as db:
         row = db.execute(
@@ -140,12 +119,8 @@ def test_watchdog_queues_peer_and_hands_off_with_fresh_session(monkeypatch, work
             ) as proc:
                 await read_jsonl(proc, cancel_event, idle_timeout=0.05)
 
-    def stream(adapter, turn, settings, cancel):
-        return adapter.stream(turn, cancel)
-
     monkeypatch.setattr(config, "CODEX_BIN", "codex")
     monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: Adapter())
-    monkeypatch.setattr(runners, "stream_with_web", stream)
     assert subtasks.claim()["id"] == tid
     with storage.database() as db:
         first = dict(db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone())

@@ -20,7 +20,7 @@ SSE = {"Accept": "text/event-stream"}
 
 
 @pytest.fixture
-def agent_home(monkeypatch, tmp_path):
+def agent_home(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -31,7 +31,7 @@ def agent_home(monkeypatch, tmp_path):
     monkeypatch.setattr(organizer, "submit", lambda turn: None)
     monkeypatch.setattr(web.app.state, "chat_scheduler", None, raising=False)
     monkeypatch.setattr(web.app.state, "chat_execution", None, raising=False)
-    storage.init()
+    init_test_db()
 
 
 def _client():
@@ -733,6 +733,7 @@ def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monke
     asyncio.run(verify())
 
 
+@pytest.mark.real_storage_init
 def test_memory_search_backfills_legacy_rows_and_updates_reply(agent_home):
     import sqlite3
 
@@ -1588,7 +1589,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, tmp_path, auxiliar
             assert set(json.loads(cmd[2])["permissions"]["deny"]) == AGY_DENY
             assert cmd[3:] == [
                 "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false",
-                "--log-file", str(tmp_path / "acp.log"), "--cli-log-file", str(tmp_path / "cli.log"),
+                "--log-file", str(tmp_path / "acp.log"),
             ]
         else:
             assert cmd[-2:] == ["acp", "--sandbox"]
@@ -1601,6 +1602,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, tmp_path, auxiliar
                 {
                     "method": "session/update",
                     "params": {
+                        "sessionId": "acp-sess-123",
                         "update": {
                             "sessionUpdate": "agent_message_chunk",
                             "content": {"type": "text", "text": "这是一张截图。"},
@@ -1626,6 +1628,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, tmp_path, auxiliar
                 ]
                 if not usage_data:
                     self.notifs.append({"method": "session/update", "params": {
+                        "sessionId": "acp-sess-123",
                         "update": {"sessionUpdate": "usage_update", "used": 210},
                     }})
                 return {"usage": usage_data}
@@ -1711,6 +1714,7 @@ def test_multipart_turn_stream_history_download_and_interrupted_followup(agent_h
     assert observed == [[("image/png", PNG), ("image/jpeg", JPEG)]] * 2
 
 
+@pytest.mark.real_storage_init
 @pytest.mark.parametrize("has_file_path", [False, True])
 def test_legacy_attachments_migrate_in_place(agent_home, has_file_path):
     with storage.database() as db:
@@ -2236,4 +2240,79 @@ def test_large_attachment_and_codex_frame(agent_home, monkeypatch):
         async with _client() as client:
             response = await client.post('/api/chat/upload', files={'file': ('image.png', PNG.ljust(limit, b'x'), 'image/png')})
             assert response.json() == {'sizes': [limit]}
+    asyncio.run(verify())
+
+
+@pytest.fixture
+def quote_source(agent_home):
+    reply = "开头。适合引用的一句。结尾。" + "长" * 510
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived) VALUES(?,?,datetime('now'),0)",
+            ("请解释这段话", reply),
+        ).lastrowid
+    return mid, reply
+
+
+def test_read_quote_excerpt_cleans_and_redacts_before_limiting(quote_source):
+    from backend.core.reply_limits import QUOTE_EXCERPT_MAX_CHARS
+
+    mid, reply = quote_source
+    assert web.read_quote(mid, "assistant") == reply
+    assert web.read_quote(mid, "assistant", " \u200b\t\n") == reply
+    assert web.read_quote(mid, "assistant", " \t第一列\t第二列\r\n\u200b下一行\x03 ") == "第一列 第二列\n下一行"
+    with pytest.raises(web.HTTPException) as error:
+        web.read_quote(mid, "assistant", "坏\x00字符")
+    assert error.value.status_code == 400
+
+    start = "📝" * (QUOTE_EXCERPT_MAX_CHARS - 12) + " 密码是 "
+    secret = "Abc!9xK2mP7q"
+    redacted = start + "[已脱敏]"
+    assert web.read_quote(mid, "assistant", start + secret) == redacted
+    assert web.read_quote(mid, "assistant", start + secret + "。以后还有正文") == (
+        (redacted + "。以后还有正文")[:QUOTE_EXCERPT_MAX_CHARS - 1] + "…"
+    )
+
+
+@pytest.mark.parametrize("multipart", [False, True], ids=["json", "multipart"])
+def test_chat_quote_excerpt_round_trip(quote_source, multipart):
+    mid, original = quote_source
+
+    async def verify():
+        async with _client() as client:
+            for extra, expected in [({}, original), ({"quoted_text": "适合引用的一句。"}, "适合引用的一句。")]:
+                body = {"provider": "local", "text": "你好", "reply_to": mid, "quoted_role": "assistant", **extra}
+                response = (await client.post("/api/chat/upload", data=body, files={"file": ("image.png", PNG)})
+                            if multipart else await client.post("/api/chat/send", json=body))
+                assert response.status_code == 200, response.text
+                turn = response.json()["turn"]
+                assert (turn["reply_to"], turn["quoted_role"], turn["quoted_text"]) == (mid, "assistant", expected)
+                assert expected in web._base_model_text(turn)
+                with storage.database() as db:
+                    assert db.execute("SELECT quoted_text FROM messages WHERE id=?", (turn["id"],)).fetchone()[0] == expected
+
+    asyncio.run(verify())
+
+
+def test_chat_quote_excerpt_requires_an_eligible_source(quote_source):
+    mid, _ = quote_source
+    with storage.database() as db:
+        empty = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived) VALUES('问题','',datetime('now'),0)",
+        ).lastrowid
+        briefing = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived,morning_briefing) VALUES('','摘要',datetime('now'),0,'{}')",
+        ).lastrowid
+
+    async def verify():
+        async with _client() as client:
+            body = {"provider": "local", "text": "你好", "quoted_role": "assistant", "quoted_text": "摘要"}
+            for source, status in [(None, 422), (0, 422), (9999, 404), (empty, 400), (briefing, 404)]:
+                response = await client.post("/api/chat/send", json={**body, "reply_to": source})
+                assert response.status_code == status, response.text
+            bad_value = {"password": "Abc!9xK2mP7q"}
+            response = await client.post("/api/chat/send", json={**body, "reply_to": mid, "quoted_text": bad_value})
+            assert response.status_code == 422
+            assert bad_value["password"] not in response.text
+
     asyncio.run(verify())

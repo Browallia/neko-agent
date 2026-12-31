@@ -23,8 +23,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 
 from backend.core import auth_token, events, fs_security, process_control
+from backend.ops import restart_suggestion, update_gate
 from backend.ops import server_runtime as runtime
-from backend.ops import update_gate
 from backend.ops.terminal_qr import render_terminal_qr
 from backend.safety.secret_detector import redact_secrets
 
@@ -286,12 +286,19 @@ async def handle_control(path, policy, reader, writer, app=None, *, control_secr
             response = {"status": "switching"}
         elif payload.get("action") == "restart":
             tid = payload.get("triggered_by_subtask_id")
-            if type(tid) is int and 0 < tid < 2**63:
-                # Untrusted worker input is a suggestion only. Only a fresh,
-                # authorized user restart may schedule the helper.
-                events.publish("restart_suggested", tid)
-            options = validated_options(payload)
-            response = await schedule(path, server, policy, options, app=app)
+            if (type(tid) is int and 0 < tid < 2**63 and payload.get("proposal_id") is None
+                    and not (payload.get("force") or payload.get("force_kill") or payload.get("expected_version"))):
+                # This branch never schedules a restart or grants approval.
+                options = validated_options({**payload, "triggered_by_subtask_id": None})
+                events.publish(restart_suggestion.STATUS, tid)
+                await asyncio.to_thread(restart_suggestion.record, path, tid, payload.get("subtask_attempt"))
+                message = "Restart suggested in the web UI. No restart was scheduled; the user must initiate it."
+                if options["delay"]:
+                    message = "Subtasks cannot use --delay. " + message
+                response = {"status": restart_suggestion.STATUS, "message": message}
+            else:
+                options = validated_options(payload)
+                response = await schedule(path, server, policy, options, app=app)
         elif payload.get("action") == "drain":
             set_control_drain(path, payload, app)
             response = {"status": "ok"}
@@ -1138,6 +1145,9 @@ def main():
                     raise RestartError("invalid worker identity")
                 options["triggered_by_subtask_id"] = int(subtask_id)
                 options["proposal_id"] = args.proposal_id
+                attempt = os.getenv("NEKO_SUBTASK_ATTEMPT", "")
+                if re.fullmatch(r"[0-9]{1,19}", attempt):
+                    options["subtask_attempt"] = int(attempt)
             server = runtime.read_json(path / "server.json")
             if not runtime.has_identity(server):
                 raise RestartError("server registration is missing a valid process identity")
@@ -1154,6 +1164,8 @@ def main():
                     reconcile_status(path)
                     time.sleep(POLL)
         print(json.dumps(result))
+        if args.command == "restart" and result["status"] == restart_suggestion.STATUS:
+            return int(bool(args.delay))
         return int(result["status"] in UNSUCCESSFUL)
     except RestartError as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}), file=sys.stderr)

@@ -10,6 +10,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from backend.agent import cli_chat
 from backend.core import config, storage, telemetry
 from backend.core.web_search_config import WebSearchConfig
 from backend.runtime import app_mcp, web_routing
@@ -79,6 +80,13 @@ for raw in sys.stdin:
     if text == 'search-rejected' and native_web:
         send(type='result', subtype='error', session_id=sid, is_error=True, errors=['WebSearch unsupported'])
         continue
+    if 'REPLAY-TOOL:' in text:
+        name = text.split('REPLAY-TOOL:', 1)[1].split()[0]
+        block = {'type': 'tool_use', 'id': 'call-1', 'name': name, 'input': {'action': 'list'}}
+        send(type='stream_event', event={'type': 'content_block_start', 'index': 0, 'content_block': block})
+        send(type='stream_event', event={'type': 'content_block_stop', 'index': 0})
+        send(type='assistant', message={'content': [block]})
+        send(type='tool_result', tool_use_id='call-1', content='tool result')
     send(type='result', subtype='success', session_id=sid, result='ok')
 ''')
     script.chmod(0o700)
@@ -123,6 +131,29 @@ def assert_reaped(conn):
     assert not conn.directory.exists()
 
 
+@pytest.mark.parametrize(("name", "expected"), [
+    ("mcp__neko_app__search_tools", ()),
+    ("mcp__neko_app__manage_behavior", ()),
+    ("mcp__example__search_tools", ("native:mcp",)),
+    ("WebSearch", ("native:web",)),
+])
+def test_tool_identity_survives_every_claude_stream_frame(fake, monkeypatch, name, expected):
+    adapter, _, _ = fake
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: adapter)
+    text = f"REPLAY-TOOL:{name}"
+    with storage.database() as db:
+        mid = db.execute("INSERT INTO messages(content, reply, created_at, archived) VALUES(?, '', CURRENT_TIMESTAMP, 0)", (text,)).lastrowid
+    events = list(cli_chat.stream(
+        "claude", "default", [{"role": "user", "content": text}], [],
+        mcp_turn_ctx={"turn": {"id": mid, "_non_user_turn": False}},
+        web_settings=WebSearchConfig.parse({"web_search_mode": "native"}),
+    ))
+    assert any(event.get("delta") == "ok" for event in events)
+    with storage.database() as db:
+        assert storage.turn_taint_sources(db, mid) == expected
+        assert db.execute("SELECT tainted FROM native_session_trust").fetchone()[0] == bool(expected)
+
+
 def test_main_slot_hit_and_excludes_other_turns(fake):
     adapter, turn, log = fake
 
@@ -133,7 +164,7 @@ def test_main_slot_hit_and_excludes_other_turns(fake):
             assert first.meta == {"resumed": False, "resident_reused": 0}
             hot = await drain(adapter, replace(turn, session_id=first.value))
             assert hot.value == first.value and hot.meta == {"resumed": True, "resident_reused": 1}
-            for fields in ({"main_session": False}, {"subtask_id": 1},
+            for fields in ({"main_session": False}, {"subtask_id": 1}, {"owner_tools": True},
                            {"auxiliary": True}, {"isolated_checkout": True}):
                 e = await drain(adapter, replace(turn, **fields))
                 assert "resident_reused" not in e.meta

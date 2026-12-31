@@ -14,9 +14,9 @@ _current = ContextVar("session_input", default=None)
 
 
 @contextmanager
-def incoming(package, fields, subjects, *, message_id=None, user_text=None, source=None, reference=None, direct=False):
+def incoming(package, fields, subjects, *, message_id=None, interactive="", direct=False):
     """Bind one inbox item during a user request, decision or main tool call."""
-    entry = [package, dict(fields), tuple(subjects), message_id, source, reference, user_text, direct]
+    entry = [package, dict(fields), tuple(subjects), message_id, interactive, direct]
     token = _current.set(entry)
     try:
         yield
@@ -25,40 +25,23 @@ def incoming(package, fields, subjects, *, message_id=None, user_text=None, sour
         _current.reset(token)
 
 
-def origin(package, owner, request_id=None):
-    entry = _current.get()
-    if entry and entry[0] is package and not entry[2] and "goal" in entry[1]:
-        if entry[4] in ("create", "neko"):
-            fields = {"text": entry[1]["goal"], "request_id": entry[1].get("request_id", request_id)}
-            entry[2] = (owner.split("/", 1)[1],)
-            return ("user" if entry[4] == "create" else "neko"), fields, entry[5]
-    if not entry or entry[0] is not package or owner.split("/", 1)[1] not in entry[2] or not entry[4]:
-        raise PermissionError("请通过已授权的会话入口发送消息")
-    return entry[4], entry[1], entry[5]
-
-
-def direct_editor(package, subject, text):
-    entry = _current.get()
-    return bool(entry and entry[0] is package and entry[2] == (subject,) and entry[4] == "user"
-                and isinstance(entry[6], str) and entry[6].strip() == text)
-
-
 def main_caller(package):
     entry = _current.get()
     return bool(entry and entry[0] is package and entry[3])
 
 
+def picker(package):
+    entry = _current.get()
+    return bool(entry and entry[0] is package and entry[4] == "picker")
+
+
 def main_reference(package, sid):
     entry = _current.get()
-    if not (entry and entry[0] is package and entry[7] and entry[3]):
+    if not (entry and entry[0] is package and entry[5] and entry[3]):
         return False
     with storage.database() as db:
         row = next(storage.iter_trusted_user_utterances(db, message_id=entry[3]), None)
     return bool(row and sid in references(package.generation, None, row["content"]))
-
-
-def _fingerprint(text):
-    return sha256(text.encode()).hexdigest()
 
 
 def references(generation, subject, text):
@@ -69,28 +52,33 @@ def references(generation, subject, text):
     return {sid.lower(): generation.codex_epochs.issue(subject, sid.lower()) for sid in ids[:128]}
 
 
+def _fingerprint(text):
+    return sha256(text.encode()).hexdigest()
+
+
 def register(package, owner, request_id, text):
     entry = _current.get()
-    if not entry or entry[0] is not package or entry[4] in ("task", "forge", "cancel"):
+    if not entry or entry[0] is not package:
         return False
-    _, fields, subjects, mid = entry[:4]
-    user_text = entry[6]
+    _, fields, subjects, mid, interactive, _ = entry
+    if interactive == "picker":
+        return False
     subject = owner.split("/", 1)[1]
     if (subjects and subject not in subjects
             or str(fields.get("request_id", request_id)).lower() != request_id
             or not any(isinstance(v, str) and redact_secrets(v.strip()) == text for k, v in fields.items()
                        if k != "request_id" and v not in subjects)):
         return False
-    entry.clear()
-    source = {"main": mid}
-    if (mid is None and isinstance(user_text, str) and subjects == (subject,)
-            and user_text.strip() == text and package.generation):
+    # Only the host workbench bridge can bind the editor, not tool arguments.
+    editor = (interactive == "editor" and mid is None and subjects == (subject,)
+              and fields.get("request_id") == request_id and isinstance(fields.get("text"), str)
+              and redact_secrets(fields["text"].strip()) == text)
+    source = {"main": mid, "editor": editor}
+    if editor:
         source["references"] = references(package.generation, subject, text)
+    entry.clear()
     # Same durable idempotency journal as task calls, distinct input namespace.
     with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT 1 FROM owned_sessions WHERE owner=? AND live=1", (owner,)).fetchone():
-            return False
         return db.execute(
             """INSERT OR IGNORE INTO owned_calls(owner,request_id,fingerprint,response,created_at)
                VALUES(?,?,?,?,strftime('%s','now'))""",
@@ -101,26 +89,52 @@ def register(package, owner, request_id, text):
 class ClaimedInput(NamedTuple):
     instruction: str
     direct: bool
+    editor: bool = False
     references: dict | None = None
 
 
-def claim(owner, request_id, text) -> ClaimedInput | None:
-    """A receipt can resume only the matching tasks' original instruction."""
+@contextmanager
+def _writer(db):
+    if db is not None:
+        yield db
+    else:
+        with storage.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+
+def claim_batch(owner, request_id, text, batch, *, db):
+    if (not isinstance(batch, (tuple, list)) or len(batch) < 2
+            or not all(isinstance(x, (tuple, list)) and len(x) == 2
+                       and all(isinstance(v, str) and v.strip() for v in x) for x in batch)
+            or tuple(batch[-1]) != (request_id, text)):
+        return None
+    return claim(owner, request_id, text, batch=batch, db=db)
+
+
+def claim(owner, request_id, text, *, batch=None, db=None) -> ClaimedInput | None:
+    """Verify order and all fingerprints before spending any part of a submission."""
     if not isinstance(text, str) or not text.strip():
         return None
-    with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT 1 FROM owned_sessions WHERE owner=? AND live=1", (owner,)).fetchone():
-            return None
-        key = "input:" + request_id
-        row = db.execute(
-            "SELECT fingerprint,response FROM owned_calls WHERE owner=? AND request_id=?", (owner, key)
-        ).fetchone()
-        if row:
-            if not row["response"] or row["fingerprint"] != _fingerprint(text):
+    with _writer(db) as db:
+        keys, refs = [], {}
+        editor, previous = True, 0
+        for rid, value in batch or [(request_id, text)]:
+            key = "input:" + rid
+            row = db.execute("SELECT rowid,fingerprint,response FROM owned_calls WHERE owner=? AND request_id=?",
+                             (owner, key)).fetchone()
+            if not row and batch is None:
+                break
+            if not row or row["rowid"] <= previous or not row["response"] or row["fingerprint"] != _fingerprint(value):
                 return None
-            db.execute("UPDATE owned_calls SET response='' WHERE owner=? AND request_id=?", (owner, key))
-            return ClaimedInput(text, direct=True, references=json.loads(row["response"]).get("references"))
+            previous = row["rowid"]
+            source = json.loads(row["response"])
+            editor = editor and source.get("editor") is True
+            refs.update(source.get("references", {}))
+            keys.append((owner, key))
+        else:
+            db.executemany("UPDATE owned_calls SET response='' WHERE owner=? AND request_id=?", keys)
+            return ClaimedInput("\n".join(v for _, v in batch) if batch else text, True, editor, refs if editor else None)
         # The host generated the delivery id and checked task attempts before delivery.
         rows = db.execute(
             """SELECT c.response FROM owned_outbox o, json_each(o.payload,'$.items') i
@@ -130,31 +144,24 @@ def claim(owner, request_id, text) -> ClaimedInput | None:
                WHERE o.owner=? AND o.delivery_id=? AND o.attempts>0 AND o.status IN ('ready','queued','running')""",
             (owner, request_id),
         ).fetchall()
-        instructions = []
-        for row in rows:
-            inst = json.loads(row[0] or "{}").get("instruction")
-            if inst and inst not in instructions:
-                instructions.append(inst)
-        if not instructions:
+        scopes = {r[0] for r in rows}
+        if len(scopes) != 1 or not all(scopes):
             return None
         db.execute(
             """INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at)
                VALUES(?,?,?,'',strftime('%s','now'))""", (owner, key, _fingerprint(text))
         )
-        return ClaimedInput("\n".join(instructions), direct=False)
+        instruction = json.loads(scopes.pop()).get("instruction")
+        return ClaimedInput(instruction, direct=False) if instruction else None
 
 
-def remember_followup(owner, ref, instruction, request_id=None, *, execution_id=None):
+def remember_followup(owner, ref, instruction, request_id=None):
     """Commit the approved instruction and its unique receipt together."""
     if not valid_ref(ref) or not instruction or (request_id is not None and not valid_ref(request_id)):
         return False
     fingerprint = _fingerprint(instruction)
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
-        if execution_id:
-            from backend.runtime.live_input import validate
-
-            validate(db, owner, execution_id, write=True)
         if request_id:
             request = "confirm:" + request_id
             previous = db.execute("SELECT fingerprint,response FROM owned_calls WHERE owner=? AND request_id=?",
@@ -189,20 +196,14 @@ def followup_confirmed(owner, request_id, ref):
         ).fetchone())
 
 
-def revoke_followup(owner, ref, *, operation=None):
+def revoke_followup(owner, ref):
     """Tombstone even a pending ref so delayed receipts cannot re-authorize it."""
     if not valid_ref(ref):
         return False
     with storage.database() as db:
-        if operation:
-            db.execute("BEGIN IMMEDIATE")
-            operation.check(db)
         db.execute("""INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at)
                       VALUES(?,?,'','',strftime('%s','now'))
                       ON CONFLICT(owner,request_id) DO UPDATE SET response=''""", (owner, "event:" + ref))
-        from backend.runtime.live_input import revoke_inputs
-
-        revoke_inputs(db, owner, "forge", ref)
     return True
 
 
@@ -210,14 +211,11 @@ def valid_ref(ref):
     return isinstance(ref, str) and len(ref) == 32 and all(c in "0123456789abcdef" for c in ref)
 
 
-def claim_followup(owner, request_id, ref):
+def claim_followup(owner, request_id, ref, *, db=None):
     """Reuse the owner's original instruction, never the text of an incoming event."""
     if not valid_ref(ref):
         return None
-    with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT 1 FROM owned_sessions WHERE owner=? AND live=1", (owner,)).fetchone():
-            return None
+    with _writer(db) as db:
         row = db.execute("SELECT response FROM owned_calls WHERE owner=? AND request_id=?",
                          (owner, "event:" + ref)).fetchone()
         if not row or not row[0]:

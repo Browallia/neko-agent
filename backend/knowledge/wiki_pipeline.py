@@ -201,7 +201,7 @@ def _complete(prompt, payload, *, structured, timeout, internal=False):
     serialized = wiki.dump(redact_secret_fields(payload))
     return aux_llm.complete(
         [{"role": "system", "content": prompt}, {"role": "user", "content": serialized}],
-        structured=structured, timeout=timeout, max_attempts=1, internal=internal,
+        structured=structured, timeout=timeout, internal=internal,
     )
 
 

@@ -500,6 +500,7 @@ type ConfigTab = "config" | "diagnostics" | "manage";
 
 
 type PreferencesPatch = {
+  owner_tools?: { enabled: boolean };
   briefing?: Partial<PluginHostPreferences["briefing"]>;
   digest?: Partial<NonNullable<PluginHostPreferences["digest"]>>;
   views?: {
@@ -726,7 +727,7 @@ function PluginDisplayPreferences({
     activePreviewMeta?.ready,
   ]);
 
-  if (!hasBriefing && !hasSkills && !hasViews && !digestScopes?.dreaming) return null;
+  if (!hasBriefing && !hasSkills && !hasViews && !digestScopes?.dreaming && !plugin.host_preferences?.owner_tools) return null;
 
   const briefingPrefs: PluginHostPreferences["briefing"] = plugin.host_preferences?.digest ?? plugin.host_preferences?.briefing ?? {
     daily_enabled: digestScopes?.daily?.enabled_by_default ?? legacyBriefing?.daily?.enabled_by_default ?? supportsDaily,
@@ -766,6 +767,18 @@ function PluginDisplayPreferences({
       <p className="plugin-field-description">
         {tr("选择此插件是否参与简报和 Dreaming 夜间复盘，以及如何使用它的内置 Skill 和看板。")}
       </p>
+
+      {plugin.host_preferences?.owner_tools && <div className="plugin-pref-block">
+        <label className="plugin-pref-row">
+          <span>
+            <strong>{tr("允许独立会话使用本机工具")}</strong>
+            <small>{tr("适用于此插件的所有项目。仅在工作台直接发送的消息可请求执行命令、读写文件、读取技能和调用已授权的工具。外部动态和任务回执无此权限。")}</small>
+          </span>
+          <input type="checkbox" checked={plugin.host_preferences.owner_tools.enabled}
+            disabled={busy || !savePreferences}
+            onChange={e => void savePreferences?.({ owner_tools: { enabled: e.currentTarget.checked } }).catch(() => {})} />
+        </label>
+      </div>}
 
       {hasBriefing && (
         <div className="plugin-pref-block">

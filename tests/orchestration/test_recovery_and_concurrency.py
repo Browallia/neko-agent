@@ -425,7 +425,9 @@ def test_p1_04_legacy_dirty_json_and_missing_snapshot(harness):
     continuations.recover()
     assert harness.plan_row(pid)["status"] == "failed"
     asyncio.run(harness.step_subtask())
-    assert harness.row(tid)["status"] == "done"
+    row = harness.row(tid)
+    assert row["status"] == "done"
+    assert "task:upstream_context" in metadata(row)["taint_sources"]
     assert subtasks.execution(tid)["delivery_status"] == "done"
     callback = harness.callbacks(tid)[0]
     with storage.database() as db:
@@ -436,6 +438,7 @@ def test_p1_04_legacy_dirty_json_and_missing_snapshot(harness):
     assert harness.callbacks(tid)[0]["decision"] == "corrupt"
 
 
+@pytest.mark.real_storage_init
 @P1
 @pytest.mark.parametrize("terminal_child", [False, True])
 def test_p1_04_upgrade_migration_recovers_legacy_deferred_upstream(harness, terminal_child):

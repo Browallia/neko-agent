@@ -185,8 +185,9 @@ def _orphan_task_worktrees(root, now):
             for index, entry in enumerate(entries):
                 if index >= MAX_SCAN_ENTRIES:
                     break
+                match = re.fullmatch(r"neko-task-([1-9][0-9]{0,17})(?:-retry-[1-9][0-9]{0,18})?", entry.name)
                 if (
-                    not re.fullmatch(r"neko-task-[1-9][0-9]{0,17}", entry.name)
+                    not match
                     or not entry.is_dir(follow_symlinks=False)
                     or now.timestamp() - entry.stat(follow_symlinks=False).st_mtime
                     < _OLD.total_seconds()
@@ -195,7 +196,7 @@ def _orphan_task_worktrees(root, now):
                 dotgit = folder / entry.name / ".git"
                 if fs_security.is_symlink_or_reparse(dotgit) or not dotgit.is_file():
                     continue
-                tid = int(entry.name.removeprefix("neko-task-"))
+                tid = int(match[1])
                 if not db.execute(
                     "SELECT 1 FROM subtask_workspaces WHERE subtask_id=?", (tid,)
                 ).fetchone():

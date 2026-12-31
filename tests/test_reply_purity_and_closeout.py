@@ -819,8 +819,17 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
     repo_a.mkdir()
     repo_b.mkdir()
 
-    # Seed 2 relevant finished tasks in repo_a and 1 unrelated task in repo_b
-    t1 = _seed_subtask(str(repo_a), "优化 SQLite 分页", "修复 SQLite 分页锁超时")
+    def seed(workdir, title, prompt, *, sources=(), mode="execute", legacy=False):
+        tid = _seed_subtask(str(workdir), title, prompt)
+        if not legacy:
+            with storage.database() as db:
+                db.execute("UPDATE subtasks SET task_mode=?, runner_meta=? WHERE id=?", (
+                    mode, json.dumps({"taint_sources": list(sources)}), tid,
+                ))
+        return tid
+
+    # Seed observed local tasks in both repositories.
+    t1 = seed(str(repo_a), "优化 SQLite 分页", "修复 SQLite 分页锁超时")
     subtasks.finish(
         t1,
         1,
@@ -833,9 +842,10 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
             "pitfalls: SQLite 写事务必须使用 BEGIN IMMEDIATE 防止 database is locked\n"
             "</closeout>"
         ),
+        provenance_observed=True,
     )
 
-    t2 = _seed_subtask(str(repo_a), "前端列表构建", "修复 Vite 打包分页组件告警")
+    t2 = seed(str(repo_a), "前端列表构建", "修复 Vite 打包分页组件告警")
     subtasks.finish(
         t2,
         1,
@@ -848,9 +858,10 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
             "pitfalls: 打包前需同步更新 chat-types.ts 类型定义\n"
             "</closeout>"
         ),
+        provenance_observed=True,
     )
 
-    t_other = _seed_subtask(str(repo_b), "园艺浇水计划", "整理阳台多肉植物养护日程")
+    t_other = seed(str(repo_b), "园艺浇水计划", "整理阳台多肉植物养护日程")
     subtasks.finish(
         t_other,
         1,
@@ -863,7 +874,16 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
             "pitfalls: 低温低于 5 度需断水\n"
             "</closeout>"
         ),
+        provenance_observed=True,
     )
+
+    # Matching workdir and keywords must not recall external or unverified experience.
+    for opts in ({"sources": ("native:web",)}, {"mode": "research"}, {"legacy": True}):
+        tid = seed(repo_a, "SQLite 分页外部笔记", "SQLite 分页查询写事务", **opts)
+        subtasks.finish(tid, 1, "done", result=(
+            "<closeout>\nstatus: done\nverified: SQLite 分页查询核对完毕\n"
+            "pitfalls: UNVERIFIED-EXTERNAL-NOTE\n</closeout>"
+        ), provenance_observed=not opts.get("legacy"))
 
     # Recall for a new SQLite pagination task in repo_a
     with storage.database() as db:
@@ -876,6 +896,7 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
     assert "BEGIN IMMEDIATE" in digest
     assert "test_db.py" in digest
     assert "多肉" not in digest
+    assert "UNVERIFIED-EXTERNAL-NOTE" not in digest
     assert len(digest) <= 520
 
     # Verify silent injection in create_for_message() & build_cli_prompt()
@@ -899,6 +920,7 @@ def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkey
             db.execute("SELECT messages FROM subtask_context WHERE subtask_id=?", (created["id"],)).fetchone()[0]
         )
     assert "BEGIN IMMEDIATE" in ctx[0]["content"]
+    assert "UNVERIFIED-EXTERNAL-NOTE" not in ctx[0]["content"]
 
     # CLI prompt includes both <closeout> contract and silent experience digest
     cli_prompt = runners.build_cli_prompt(
@@ -928,6 +950,58 @@ def test_available_routes_decouples_hardcoded_internal_agy_models(monkeypatch):
     monkeypatch.setenv("AGY_MODELS", "custom-a, custom-b")
     routes_env = runners.available_routes()
     assert routes_env["agy"] == ["default", "custom-a", "custom-b"]
+
+
+@pytest.mark.parametrize("fields", ["", "risk: 后续分析记录\n", "pitfalls: 建议改进缓存\n"])
+def test_failed_callback_keeps_runtime_error_alongside_result(monkeypatch, tmp_path, fields):
+    _init_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(subtask_review, "submit", lambda *args, **kwargs: None)
+    tid = _seed_subtask(str(tmp_path), "生成索引", "写入索引")
+    output = "已生成索引草稿。"
+    error = "写入索引时磁盘空间不足"
+    text = (f"{output}\n<closeout>\nstatus: failed\nanswer: {output}\n{fields}</closeout>"
+            if fields else output)
+    subtasks.finish(tid, 1, "failed", result=text, error=error, auto_fallback=False)
+    task = subtasks.detail(tid)
+    assert task["error"] == error and task["result"] == output
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, task["result_message_id"])
+    assert turn["callback_status"] == "failed"
+    assert output in turn["reply"]
+    assert f"> **失败**：{error}" in turn["reply"]
+    assert "建议改进缓存" not in turn["reply"] and "后续分析记录" not in turn["reply"]
+
+
+def test_failure_notice_uses_only_a_blocker_not_pitfalls_when_error_is_missing():
+    data = {"status": "failed", "pitfalls": "建议改进缓存"}
+    assert closeout.delivery_risk(data, task_status="failed") == ""
+    assert closeout.delivery_notice(data, "", task_status="failed") == "> **失败**"
+    data["risk"] = "写入索引需要授权"
+    assert closeout.delivery_notice(data, "", task_status="failed") == "> **失败**：写入索引需要授权"
+
+
+@pytest.mark.parametrize("field, note", [
+    ("pitfalls", "部署权限不足时无法发布，应先检查角色"),
+    ("next", "如果全量测试失败，回查历史数据"),
+    ("risk", "结项后由独立进程重启并核验"),
+    ("risk", "后续若无法部署，请核查权限"),
+    ("risk", "基线 pytest 4 failed，修复后全量通过"),
+    ("risk", "测试失败时可查看日志"),
+])
+def test_done_callback_does_not_turn_advisory_notes_into_blockers(monkeypatch, tmp_path, field, note):
+    _init_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(subtask_review, "submit", lambda *args, **kwargs: None)
+    tid = _seed_subtask(str(tmp_path), "生成索引", "写入索引")
+    subtasks.finish(tid, 1, "done", result=(
+        "索引已写入。\n<closeout>\nstatus: done\nblocker_kind: none\n"
+        f"verified: pytest 12 passed\n{field}: {note}\n</closeout>"
+    ), meta={"exit_code": 0})
+    task = subtasks.detail(tid)
+    assert subtasks.delivery_status(task) == "done"
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, task["result_message_id"])
+    assert turn["callback_status"] == "done" and turn["reply"] == "索引已写入。"
+    assert not turn.get("decision")
 
 
 @pytest.mark.parametrize("note", [
@@ -974,7 +1048,8 @@ def test_terminal_verification_does_not_report_historical_or_incidental_failure(
     ({"verified": "pytest failed；ruff passed"}, "pytest failed"),
     ({"verified": "pytest failed; full pytest not passed"}, "pytest failed"),
     ({"verified": "pytest failed, 4 failed；integration 0 failed；build failed"}, "build failed"),
-    ({"risk": "基线 pytest 4 failed", "verified": "全量 0 failed"}, "基线 pytest 4 failed"),
+    ({"risk": "验证未通过：索引结果不一致", "verified": "单测通过"}, "验证未通过：索引结果不一致"),
+    ({"risk": "pytest: 4 failed"}, "pytest: 4 failed"),
 ])
 def test_terminal_verification_keeps_unresolved_and_explicit_failures(fields, risk):
     data = {"status": "done", **fields}

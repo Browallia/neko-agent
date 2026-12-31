@@ -11,10 +11,10 @@ from backend.runtime import app_mcp
 
 
 @pytest.fixture
-def client(monkeypatch, tmp_path):
+def client(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     app = FastAPI()
     app.include_router(tasks.router)
     app.include_router(dreaming.api)

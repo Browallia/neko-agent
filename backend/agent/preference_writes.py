@@ -12,8 +12,8 @@ MAX_ENTRY = 1200
 
 def _entry(value):
     text = value.strip().removeprefix("- ").strip() if isinstance(value, str) else ""
-    if (not text or text.startswith("- ") or len(text) > MAX_ENTRY or len(text.splitlines()) != 1
-            or SECRET.search(text) or any(unicodedata.category(c) in {"Cc", "Cf"} for c in text)):
+    if (not text or SECRET.search(text) or text.startswith("- ") or len(text) > MAX_ENTRY or len(text.splitlines()) != 1
+            or any(unicodedata.category(c) in {"Cc", "Cf"} for c in text)):
         raise ValueError("拟修改的偏好须为一条完整、可见、不含敏感信息的单行条目")
     return text
 
@@ -21,13 +21,13 @@ def _entry(value):
 def proposal(raw):
     """Validate without truncation or fuzzy matching; mirror the writer's bullet/edge trim."""
     if not isinstance(raw, dict):
-        raise ValueError("preference_write 必须是对象")
+        raise ValueError("没有找到可确认的偏好变更")
     tool, action = raw.get("tool"), raw.get("action")
     if not isinstance(tool, str) or tool not in _TOOLS or not isinstance(action, str) or action not in _ACTIONS:
-        raise ValueError("preference_write 须指定 manage_behavior 或 manage_profile 的 add、remove 或 replace")
+        raise ValueError("只支持新增、删除或替换一条交互规则或个人画像")
     fields = {"tool", "action", "content", "replacement"} if action == "replace" else {"tool", "action", "content"}
     if raw.keys() != fields:
-        raise ValueError("preference_write 须包含完整、且仅包含对应操作的字段")
+        raise ValueError("请提供完整条目；替换时须同时提供原条目和新条目")
     change = {"tool": tool, "action": action, "content": _entry(raw["content"])}
     if action == "replace":
         change["replacement"] = _entry(raw["replacement"])
@@ -50,6 +50,25 @@ def from_tool(tool, args):
         }})
     except ValueError:
         return None
+
+
+def is_write(name, args):
+    from backend.agent.tool_schemas import PREFERENCE_TOOLS
+
+    return name in PREFERENCE_TOOLS and args.get("action") != "list"
+
+
+def blocked_proposal(name, result):
+    if name not in _SCOPES or result.get("blocked_by") != "untrusted_source_guard":
+        return None
+    try:
+        return proposal(result.get("preference_write"))
+    except ValueError:
+        return None
+
+
+def writer_args(change):
+    return {"scope": _SCOPES[change["tool"]], **{key: value for key, value in change.items() if key != "tool"}}
 
 
 SCHEMA = {

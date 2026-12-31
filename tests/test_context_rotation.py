@@ -1,7 +1,6 @@
 """Context depth, staged summaries, and native prompt rotation contracts."""
 
 import asyncio
-import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
@@ -16,7 +15,7 @@ from backend.runtime.adapters.base import RuntimeEvent, RuntimeTurn
 
 
 @pytest.fixture
-def home(monkeypatch, tmp_path):
+def home(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -24,7 +23,7 @@ def home(monkeypatch, tmp_path):
     monkeypatch.delenv("CODEX_CODE_AUTO_COMPACT_WINDOW", raising=False)
     monkeypatch.delenv("NEKO_CONTEXT_V2", raising=False)
     monkeypatch.delenv("NEKO_ASYNC_PRECOMPUTE", raising=False)
-    storage.init()
+    init_test_db()
     yield tmp_path
 
 
@@ -315,7 +314,7 @@ def _stage(monkeypatch, ids):
     return submitted
 
 
-def test_soft_stage_is_async_deduplicated_and_hard_cut_is_fast(home, monkeypatch):
+def test_soft_stage_is_async_deduplicated_and_hard_cut_reuses_summary(home, monkeypatch):
     ids = _turns(8)
     _native(ids[-1])
     _trace(ids[-1], 70000)
@@ -326,13 +325,18 @@ def test_soft_stage_is_async_deduplicated_and_hard_cut_is_fast(home, monkeypatch
     with storage.database() as db:
         pending = compaction.context_state(db)["pending_summary"]
         assert pending and pending["quality"] == "llm"
+        staged_id = db.execute("SELECT id FROM session_compactions WHERE status='staged'").fetchone()[0]
         assert db.execute("SELECT count(*) FROM session_compactions WHERE status='active'").fetchone()[0] == 0
     _trace(ids[-1], 95000)
-    started = time.perf_counter()
+
+    def unexpected_summary(*args, **kwargs):
+        pytest.fail("hard cut must adopt the staged summary without recomputing it")
+
+    monkeypatch.setattr(compaction, "_llm_summary", unexpected_summary)
+    monkeypatch.setattr(compaction, "_deterministic_summary", unexpected_summary)
     result = compaction.prepare_turn_rotation(before_id=ids[-1] + 1, provider="codex", model="default")
-    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert result["compaction"]["id"] == staged_id
     assert result["compaction"]["quality"] == "llm"
-    assert elapsed_ms < 10
     assert storage.get_settings()["codex_main_thread_id"] == ""
     with storage.database() as db:
         assert compaction.session_epoch(db) == 1

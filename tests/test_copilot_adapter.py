@@ -67,7 +67,8 @@ def _write_fake_copilot(tmp_path: Path, mode: str, record_file: Path) -> str:
     py_script.write_text(script_body, encoding="utf-8")
     if sys.platform == "win32":
         wrapper = tmp_path / f"copilot_{mode}.cmd"
-        wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n', encoding="utf-8")
+        python = getattr(sys, "_base_executable", sys.executable)
+        wrapper.write_text(f'@echo off\r\n"{python}" "{py_script}" %*\r\n', encoding="utf-8", newline="")
         return str(wrapper)
     wrapper = tmp_path / f"copilot_{mode}"
     wrapper.write_text(f"#!{sys.executable}\n" + script_body, encoding="utf-8")
@@ -78,6 +79,10 @@ def _write_fake_copilot(tmp_path: Path, mode: str, record_file: Path) -> str:
 FAKE_ACP_SERVER = r'''
 import json, os, sys
 from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
 
 args = sys.argv[1:]
 mode = MODE
@@ -700,7 +705,7 @@ def test_permission_response_admitted_before_injection_is_cancelled(monkeypatch)
 
 
 def test_decision_card_keeps_budget_exemption_on_acp_tool_update(tmp_path):
-    projection = copilot_mod._Projection(str(tmp_path))
+    projection = copilot_mod._Projection(str(tmp_path), app_mcp_enabled=True)
 
     def project(update):
         return copilot_mod._translate_notification({
@@ -713,6 +718,35 @@ def test_decision_card_keeps_budget_exemption_on_acp_tool_update(tmp_path):
     })
     completed = project({"sessionUpdate": "tool_call_update", "toolCallId": "card", "status": "completed"})
     assert completed.value["status"] == "done" and completed.meta["decision_card_tool"] is True
+
+
+@pytest.mark.parametrize(("server", "title", "mounted", "expected"), [
+    ("neko_app", "Read current preferences", True, None),
+    ("example", "neko_app_evil/query_issues", True, "native:mcp"),
+    ("example", "Read current preferences", True, "native:mcp"),
+    (None, "mcp__neko_app__manage_behavior", True, "native:mcp"),
+    ("neko_app", "Read current preferences", False, "native:mcp"),
+])
+def test_tool_taint_uses_acp_identity_not_display_title(tmp_path, server, title, mounted, expected):
+    from backend.agent import taint_policy
+
+    projection = copilot_mod._Projection(str(tmp_path), app_mcp_enabled=mounted)
+
+    def source(update, *, agent_id=""):
+        event = copilot_mod._translate_notification({
+            "method": "session/update", "params": {"sessionId": "s1", "agentId": agent_id, "update": update},
+        }, "s1", projection)
+        assert event.value["kind"] == "mcp"
+        assert (event.meta.get("mcp_server") == app_mcp.APP_MCP_NAME) is (expected is None and not agent_id)
+        return taint_policy.native_step_source(event.value, event.meta, command_may_network=True)
+
+    assert source({
+        "sessionUpdate": "tool_call", "toolCallId": "a", "name": "manage_behavior", "title": title,
+        "kind": "other", "_meta": {"mcpServer": server} if server else {}, "rawInput": {"action": "list"},
+    }) == expected
+    completed = {"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed", "title": "Write"}
+    assert source(completed) == expected
+    assert source(completed, agent_id="subagent") == "native:mcp"
 
 
 def test_permission_gate_canonical_mapping_rejects_spoofed_title_and_unmapped_tools(tmp_path):
@@ -1879,8 +1913,8 @@ def test_copilot_redacts_peer_metadata_before_truncation_or_persistence(tmp_path
     assert step_evt is not None and step_evt.kind == "step"
     assert secret not in step_evt.value["title"] and "ghp_" not in step_evt.value["title"]
     assert "[已隐藏]" in step_evt.value["title"] and secret not in step_evt.value["detail"]
-    assert secret not in step_evt.meta["tool_name"] and secret not in step_evt.meta["agent_id"]
-    assert "[已隐藏]" in step_evt.meta["tool_name"] and "[已隐藏]" in step_evt.meta["agent_id"]
+    assert "tool_name" not in step_evt.meta  # A redacted title still is not a tool identity.
+    assert secret not in step_evt.meta["agent_id"] and "[已隐藏]" in step_evt.meta["agent_id"]
 
     progress_evt = copilot_mod._translate_notification(
         {
@@ -2073,3 +2107,43 @@ def test_auto_and_doctor_share_copilot_login_readiness(tmp_path, monkeypatch, fa
             await providers.shutdown()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("sandbox,auxiliary,allowed", [
+    ("danger-full-access", False, True),
+    ("workspace-write", False, False),
+    ("read-only", False, False),
+    ("danger-full-access", True, False),
+])
+def test_worker_copilot_full_access_boundary(tmp_path, sandbox, auxiliary, allowed):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    turn = _turn(repo, sandbox=sandbox, allow_native_tools=True, auxiliary=auxiliary)
+    argv = copilot_mod._build_acp_argv("copilot", turn, mcp_config_path=None)
+    assert ("--sandbox" in argv) is (sandbox == "workspace-write")
+    if auxiliary:
+        assert "--disallow-temp-dir" in argv and "__neko_no_tools__" in argv
+    else:
+        assert "read(.env)" in argv
+    assert "--allow-all-tools" not in argv
+    conn = copilot_mod.Connection(turn, {}, home=tmp_path)
+    conn.session = "s1"
+
+    async def scenario():
+        conn.activate(turn, safety_ctx=policy.SafetyContext(workdir=str(repo), task_mode="review"))
+        try:
+            params = _permission()
+            for kind, args, grant in (
+                ("read", {"path": "../public.txt"}, allowed),
+                ("edit", {"path": "../public.txt"}, allowed),
+                ("execute", {"command": "cat ../public.txt"}, allowed),
+                ("read", {"path": "../.env"}, False),
+                ("edit", {"path": "../.env"}, False),
+                ("execute", {"command": "cat ../.env"}, False),
+            ):
+                params["toolCall"].update(kind=kind, rawInput=args)
+                assert (await conn._handle_permission(params))["outcome"]["optionId"] == ("once" if grant else "no")
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())

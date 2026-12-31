@@ -46,7 +46,7 @@ const loader = registerHooks({
     };
   },
 });
-const { CallbackBanner, CallbackDelivery, ContinuationBanner, isContinuationTurn } =
+const { CallbackBanner, CallbackDelivery, ContinuationBanner, ExecutionDrawer, isContinuationTurn } =
   await import("../src/components/subtasks.tsx");
 const { DecisionCard } = await import("../src/components/decision-card.tsx");
 loader.deregister();
@@ -164,6 +164,33 @@ test("a budget-paused execution drawer directs the user to the confirmation card
   const composer = window.document.querySelector(".execution-composer")!;
   assert.match(composer.querySelector('[role="status"]')!.textContent, /主聊天的确认卡中选择继续或停下/);
   assert.equal(composer.querySelector("textarea, button"), null);
+});
+
+test("open execution drawers have independent delivery modes and cleared history needs no report", async (t) => {
+  const container = window.document.createElement("div");
+  window.document.body.append(container);
+  const root = createRoot(container);
+  t.after(() => { act(() => root.unmount()); container.remove(); });
+  const props = (id: number, status: string) => ({ id, blocked: false, routes: {}, act: () => {}, close: () => {},
+    json: async () => ({ id, status, title: `Task ${id}`, target_provider: "codex", steps: [], details_pruned: status === "done" }),
+  });
+  await act(async () => root.render([
+    createElement(ExecutionDrawer, { ...props(82, "running"), key: 82 }),
+    createElement(ExecutionDrawer, { ...props(83, "running"), key: 83 }),
+    createElement(ExecutionDrawer, { ...props(84, "done"), key: 84 }),
+  ]));
+  const [outer, inner, cleared] = container.querySelectorAll("dialog.execution");
+  const radios = (dialog: Element) => Array.from(dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+  const [outerQueue, outerSteer] = radios(outer);
+  const [innerQueue, innerSteer] = radios(inner);
+  assert.equal(outerQueue.name, outerSteer.name);
+  assert.equal(innerQueue.name, innerSteer.name);
+  assert.notEqual(outerQueue.name, innerQueue.name);
+  await act(() => innerSteer.click());
+  assert.equal(outerQueue.checked, true);
+  assert.equal(innerSteer.checked, true);
+  assert.equal(cleared.querySelector(".exec-muted-hint")!.textContent, "阶段进展已清理。");
+  assert.equal(cleared.querySelector(".subtask-report-chip"), null);
 });
 
 test("new and historical continuations render as a folded system event", async (t) => {

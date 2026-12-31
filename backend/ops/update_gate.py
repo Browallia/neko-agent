@@ -24,7 +24,7 @@ def wait_to_boot(path, root):
     state = transaction(path)
     if state.get("withhold") and state.get("deploy_mode") == "release_slot":
         active = Path(state["root"]).parent.parent / "current"
-        if active.resolve() != root:
+        if active.resolve() != root.resolve():
             raise RuntimeError("restart was launched from a stale Release slot")
 
 

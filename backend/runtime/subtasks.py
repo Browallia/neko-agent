@@ -16,9 +16,16 @@ from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Path, Query
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+)
 
-from backend.agent import decisions, preferences, reply_sanitizer
+from backend.agent import decisions, reply_sanitizer
 from backend.core import config, delivery_gate, events, i18n, media, storage, telemetry
 from backend.core.reply_limits import LONG_REPLY_REPORT_CHARS
 from backend.core.storage import (
@@ -48,22 +55,25 @@ from backend.runtime import (
     runners,
     step_summary,
     subtask_fallback,
+    subtask_progress,
+    subtask_provenance,
     subtask_workspaces,
 )
 from backend.runtime import pipeline as relay
 from backend.runtime.adapters import dsh_config
 from backend.runtime.adapters.base import PendingMessage, TurnControl
 from backend.runtime.provider_registry import registry as runtime_registry
-from backend.runtime.request_errors import (
-    describe_failure,
-    failure_kind,
-    failure_notice,
+from backend.runtime.subtask_routing import TASK_MODES as TASK_MODES
+from backend.runtime.subtask_routing import (
+    default_task_kind,
+    dispatch_preference,
+    normalize_task_kind,
+    normalize_task_mode,
 )
 
 api = APIRouter(prefix="/api/subtasks")
 TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 logger = logging.getLogger(__name__)
-TASK_MODES = ("execute", "design", "review", "research")
 ANALYSIS_TASK_MODES = closeout.ANALYSIS_TASK_MODES
 MAX_DEP_DEPTH = 16
 DEPENDENCY_MODES = ("queue", "pipeline")
@@ -73,15 +83,6 @@ SYSTEM = (
     + closeout.CLOSEOUT_PROMPT_CONTRACT
 )
 
-
-def normalize_task_mode(raw: str | None) -> str:
-    mode = (raw or "execute").strip().lower()
-    return mode if mode in TASK_MODES else "execute"
-
-
-def normalize_task_kind(raw: str | None) -> str:
-    kind = (raw or "").strip().lower()
-    return kind if kind in ("simple", "complex", "code") else ""
 COMMAND = re.compile(r"^/(?:dispatch|派发)(?:\s+|$)", re.IGNORECASE)
 DEEP = re.compile(r"^(?:请)?(?:帮我)?(?:深度分析|深入分析|异步处理|后台分析|后台处理)")
 _SAFETY_DENIAL = re.compile(
@@ -299,11 +300,18 @@ class Dispatch(BaseModel):
     target_provider: TargetProvider = "auto"
     target_effort: str = Field("", max_length=32)
     target_model: str | None = Field(None, min_length=1, max_length=160)
-    task_kind: Literal["simple", "complex", "code"] | None = None
     task_mode: Literal["execute", "design", "review", "research"] = "execute"
+    task_kind: Literal["simple", "complex", "code"] | None = None
     fresh_session: bool = False
     workdir: str | None = Field(None, min_length=1, max_length=400)
     base_ref: str | None = Field(None, min_length=1, max_length=255)
+
+    @field_validator("task_kind", mode="before")
+    @classmethod
+    def empty_analysis_kind(cls, value, info: ValidationInfo):
+        if value == "":
+            return default_task_kind(value, info.data.get("task_mode"))
+        return value
 
     @field_validator("workdir", "base_ref", mode="before")
     @classmethod
@@ -313,51 +321,21 @@ class Dispatch(BaseModel):
         return value
 
 
-def resolve(provider, model=None, prompt="", kind=None):
-    return resolve_route(provider, model, prompt, kind)[:2]
+def resolve(provider, model=None, prompt="", kind=None, *, task_mode=None):
+    return resolve_route(provider, model, prompt, kind, task_mode=task_mode)[:2]
 
 
 def is_runner_quota_exhausted(provider):
     return quotas.is_runner_quota_exhausted(provider)
 
 
-def route_exhausted(provider, model):
-    if provider == "codex" and model:
-        if model in codex_deepseek.MODELS:
-            return is_runner_quota_exhausted("deepseek")
-        if codex_catalog.provider_for(model):
-            # The default Codex subscription says nothing about a gateway model.
-            return False
-    return is_runner_quota_exhausted(provider)
-
-
-def dispatch_preference(prompt, kind=None):
-    """Resolve only an already requested subtask, never a main chat message."""
-    rules = preferences.parse(preferences.read())
-    if kind in ("code", "simple", "complex"):
-        return rules.get(kind)
-    if re.search(
-        r"写代码|编程|代码|重构|修复|实现|脚本|开发|单元测试|python|typescript|bug|sql",
-        prompt,
-        re.IGNORECASE,
-    ):
-        key = "code"
-    elif re.search("简单|简短|轻量", prompt):
-        key = "simple"
-    elif len(prompt) > 240 or re.search(
-        "复杂|深度|深入|分析|调研|架构|研究|评估|复盘", prompt
-    ):
-        key = "complex"
-    else:
-        key = "simple"
-    return rules.get(key)
-
-
-def resolve_route(provider, model=None, prompt="", kind=None, effort="", *, allow_quota_fallback=True):
-    pinned = provider != "auto" and model not in (None, "", "default")
+def resolve_route(
+    provider, model=None, prompt="", kind=None, effort="", *,
+    task_mode: str | None = None, allow_quota_fallback=True,
+):
     available = routes()
     if provider == "auto" and prompt:
-        rule = dispatch_preference(prompt, kind)
+        rule = dispatch_preference(prompt, default_task_kind(kind, task_mode))
         if rule:
             provider, selected = rule
             model = model or selected or None
@@ -396,7 +374,7 @@ def resolve_route(provider, model=None, prompt="", kind=None, effort="", *, allo
     if provider == "codex" and codex_catalog.provider_for(chosen_model):
         return provider, chosen_model, None
     if is_runner_quota_exhausted(provider):
-        if pinned or not allow_quota_fallback:
+        if not allow_quota_fallback:
             raise HTTPException(429, "所选执行器额度已耗尽")
         for backup in ("agy", "codex", "ollama", "deepseek"):
             if backup == "deepseek" and not config.USE_DEEPSEEK:
@@ -500,7 +478,6 @@ def enqueue_for_message(
     _dispatch_fingerprint: str | None = None,
     _instruction: str | None = None,
     _event_ref: str | None = None,
-    _operation=None,
 ):
     """Share runner and workspace setup; the trusted caller supplies the origin."""
     from backend.core import event_analysis
@@ -512,7 +489,7 @@ def enqueue_for_message(
     elif message_id is None:
         raise ValueError("缺少关联消息")
     norm_mode = normalize_task_mode(task_mode)
-    norm_kind = normalize_task_kind(task_kind)
+    norm_kind = normalize_task_kind(task_kind, task_mode=norm_mode)
     provider, model, fallback = resolve_route(
         target_provider, target_model, "" if project else prompt, norm_kind or None, target_effort
     )
@@ -561,16 +538,13 @@ def enqueue_for_message(
             workspace = relay.requested_workspace(db, message_id, dep_ids)
     if not workspace:
         workspace = subtask_workspaces.request(workdir, base_ref, norm_mode, norm_kind)
+    shared_key = subtask_workspaces.shared_write_key(workdir, norm_mode, workspace)
     stamp = now()
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         if project:
-            if _operation:
-                _operation.reserve(db)
             existing = owned_tasks.find_dispatch(db, _owner, _dispatch_key, _dispatch_fingerprint)
             if existing:
-                if _operation:
-                    _operation.complete(db, {"subtask_id": existing["id"]}, task_id=existing["id"])
                 return existing
         else:
             message_id = storage.reply_anchor(db, message_id)
@@ -614,8 +588,8 @@ def enqueue_for_message(
                  message_id, title, prompt, target_provider, target_model,
                  created_at, delivery_mode, workdir, quota_fallback_from, target_effort,
                  task_kind, task_mode,
-                 depends_on_json, on_dep_fail, dependency_mode, progress, owner, dispatch_key
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                 depends_on_json, on_dep_fail, dependency_mode, progress, owner, dispatch_key, runner_meta
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
             (
                 message_id,
                 clean_title,
@@ -635,6 +609,7 @@ def enqueue_for_message(
                 initial_progress,
                 _owner,
                 _dispatch_key,
+                json.dumps(subtask_provenance.seed(db, _owner, norm_mode, message_id)),
             ),
         ).fetchone()
         if project:
@@ -645,7 +620,7 @@ def enqueue_for_message(
             )
         if reference:
             db.execute("INSERT INTO event_context_selections VALUES(?,?)", (row["id"], reference))
-        dag.bind_task(db, row, workspace, dep_ids)
+        dag.bind_task(db, row, workspace, dep_ids, shared_key=shared_key)
         subtask_workspaces.register(db, row["id"], workspace)
         chain = db.execute(
             "SELECT root_message_id FROM continuation_plans WHERE message_id=?", (message_id,),
@@ -678,8 +653,6 @@ def enqueue_for_message(
         if domain:
             db.notify("topics")
         event(db, row)
-        if _operation:
-            _operation.complete(db, {"subtask_id": row["id"]}, task_id=row["id"])
         return dict(row)
 
 
@@ -698,8 +671,9 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
     if existing := main_dispatch(dispatch_key):
         return existing
     norm_mode = normalize_task_mode(body.task_mode)
-    norm_kind = normalize_task_kind(body.task_kind)
+    norm_kind = normalize_task_kind(body.task_kind, task_mode=norm_mode)
     workspace = subtask_workspaces.request(body.workdir, body.base_ref, norm_mode, norm_kind)
+    shared_key = subtask_workspaces.shared_write_key(body.workdir, norm_mode, workspace)
     provider, model, fallback = resolve_route(
         body.target_provider, body.target_model, body.prompt, norm_kind or None, effort=body.target_effort
     )
@@ -744,8 +718,8 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
             """INSERT INTO subtasks(
                  message_id,title,prompt,target_provider,target_model,
                  created_at,delivery_mode,workdir,quota_fallback_from,target_effort,
-                 task_kind,task_mode,dispatch_key
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                 task_kind,task_mode,dispatch_key,runner_meta
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
             (
                 mid,
                 title,
@@ -758,10 +732,10 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
                 fallback or body._fallback,
                 resolved_effort,
                 norm_kind,
-                norm_mode, dispatch_key,
+                norm_mode, dispatch_key, json.dumps(subtask_provenance.seed(db, "main", norm_mode, mid)),
             ),
         ).fetchone()
-        dag.bind_task(db, row, workspace)
+        dag.bind_task(db, row, workspace, shared_key=shared_key)
         subtask_workspaces.register(db, row["id"], workspace)
         row = db.execute("UPDATE subtasks SET pipeline_key=?,fresh_session=? WHERE id=? RETURNING *",
                          (f"subtask:{row['id']}", body.fresh_session, row["id"])).fetchone()
@@ -975,22 +949,28 @@ def _attach_card_stats(db, items: list[dict[str, Any]]) -> None:
         return
     placeholders = ",".join("?" for _ in ids)
     rows = db.execute(
-        f"""SELECT subtask_id, attempt, kind, title, detail, files_json FROM subtask_steps
+        f"""SELECT id, subtask_id, attempt, kind, title, detail, files_json FROM subtask_steps
            WHERE subtask_id IN ({placeholders})""",
         tuple(ids),
     ).fetchall()
     attempt_map = {item["id"]: item.get("attempt", 1) for item in items}
     counts: dict[int, int] = {}
     files_map: dict[int, set[str]] = {}
+    latest: dict[int, tuple[int, str | None]] = {}
     for r in rows:
         tid = r["subtask_id"]
         if r["attempt"] != attempt_map.get(tid):
+            continue
+        if r["kind"] == subtask_progress.KIND:
+            if r["id"] > latest.get(tid, (0, None))[0]:
+                latest[tid] = (r["id"], r["title"])
             continue
         counts[tid] = counts.get(tid, 0) + 1
         for fp in _step_files(r):
             files_map.setdefault(tid, set()).add(fp)
     for item in items:
         tid = item["id"]
+        item["latest_milestone"] = safe_detail(latest.get(tid, (0, None))[1], item.get("workdir"))
         item["step_count"] = counts.get(tid, 0)
         item["files_count"] = len(files_map.get(tid, ()))
 
@@ -1254,7 +1234,7 @@ def send_message(
             if row["owner"] != "main":
                 raise HTTPException(409, f"任务{budget_guard.LIMIT_NOTICE}，额度恢复后请重试。")
             raise HTTPException(409, f"任务{budget_guard.LIMIT_NOTICE}，请先在主聊天的确认卡中选择继续或停下。")
-        if row["owner"] != "main" and row["status"] == "waiting_approval":
+        if row["status"] == "waiting_approval":
             raise HTTPException(409, "任务正在等待安全确认。")
         if emit_deferred_callback(db, tid):
             row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
@@ -1275,6 +1255,12 @@ def send_message(
         subtask_dict = dict(row)
         msg_dict = dict(msg_row)
 
+        if row["status"] in ("running", "queued"):
+            followup_meta = _json_object(row["runner_meta"])
+            subtask_provenance.record_parent(db, followup_meta, anchor_message_id)
+            if followup_meta != _json_object(row["runner_meta"]):
+                db.execute("UPDATE subtasks SET runner_meta=? WHERE id=?",
+                           (json.dumps(followup_meta, ensure_ascii=False), tid))
         if row["status"] == "running":
             action = "steered" if mode == "steer" else "queued_live"
             db.notify("subtask_progress", tid)
@@ -1295,6 +1281,7 @@ def send_message(
                 "SELECT 1 FROM messages WHERE id=?", (new_anchor,)
             ).fetchone():
                 new_anchor = None
+            subtask_provenance.record_parent(db, resumed_meta, anchor_message_id, new_anchor)
             updated = db.execute(
                 """UPDATE subtasks SET status='queued', attempt=attempt+1,
                      started_at=NULL, finished_at=NULL, error=NULL,
@@ -1683,7 +1670,7 @@ def execution(tid: TaskId):
             sd = dict(sr)
             kind = sd.get("kind") or "message"
             st = sd.get("step_status") or "done"
-            if sd["attempt"] == current_attempt:
+            if sd["attempt"] == current_attempt and kind != subtask_progress.KIND:
                 step_counts["total"] += 1
                 if kind == "command":
                     step_counts["command"] += 1
@@ -1725,7 +1712,7 @@ def execution(tid: TaskId):
             )
 
         # Lifecycle events and progress can share a timestamp down to the second.
-        task["steps"] = sorted(
+        ordered_steps = sorted(
             combined_steps,
             key=lambda x: (
                 x["attempt"],
@@ -1733,6 +1720,9 @@ def execution(tid: TaskId):
                 x["seq"],
             ),
         )
+
+        task.update(subtask_progress.projection(ordered_steps, current_attempt, task["started_at"]))
+        task["steps"] = [step for step in ordered_steps if step["kind"] != subtask_progress.KIND]
 
         # Conversation thread messages (synthesize read-only history for legacy subtasks)
         messages_out: list[dict[str, Any]] = []
@@ -1802,6 +1792,8 @@ def execution(tid: TaskId):
 def record_step(tid: int, attempt: int, step: dict[str, Any]):
     """Persist a structured step with in-place (subtask_id, attempt, item_id) Upsert & thinking coalescing."""
     kind = step.get("kind") or "message"
+    if kind == subtask_progress.KIND:
+        return subtask_progress.record(tid, attempt, step.get("detail"), stamp=now())
     status = step.get("status") or "running"
     title = (step.get("title") or step.get("detail") or "").strip()[:200]
     summary = (step.get("summary") or "").strip()[:160]
@@ -2288,26 +2280,13 @@ def has_live_deferred_delivery(db, row):
     return row["delivery_mode"] == "callback" and has_deferred_delivery(meta) and _has_live_delivery_owner(db, row, meta)
 
 
-def _delivery_reply(data, result, *, report_path, task_status, sandbox):
-    if task_status == "done" and result and not report_path:
-        # The visible body (or the full structured fallback) is the delivery.
-        # Keep any risk notice, but never replace the body with a receipt.
-        notice = closeout.delivery_notice(data, result, task_status=task_status, sandbox=sandbox)
-        return f"{result}\n\n{notice}" if notice else result
-    if data or report_path:
-        return closeout.format_closeout_receipt(
-            data, result, has_report=bool(report_path), task_status=task_status, sandbox=sandbox,
-        )
-    return result
-
-
 def _write_deferred_callback(db, row, meta, *, review=False):
     _clear_deferred(meta)
     data = meta.get("closeout") or {}
     # A previous attempt's report stays downloadable but does not belong on this receipt.
     report_path = meta.get("delivery_report_path", row["report_path"])
-    reply = _delivery_reply(
-        data, row["result"] or f"子任务未完成：{row['error'] or row['status']}",
+    reply = closeout.delivery_reply(
+        data, row["result"] or "", error=row["error"],
         report_path=report_path, task_status=row["status"], sandbox=task_sandbox(row, meta=meta),
     )
     fallback = _json_object(row["retry_context"]).get("fallback")
@@ -2421,10 +2400,6 @@ def continuation_task_item(row):
 
 
 def _fallback_route(db, row, error, result=None) -> tuple[str, str] | None:
-    if _json_object(row["runner_meta"]).get("failure_kind") in (
-        "quota_exhausted", "login_required", "model_unavailable",
-    ):
-        return None
     if blocker_kind(row, db=db) in ("human_gate", "env_sandbox"):
         return None
     context = _json_object(row["retry_context"])
@@ -2541,6 +2516,8 @@ def _queue_retry(
         for key in ("reports", "callback_deliveries")
         if key in previous_meta and (key != "reports" or handoff)
     }
+    retained_meta.update(subtask_provenance.retained(row))
+    subtask_provenance.record_parent(db, retained_meta, anchor_message_id)
     if not changed and not fresh and previous_meta.get("resumed_from_subtask_id"):
         retained_meta["resumed_from_subtask_id"] = previous_meta["resumed_from_subtask_id"]
     next_effort = (
@@ -2692,14 +2669,10 @@ def _finish_transaction(tid, attempt):
 def finish(
     tid, attempt, status, result=None, error=None, reported=None, meta=None,
     *, auto_fallback=True, live_output="", workspace_snapshot=None,
+    provenance_observed=False,
 ):
     if isinstance(result, str):
         result = redact_plugin_secret(result)
-    if isinstance(error, str):
-        error = redact_plugin_secret(error)
-        if status == "failed" and (kind := failure_kind(error)):
-            meta = {**(meta or {}), "failure_kind": kind}
-            error = failure_notice(kind)
     with ExitStack() as staged:
         image_fields = closeout.image_fields(result)
         images = []
@@ -2737,9 +2710,24 @@ def finish(
                 media.commit_image(db, image, subtask_id=tid)
             except media.MediaError:
                 continue
+        error = safe_detail(error, workdir)
         parsed_closeout, visible_result = closeout.extract_closeout(result, workdir=workdir)
+        merged_meta = _json_object(row["runner_meta"])
+        suggestion_attempt = merged_meta.pop("restart_suggested_attempt", None)
+        if isinstance(meta, dict):
+            merged_meta.update({k: v for k, v in meta.items() if k not in {
+                "resumed_from_subtask_id", "taint_checked", "taint_sources", "restart_suggested_attempt",
+            }})
         if parsed_closeout:
             parsed_closeout.pop("images", None)
+            if "activation" in parsed_closeout:
+                closeout.normalize_restart_activation(
+                    parsed_closeout,
+                    suggested=type(suggestion_attempt) is int and suggestion_attempt == attempt,
+                    blocked=(status != "done" or row["status"] == "waiting_approval" or bool(error)
+                             or merged_meta.get("blocker_override") == "human_gate" or _approval_blocked(db, row)),
+                    sandbox=task_sandbox(row, meta=merged_meta),
+                )
         if visible_result:
             visible_result = reply_sanitizer.sanitize_reply(visible_result)
         result = visible_result if result is not None else None
@@ -2757,14 +2745,11 @@ def finish(
         stored_report_path = new_report_path or row["report_path"]
         stored_report_chars = new_report_chars if new_report_path else row["report_chars"]
 
-        merged_meta = _json_object(row["runner_meta"])
-        merged_meta.pop("failure_kind", None)
-        if isinstance(meta, dict):
-            merged_meta.update({k: v for k, v in meta.items() if k != "resumed_from_subtask_id"})
-        delivery_reply = _delivery_reply(
-            parsed_closeout or {}, result or (f"子任务失败：{error}" if status != "done" else ""),
+        subtask_provenance.complete(merged_meta, observed=provenance_observed)
+        delivery_reply = closeout.delivery_reply(
+            parsed_closeout or {}, result or "", error=error,
             report_path=new_report_path, task_status=status, sandbox=task_sandbox(row, meta=merged_meta),
-        ) or f"子任务失败：{error}"
+        )
         delivery_reply = safe_detail(delivery_reply, workdir) or delivery_reply
 
         texts = (
@@ -3076,7 +3061,7 @@ def _cancel(db, tid):
 def _signal_cancel(tid, row):
     from backend.safety.broker import get_approval_broker
 
-    get_approval_broker().cancel_for_subtask(tid, "子任务已停止", attempt=row["attempt"])
+    get_approval_broker().cancel_for_subtask(tid, "子任务已停止")
     with _waiting_approval_lock:
         _waiting_approval_counts.pop(tid, None)
         _waiting_approval_tids.discard(tid)
@@ -3266,9 +3251,9 @@ def _resolve_dependency_root(db, row, direct_id, dep_status):
 
     meta = _json_object(row["runner_meta"])
     data = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else {}
-    reason = (data.get("risk") or closeout.delivery_risk(
-        data, task_status=row["status"], sandbox=task_sandbox(row, meta=meta),
-    ) or row["error"] or data.get("answer") or row["result"] or "")
+    reason = (closeout.delivery_risk(
+        data, task_status=row["status"], sandbox=task_sandbox(row, meta=meta), error=row["error"],
+    ) or data.get("answer") or (row["result"] if not data else "") or "")
     return {
         **base, "root_subtask_id": row["id"], "root_attempt": row["attempt"],
         "root_title": (safe_detail(row["title"], row["workdir"]) or "")[:120],
@@ -3507,7 +3492,7 @@ def _claim(exclude_ids, settled):
                 ):
                     history = relay.ancestors(db, candidate)
                 source = relay.checkout(db, candidate, history) if history else None
-                state = dag.claim_node(db, f"task:{last_id}", (source or candidate)["resource_key"])
+                state = dag.claim_task(db, candidate, source)
                 if state != "running":
                     if state == "waiting_resource" and candidate["progress"] != "等待资源":
                         db.execute("UPDATE subtasks SET progress='等待资源' WHERE id=?", (last_id,))
@@ -3973,7 +3958,7 @@ async def execute(task: dict):
         try:
             await on_activity()
             await asyncio.to_thread(record_step, tid, attempt, step)
-            if step.get("status") not in ("running", "pending") and step.get("kind") not in ("message", "watchdog"):
+            if step.get("status") not in ("running", "pending") and step.get("kind") not in ("message", "watchdog", subtask_progress.KIND):
                 if budget_guard.classify_billing_tier(task["target_provider"], task["target_model"]) == "cli_subscription":
                     def check_steps():
                         with database() as db:
@@ -4051,6 +4036,7 @@ async def execute(task: dict):
 
     watcher = asyncio.create_task(watch_db_cancel())
     result = reported = meta = None
+    provenance_observed = False
     workspace_snapshot = None
     error = None
     auto_fallback = True
@@ -4081,6 +4067,8 @@ async def execute(task: dict):
             if updated is None:
                 return
             task = dict(updated)
+            subtask_provenance.begin(db, task)
+            task["_track_provenance"] = True
             if task.get("resume_from_subtask_id"):
                 parent = db.execute("SELECT target_model,runner_meta FROM subtasks WHERE id=?",
                                     (task["resume_from_subtask_id"],)).fetchone()
@@ -4106,7 +4094,6 @@ async def execute(task: dict):
             task["_budget_checkpoint"] = retry_context.get("budget_checkpoint")
             if retry_context.get("budget_resume_session"):
                 task["require_session"] = bool(task.get("native_session_id"))
-            current_session = task.get("native_session_id")
             _ensure_initial_messages(db, updated)
             # Claim initial or follow-up pending user message for this attempt
             pending_row = db.execute(
@@ -4161,18 +4148,13 @@ async def execute(task: dict):
                 )
 
         binding = await asyncio.to_thread(subtask_workspaces.activate, task, event)
+        current_session = task.get("native_session_id")
         if cancel_event.is_set():
             return
         if binding:
             task["_isolated_checkout"] = True
             task["_checkout_git_dir"] = binding["git_dir"]
-            note = (
-                "只在分配的工作树内修改和验证，不切换分支，不修改共享 Git 配置。"
-                "只做本地交付，不推送或发布。若提交受限，保留修改并说明。"
-            )
-            if task.get("task_mode") != "execute":
-                note = "本轮只读核验交接工作树，不修改仓库文件、分支或共享 Git 配置。"
-            task["prompt"] = note + "\n" + task["prompt"]
+        if note := runners.workspace_guidance(task):
             if msgs and msgs[0]["role"] == "system":
                 msgs[0] = {**msgs[0], "content": msgs[0]["content"] + "\n" + note}
             else:
@@ -4221,6 +4203,7 @@ async def execute(task: dict):
                 on_delta=on_delta,
                 control=control,
             )
+        provenance_observed = not res.error
         result = res.text
         reported = res.tokens
         error = res.error
@@ -4265,23 +4248,17 @@ async def execute(task: dict):
         error = str(exc)
         auto_fallback = False
     except runners.RuntimeFailure as exc:
-        meta = meta or {}
-        error = describe_failure(exc, meta) or "模型服务执行失败"
+        error = str(exc) or "模型服务执行失败"
         if isinstance(exc, runners.RuntimeIndeterminateTurn):
             auto_fallback = False
             meta = {**(meta or {}), "indeterminate_turn": True}
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
-        meta = meta or {}
-        error = describe_failure(exc, meta) if failure_kind(exc) else f"模型服务返回 HTTP {code}"
+        error = f"模型服务返回 HTTP {code}"
         auto_fallback = code >= 500 or code in (408, 429)
     except HTTPException as exc:
         error = str(exc.detail)
         auto_fallback = exc.status_code == 429
-        if auto_fallback and failure_kind(error, 429) == "quota_exhausted":
-            meta = {**(meta or {}), "failure_kind": "quota_exhausted"}
-            error = failure_notice("quota_exhausted")
-            auto_fallback = False
     except (
         httpx.HTTPError,
         ValueError,
@@ -4343,6 +4320,7 @@ async def execute(task: dict):
         auto_fallback=auto_fallback,
         live_output=live_output,
         workspace_snapshot=workspace_snapshot,
+        provenance_observed=provenance_observed,
     )
 
 

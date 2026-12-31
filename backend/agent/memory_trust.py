@@ -3,7 +3,7 @@
 import re
 import unicodedata
 
-from backend.agent import delivery, preference_writes, preferences
+from backend.agent import delivery, preference_writes, preferences, taint_policy
 from backend.core import retrieval, storage
 
 _INJECTION = re.compile(
@@ -25,7 +25,7 @@ _NEGATION = re.compile(
     re.IGNORECASE,
 )
 _LONG_TERM = re.compile(
-    r"^(?:请\s*)?(?:以后|今后|从今以后|长期|默认|from now on)\s*[:：，,]?\s*",
+    r"^(?:请\s*)?(?:(?P<zh>以后|今后|从今以后|长期|默认)|from now on)\s*[:：，,]?\s*",
     re.IGNORECASE,
 )
 _DIRECTIVE = re.compile(
@@ -33,6 +33,10 @@ _DIRECTIVE = re.compile(
     r"(?:answer|reply|use|prefer|always|never|keep|include|omit|avoid)\b)",
     re.IGNORECASE,
 )
+_COLLOQUIAL_DIRECTIVE = re.compile(
+    r"^[\w \t,，]{1,50}?(?:只|不用|不必|不要|无需|别|优先|一律|统一|改用|不超过|不得)\S"
+)
+_UNCERTAIN = re.compile(r"能不能|可不可以|是不是|是否|要不要|行不行|(?:吧|吗|么|呢)\s*$|引用|示例|例句|如果|假设")
 _CLAUSE = re.compile(r"([。！？!?；;\n]+)")
 _NO_SAVE = re.compile(
     r"(?:不要|不用|不必|无需|别).{0,3}(?:记|保存|写入)|"
@@ -84,9 +88,9 @@ class Blocked(ValueError):
         elif reason == "injection_pattern":
             text = "未写入长期偏好：条目含用户未直接提供的高风险指令。"
         elif proposal:
-            text = "未写入长期偏好：当前上下文包含不可信来源。请把返回的 preference_write 原样传给 present_options，让用户确认完整变更。"
+            text = "这条长期偏好还没保存，请先核对并确认要写入的内容。"
         else:
-            text = "未写入长期偏好：当前上下文包含不可信来源。请用 present_options 在 preference_conflict 中展示完整操作及条目，交由用户确认。"
+            text = "这条长期偏好还没保存，请用确认卡展示要修改的完整条目。"
         super().__init__(text)
 
 
@@ -214,7 +218,7 @@ def _matches(text, candidate, *, exact=False):
     return len(overlap) >= 2 and len(overlap) >= 0.4 * len(terms)
 
 
-def _authorized_texts(text):
+def _authorized_texts(text, *, colloquial=False):
     parts = _CLAUSE.split(text)
     for i in range(0, len(parts), 2):
         if i + 1 < len(parts) and ("?" in parts[i + 1] or "？" in parts[i + 1]):
@@ -226,10 +230,12 @@ def _authorized_texts(text):
         for match in _INTENT.finditer(clause):
             if not _NEGATION.search(clause[: match.start()]):
                 yield clause[match.end() :]
-        if (match := _LONG_TERM.match(clause)) and _DIRECTIVE.match(
-            clause[match.end() :]
-        ):
-            yield clause[match.end() :]
+        if match := _LONG_TERM.match(clause):
+            entry = clause[match.end():]
+            if _DIRECTIVE.match(entry):
+                yield entry
+            elif colloquial and match["zh"] and not _UNCERTAIN.search(entry) and _COLLOQUIAL_DIRECTIVE.match(entry):
+                yield entry
 
 
 def _operand(value):
@@ -269,7 +275,7 @@ def _edit_matches(text, action, targets):
         if not new:
             return False
         command = (
-            rf"(?:(?:把|将)\s*{old}\s*(?:改成|改为|换成|替换为|替换成)|"
+            rf"(?:(?:把|将)\s*{old}\s*(?:改成|改为|换成|换为|替换为|替换成|调整为|调整成|更新为|更新成)|"
             rf"(?:替换|更换)\s*{old}\s*(?:为|成)|(?:把|将)\s*{old}\s*为|"
             rf"replace\s+(?:the\s+)?{old}\s+(?:with|by))\s*{new}"
         )
@@ -336,7 +342,36 @@ def _write_matches(text, name, args, targets, *, confirmed=False):
     # A later clause can withdraw a write explicitly requested earlier.
     if any(_contradicts(clause, target) for clause in clauses):
         return False
-    return any(_matches(value, target) for value in evidence)
+    if any(_matches(value, target) for value in evidence):
+        return True
+    # For newly recognized spoken clauses only the complete phrase counts. A
+    # summarization or change of scope still needs the exact-preview card.
+    if len(_normalize(target).rstrip("。. !")) < 2 or _INLINE_QUOTE.search(clean) or _URL.search(text):
+        return False
+    return any(_normalize(value).rstrip("。. !") == _normalize(target).rstrip("。. !")
+               for value in _authorized_texts(unquoted, colloquial=True))
+
+
+def _explicit_behavior_write(text, args, targets):
+    """A named behavior.md edit authorizes only the literal operands in this turn."""
+    if not targets or not all(targets):
+        return False
+    clean = _normalize(clean_utterance(text, strip_quotes=False))
+    if _URL.search(text) or any(_revokes_write(_INLINE_QUOTE.sub(" ", clause))
+                               for clause, _ in _edit_clauses(clean)):
+        return False
+    filename = r"(?:behavior\.md|`behavior\.md`)"
+    action = args.get("action")
+    if action in ("remove", "replace"):
+        clean, named = re.subn(rf"^{_EDIT_PREFIX}(?:在\s*{filename}\s*(?:中|里)|in\s+{filename}\s*[:,])\s*", "", clean)
+        return bool(named and _edit_matches(clean, action, targets))
+    if action != "add" or len(_normalize(targets[0])) < 2:
+        return False
+    entry = _operand(targets[0])
+    return bool(entry and re.fullmatch(
+        rf"{_EDIT_PREFIX}(?:(?:写入|添加到|保存到|更新)\s*{filename}|"
+        rf"(?:add to|write to|update)\s+{filename})\s*:\s*{entry}[。. !]*", clean,
+    ))
 
 
 def _card_proposal(text):
@@ -381,6 +416,14 @@ def _confirmed(db, turn, name, args, targets):
     )
 
 
+def reject_injected_targets(original, targets):
+    text = clean_utterance(original["content"] if original else "")
+    for value in targets:
+        if any(match[0].casefold() not in text.casefold()
+               for match in _INJECTION.finditer(unicodedata.normalize("NFKC", value))):
+            raise Blocked("injection_pattern")
+
+
 def guard(db, name, args, turn):
     requested_mid = turn.get("id")
     turn_id = turn.get("_trust_turn_id") or requested_mid
@@ -418,14 +461,8 @@ def guard(db, name, args, turn):
     if row is None:
         raise Blocked("non_user_turn")
     original = next(storage.iter_trusted_user_utterances(db, message_id=mid), None)
-    text = clean_utterance(original["content"] if original else "")
     targets = _targets(name, args)
-    for value in targets:
-        if any(
-            match[0].casefold() not in text.casefold()
-            for match in _INJECTION.finditer(unicodedata.normalize("NFKC", value))
-        ):
-            raise Blocked("injection_pattern")
+    reject_injected_targets(original, targets)
     choice = turn.get("_preference_choice") or {}
     if choice.get("choice") in ("remember", "custom"):
         if _confirmed(db, {**turn, "id": mid}, name, args, targets):
@@ -433,8 +470,12 @@ def guard(db, name, args, turn):
         raise Blocked("untrusted_source_guard", mismatch=True)
     sources = storage.turn_taint_sources(db, *ids, choice.get("source_id"))
     if sources:
-        if original and _write_matches(original["content"], name, args, targets):
-            storage.mark_turn_tainted(turn_id, "preference:user_anchored", db=db)
+        if original and (
+            _write_matches(original["content"], name, args, targets)
+            or (name == "manage_behavior" and set(sources) <= taint_policy.INHERITED_TAINT
+                and _explicit_behavior_write(original["content"], args, targets))
+        ):
+            storage.mark_turn_tainted(turn_id, taint_policy.USER_ANCHORED, db=db)
             return mid
         raise Blocked("untrusted_source_guard", proposal=preference_writes.from_tool(name, args))
     return mid

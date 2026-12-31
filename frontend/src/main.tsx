@@ -1,6 +1,6 @@
 import { DecisionList, useDecisionList } from "./chat/DecisionList";
 import { ContinuationSources, ScheduledContinuation } from "./chat/ContinuationSources";
-import { aggregatePlans, drawerDeliveries, livePipelines, PlanChain } from "./chat/PlanChain";
+import { aggregatePlans, drawerDeliveries, livePipelineCards, PlanChain } from "./chat/PlanChain";
 import { spaceLabel } from "./i18n/format.ts";
 import { SettingsSection, enabledText, revealSetting } from "./components/settings-section";
 import { SystemHealth, useSystemHealth } from "./components/system-health";
@@ -129,6 +129,7 @@ import {
   type SkillSummary,
 } from "./components/skills";
 import { Gauges, type Quotas } from "./components/insights";
+import { useDreamReportJump } from "./hooks/use-dream-report-jump";
 import { DreamReportView } from "./components/dream-report";
 import { MorningBriefingCard } from "./components/morning-briefing-card";
 import { BriefingHistoryPanel } from "./components/briefing-history-panel";
@@ -573,7 +574,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
   const drawer = useRef<HTMLDialogElement>(null);
   const drawerBody = useRef<HTMLElement>(null);
-  const jumpToDreamReport = useRef(false);
+  const requestedDreamDay = useRef<string>(undefined);
   const panelRef = useRef<Panel | undefined>(panel);
   panelRef.current = panel;
   const [artifactPath, openMarkdownArtifact] = useState("");
@@ -720,6 +721,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const composeOccupied = useRef(false);
   composeOccupied.current = Boolean(draft || quote || files.length || mentions.length || pluginDraft.reference || pluginDraft.pending || followupDraft);
   const [dreams, setDreams] = useState<DreamEntry[]>([]);
+  const dreamJump = useDreamReportJump(panel === "Dreaming 记忆", dest, dreams);
   const dreamsRequest = useRef(0);
   const proposalPending = useRef(false);
   const [resolvingProposal, setResolvingProposal] = useState<ProposalResolution | null>(null);
@@ -1055,11 +1057,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const detailResource = useTopicResource<TopicDetail>(
     ready && !locked && topicRoute ? `topics/${topicRoute.id}` : null, api, subscribeEvents, topicDataRevision, true,
   );
-  useEffect(() => {
-    if (panel !== "Dreaming 记忆" || !jumpToDreamReport.current || !dreams.length) return;
-    jumpToDreamReport.current = false;
-    document.getElementById("recent-dreams")?.scrollIntoView({ block: "start" });
-  }, [panel, dest, dreams.length]);
   const refreshApprovals = useCallback(async () => {
     try {
       const data = await (await api("approvals?status=pending&limit=50")).json();
@@ -1158,7 +1155,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   });
 
   const tasks = useMemo(() => Object.values(queue.tasks), [queue.tasks]);
-  const runningPipelines = useMemo(() => livePipelines(tasks), [tasks]);
+  const cardsForTurn = useMemo(() => livePipelineCards(tasks), [tasks]);
   const pendingCount = tasks.filter(pending).length;
   const pendingTaskTurnIds = useMemo(() => {
     const ids = new Set<number>();
@@ -1268,7 +1265,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   async function refreshDreams() {
     const sequence = ++dreamsRequest.current;
     const generation = authGeneration.current;
-    const next: DreamEntry[] = await json("dreams");
+    const day = requestedDreamDay.current;
+    const next: DreamEntry[] = await json(day ? `dreams?day=${encodeURIComponent(day)}` : "dreams");
     if (sequence === dreamsRequest.current && generation === authGeneration.current) {
       setDreams(next);
     }
@@ -1517,11 +1515,23 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       return;
     }
     if (panel !== "Dreaming 记忆") open("Dreaming 记忆");
-    jumpToDreamReport.current = Boolean(d.dreamDay);
+    dreamJump.pending.current = Boolean(d.dreamDay);
+    requestedDreamDay.current = d.dreamDay;
+    if (panel === "Dreaming 记忆" && d.dreamDay && !dreams.some(entry => entry.day === d.dreamDay)) {
+      void refreshDreams().catch(() => {});
+    }
     setDreamDetailsOpen(Boolean(d.dreamDay));
     setDest(d);
     drawerBody.current?.scrollTo(0, 0);
   };
+  const openMemoryConflicts = (dreamDay: string, briefingDay?: string) => visit({
+    tab: "记忆", dreamDay, focus: "conflicts", history: briefingDay ? { date: briefingDay } : undefined,
+  });
+  function keepDraftOrFill(prompt: string) {
+    if (!draft) setDraft(prompt);
+    else setToast({ message: tr("已为你保留当前草稿") });
+    input.current?.focus();
+  }
   async function load() {
     const generation = authGeneration.current;
     const revision = chatRevision.current;
@@ -2195,7 +2205,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   function open(next: Panel) {
     setTaskFocus(undefined);
-    jumpToDreamReport.current = false;
+    dreamJump.pending.current = false;
+    requestedDreamDay.current = undefined;
     setScheduleJump(false);
     setProposalJump(false);
     setDreamDetailsOpen(false);
@@ -3470,7 +3481,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 const live = queue.tasks[row.id];
                 if (live?.owner === row.owner && live.attempt >= row.attempt) return live;
                 return row.execution_status ? { ...row, status: row.execution_status } : row;
-              })} renderTask={taskCard} />, taskMount.element)}
+              })} renderTask={taskCard} json={json} />, taskMount.element)}
             </>
           ) : wiki ? (
             <Suspense fallback={<p role="status">{tr("正在打开 Wiki…")}</p>}>
@@ -3552,6 +3563,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             date: t.morning_briefing!.date,
                             week: t.morning_briefing!.period_type === "weekly" ? t.morning_briefing!.period_key || "" : undefined,
                           } })}
+                          openMemoryConflicts={openMemoryConflicts}
                           openDreaming={() => visit({
                             tab: "记忆", dreamDay: t.morning_briefing?.date,
                           })}
@@ -3568,11 +3580,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             setDraft(prompt);
                             input.current?.focus();
                           }}
-                          askWatch={prompt => {
-                            if (!draft) setDraft(prompt);
-                            else setToast({ message: tr("已为你保留当前草稿") });
-                            input.current?.focus();
-                          }}
+                          askWatch={keepDraftOrFill}
                           openPluginDetail={(sec) => void openBriefingPluginDetail(sec)}
                           canOpenWorkbench={sec => !!workbenchLink(sec.plugin_id, sec.deep_link)}
                           openWorkbench={sec => openWorkbenchLink(sec.plugin_id, sec.deep_link)}
@@ -3599,28 +3607,29 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   const summarySources = t.continuation_meta?.subtasks;
                   const isSummary = Boolean(summarySources?.length);
                   const turnDecision = decisionForTurn(t, takeovers);
-                  const turnSubtasks: Subtask[] = [];
+                  const mountedSubtasks: Subtask[] = [];
                   const seenSub = new Set<number>();
                   for (const s of t.subtasks || []) {
                     const live = queue.tasks[s.id] || s;
                     if ((live.anchor_message_id || live.message_id) === t.id) {
-                      turnSubtasks.push(live);
+                      mountedSubtasks.push(live);
                       seenSub.add(live.id);
                     }
                   }
                   for (const s of Object.values(queue.tasks)) {
                     if (s.anchor_message_id === t.id && !seenSub.has(s.id)) {
-                      turnSubtasks.push(s);
+                      mountedSubtasks.push(s);
                       seenSub.add(s.id);
                     }
                   }
                   if (t.subtask_id && !seenSub.has(t.subtask_id)) {
                     const live = queue.tasks[t.subtask_id];
                     if (live && (live.anchor_message_id || live.message_id) === t.id) {
-                      turnSubtasks.push(live);
+                      mountedSubtasks.push(live);
                       seenSub.add(live.id);
                     }
                   }
+                  const turnSubtasks = cardsForTurn(t.id, mountedSubtasks);
                   const subtaskRefs = new Map(
                     (t.subtask_refs || [])
                       .filter(ref => (queue.tasks[ref.id]?.anchor_message_id || ref.anchor_message_id) !== t.id)
@@ -3676,7 +3685,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           <div className="mine" data-neko-part="bubble-user">
                             <MentionLabels items={t.mentions} onOpen={openSearchItem} />
                             <QuoteBlock value={t} />
-                            <ChatMarkdown text={t.content} user />
+                            <ChatMarkdown text={t.content} user quoteTurn={t.id} />
                             <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                             {t.steer_status === "queued" && (
                               <small className="chat-queue-label">{tr("排队中")}</small>
@@ -3697,18 +3706,18 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {toolsToShow.length > 0 && <ToolChips items={toolsToShow} openWiki={(id) => openWiki({ kind: "page", id })} />}
                           {isInlineOnlySubtask ? (
                             <>
-                              <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
-                              {inlineReply && <ChatMarkdown text={inlineReply} reportPath={inlineReport} />}
+                              <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} json={json} />
+                              {inlineReply && <ChatMarkdown text={inlineReply} reportPath={inlineReport} quoteTurn={t.reply?.trim() ? t.id : undefined} />}
                             </>
                           ) : (
                             <>
                               {isStreaming ? (
-                                <CatThinking liveStatus={liveStatus} since={t.created_at} theme={pluginAppearance.current?.thinking}
+                                <CatThinking liveStatus={liveStatus} theme={pluginAppearance.current?.thinking}
                                   stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
                                   {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                 </CatThinking>
                               ) : reply ? (
-                                <ChatMarkdown text={reply} reportPath={t.report_path || t.subtask_report_path} />
+                                <ChatMarkdown text={reply} reportPath={t.report_path || t.subtask_report_path} quoteTurn={t.id} />
                               ) : t.decision || t.reply_media?.length ? null : (
                                 tr("回复已中断")
                               )}
@@ -3755,9 +3764,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               />
                             ))}
                           </PlanChain>}
-                          {!isSummary && runningPipelines.get(t.id)?.map(group => (
-                            <PlanChain key={group[0].pipeline_key} nodes={group} />
-                          ))}
                           {turnDecision && (
                             <DecisionList card={turnDecision} id={t.id} turns={turns} states={decisions.states}>
                             {submitting => <DecisionCard
@@ -3795,7 +3801,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             </div>
                           )}
                           {!isInlineOnlySubtask && turnSubtasks.length > 0 && (
-                            <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
+                            <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} json={json} />
                           )}
                           {!isSummary && !isCallback && t.report_path && (
                             <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
@@ -4083,7 +4089,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               api={api} mentions={mentions} onMentions={setMentions}
               voiceConfigured={stats?.settings?.stt_configured === true} onVoiceConnection={() => setDevicesOpen(true)}
               voiceDraftBusy={voiceDraftBusy} permissions={composerPermissions}
-              quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
+              selectionFeed={mobile ? undefined : feed} quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
               files={files} draft={draft}
               followupDraft={followupDraft ? {
                 apply: () => fillFollowup(followupDraft, true), dismiss: () => setFollowupDraft(undefined),
@@ -4725,16 +4731,24 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     const slug = item.space_slug || item.domain;
                     return !space || !slug || slug === space;
                   });
+                  const reviewingDay = dreamDetailsOpen && !space ? dest.dreamDay || dreams[0]?.day : undefined;
+                  const summaryConflictDay = cards.find(c => c.memory_conflicts?.length)?.day;
                   return <>
                     <DreamReportView
                       entries={dreams}
                       day={dest.dreamDay}
+                      requireDay={dest.focus === "conflicts"}
+                      conflictActions={{ api, refresh: refreshDreams, edit: dreamJump.edit, ask: (prompt) => {
+                        dismissDialog(drawer.current);
+                        keepDraftOrFill(prompt);
+                      } }}
                       space={space}
                       spaceName={space && scenes[space]?.name}
                       clearSpace={clearSpace}
                       expanded={dreamDetailsOpen}
                       toggleExpanded={() => setDreamDetailsOpen((open) => !open)}
                       select={(dreamDay) => {
+                        requestedDreamDay.current = dreamDay;
                         setDreamDetailsOpen(false);
                         setDest({ tab: "记忆", dreamDay });
                       }}
@@ -4752,6 +4766,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <div ref={briefingDetails} tabIndex={-1}>
                         <BriefingDetails cards={cards} resolveProposal={resolveProposal}
                           resolving={resolvingProposal} visit={visit} locate={locateDreamEvidence}
+                          reviewingDay={reviewingDay ?? (dest.history?.date === briefingDate ? summaryConflictDay : undefined)}
                           onNotify={(message) => setToast({ message })} />
                       </div>
                     )}
@@ -4825,7 +4840,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     <BriefingHistoryPanel
                       todayIso={briefingDate}
                       actOnLooseEnd={actOnLooseEnd} locateLooseEnd={locateLooseEnd} subscribeEvents={subscribeEvents}
-                      initial={dest.history}
+                      initial={dest.history} openMemoryConflicts={openMemoryConflicts}
+                      reviewingDay={reviewingDay ?? (!dest.history ? summaryConflictDay : undefined)}
                       fetchJson={json}
                       postJson={postJson}
                       onAskPrompt={(prompt) => {
@@ -4848,8 +4864,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       {tr("关于我")}
                     </h3>
                     <div className="card">
-                      <MemorySetting kind="profile" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
-                        api={api} notify={notifyMemoryPreference} changed={memoryChanged} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
+                      <MemorySetting highlightHashes={dreamJump.highlight?.kind === "profile" ? dreamJump.highlight.pair_hash : undefined} kind="profile" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
+                        api={api} notify={notifyMemoryPreference} changed={() => { dreamJump.clearHighlight(); memoryChanged(); }} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>
@@ -4862,8 +4878,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <p className="drawer-card-hint">
                         {tr("告诉 Neko 你喜欢的回复方式和提醒偏好，之后的对话都会参考。")}
                       </p>
-                      <MemorySetting kind="behavior" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
-                        api={api} notify={notifyMemoryPreference} changed={memoryChanged} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
+                      <MemorySetting highlightHashes={dreamJump.highlight?.kind === "behavior" ? dreamJump.highlight.pair_hash : undefined} kind="behavior" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
+                        api={api} notify={notifyMemoryPreference} changed={() => { dreamJump.clearHighlight(); memoryChanged(); }} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>

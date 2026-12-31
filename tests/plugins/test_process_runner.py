@@ -1,6 +1,10 @@
 import asyncio
 import json
+import os
+import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,7 +12,7 @@ from backend.plugins.manager import PluginError, PluginManager
 from backend.plugins.manifest import permission_diff, permission_surface
 
 SOURCE = """
-import os
+import os, subprocess, sys
 from neko_plugin_sdk import PluginBase
 
 class Plugin(PluginBase):
@@ -19,9 +23,21 @@ class Plugin(PluginBase):
             while True: pass
         if name == 'crash': os._exit(3)
         if name == 'large': return {'text':'x' * (3 << 20)}
+        if sys.platform == 'win32':
+            exe = os.path.join(os.environ['SYSTEMROOT'], 'System32', 'cmd.exe')
+            assert os.path.isfile(exe)
+            try:
+                subprocess.run([exe, '/c', 'exit'], check=True)
+            except OSError:
+                no_child = True
+            else:
+                no_child = False
         try:
             import backend.core.storage
         except ImportError:
+            if sys.platform == 'win32':
+                return {'ok': not os.getenv('HOST_TEST') and no_child, 'echo': args['data'],
+                        'cwd': os.getcwd(), 'temp': os.getenv('TEMP'), 'profile': os.getenv('USERPROFILE')}
             return {'ok': not os.getenv('HOST_TEST') and not os.path.exists(args['path']), 'echo': args['data']}
         return {'ok': False}
 """
@@ -44,6 +60,26 @@ def test_permission_delta():
 
 @pytest.mark.usefixtures("require_bwrap")
 def test_process_lifecycle(memory_trust_home, monkeypatch):
+    _process_lifecycle(memory_trust_home, monkeypatch)
+
+
+windows = pytest.mark.skipif(sys.platform != "win32", reason="native Windows process plugin")
+
+
+@pytest.fixture
+def native_mode(monkeypatch):
+    monkeypatch.delenv("NEKO_PLUGIN_SANDBOX_IMAGE", raising=False)
+    monkeypatch.delenv("NEKO_PLUGIN_SANDBOX_REQUIRED", raising=False)
+    monkeypatch.setattr("backend.plugins.process_runner.shutil.which", lambda *_: None)
+
+
+@windows
+@pytest.mark.usefixtures("native_mode")
+def test_windows_process_lifecycle(memory_trust_home, monkeypatch):
+    _process_lifecycle(memory_trust_home, monkeypatch, native=True)
+
+
+def _process_lifecycle(memory_trust_home, monkeypatch, *, native=False):
     root = memory_trust_home
     monkeypatch.setenv("HOST_TEST", "private")
     marker = root / "private"
@@ -59,7 +95,7 @@ def test_process_lifecycle(memory_trust_home, monkeypatch):
         author={"name": "Tester"},
         license="MIT",
         min_pa_version="1.1.0",
-        runtime={"type": "python_process", "entry": "plugin:Plugin", "timeout_sec": 1},
+        runtime={"type": "python_process", "entry": "plugin:Plugin", "timeout_sec": 5},
         capabilities=["tools"],
         permissions=[],
         tools=[
@@ -81,18 +117,35 @@ def test_process_lifecycle(memory_trust_home, monkeypatch):
         p = manager.get(package.name)
         await manager.enable(p.id, True, p.fingerprint)
 
+        data = "中文 🐈" if native else 42
+
         async def invoke(name):
             return await manager.perform(
                 p,
                 p.instance,
                 p.instance.invoke_tool,
                 name,
-                {"path": str(marker), "data": 42},
+                {"path": str(marker), "data": data},
             )
 
         try:
             assert p.instance
-            assert await invoke("echo") == {"ok": True, "echo": 42}
+            instance = p.instance
+            echoed = await invoke("echo")
+            if native:
+                from backend.core import fs_security, process_control
+
+                staging = await asyncio.to_thread(Path(instance.staging.name).resolve, strict=True)
+                fs_security.verify_private_path(staging, secret=True, is_dir=True)
+                assert Path(echoed.pop("cwd")) == staging
+                assert Path(echoed.pop("temp")) == staging / "_tmp"
+                assert echoed.pop("profile") is None
+                await instance.on_unload()
+                assert not process_control.process_alive(instance.proc.pid)
+                assert not await asyncio.to_thread(staging.exists)
+                await manager.reload(p.id)
+                p = manager.get(package.name)
+            assert echoed == {"ok": True, "echo": data}
             with pytest.raises(PluginError) as invalid:
                 await manager.perform(
                     p, p.instance, p.instance.rpc, "validate_config", {"invalid": True}
@@ -101,6 +154,9 @@ def test_process_lifecycle(memory_trust_home, monkeypatch):
             with pytest.raises(PluginError):
                 await invoke("large")
             for name in ("crash", "spin"):
+                if name == "spin":
+                    # Keep the spin test fast without racing interpreter startup in CI.
+                    p.manifest["runtime"]["timeout_sec"] = 1
                 proc = p.instance.proc
                 started = time.monotonic()
                 task = asyncio.create_task(invoke(name))
@@ -127,7 +183,17 @@ def test_process_lifecycle(memory_trust_home, monkeypatch):
 
 @pytest.mark.usefixtures("require_bwrap")
 def test_process_runtime_provider(memory_trust_home):
-    from backend.plugins.sdk import RuntimeTurn
+    _process_runtime_provider(memory_trust_home)
+
+
+@windows
+@pytest.mark.usefixtures("native_mode")
+def test_windows_process_runtime_provider(memory_trust_home):
+    _process_runtime_provider(memory_trust_home)
+
+
+def _process_runtime_provider(memory_trust_home):
+    from backend.plugins.sdk import PluginHttpResponse, RuntimeTurn
     from backend.runtime.provider_registry import registry
 
     root = memory_trust_home
@@ -226,6 +292,13 @@ class Plugin(sdk.PluginBase):
                 ):
                     await next_packet
                 assert not p.broken and not p.instance.closed
+            async def http(method, url, **kwargs):
+                assert (method, url) == ("GET", "https://example.org")
+                return PluginHttpResponse(200, {}, b"ok", url)
+
+            p.instance.ctx.http.request = http
+            stream = remote.stream(RuntimeTurn([], model="http"), asyncio.Event())
+            assert [event.kind async for event in stream] == ["delta", "done"]
             stream = registry.get_adapter("test-process").stream(turn)
             assert [(event.kind, event.value) async for event in stream] == [
                 ("delta", "fixture"),
@@ -293,12 +366,9 @@ def test_narrowing_is_not_escalation():
 
 
 def test_initialization_error_cleans_sdk_snapshot(tmp_path, monkeypatch):
-    from pathlib import Path
-    from types import SimpleNamespace
-
     from backend.plugins import process_runner
 
-    package = SimpleNamespace(files={}, manifest={}, actions=lambda: {})
+    package = SimpleNamespace(files={}, manifest={}, actions=lambda: {}, approved=True)
     plugin = process_runner.ProcessPlugin(None, package, lambda _: None)
     root = Path(plugin.staging.name)
 
@@ -310,3 +380,47 @@ def test_initialization_error_cleans_sdk_snapshot(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="unavailable"):
         asyncio.run(plugin.on_load())
     assert not root.exists() and plugin.closed
+
+
+@pytest.mark.parametrize(("trusted", "escalation", "required", "image", "error"), [
+    (False, False, "0", None, PermissionError),
+    (True, True, "0", None, PermissionError),
+    (True, False, "1", None, PermissionError),
+    (True, False, "0", "example", RuntimeError),
+    (True, False, "0", "", RuntimeError),
+])
+def test_windows_launch_never_downgrades(tmp_path, monkeypatch, trusted, escalation, required, image, error):
+    from backend.plugins import process_runner
+
+    monkeypatch.setattr(process_runner, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(process_runner.shutil, "which", lambda _: None)
+    monkeypatch.setenv("NEKO_PLUGIN_SANDBOX_REQUIRED", required)
+    if image is not None:
+        monkeypatch.setenv("NEKO_PLUGIN_SANDBOX_IMAGE", image)
+    else:
+        monkeypatch.delenv("NEKO_PLUGIN_SANDBOX_IMAGE", raising=False)
+    package = SimpleNamespace(files={}, manifest={}, actions=lambda: {}, approved=trusted, escalation=escalation)
+    with pytest.raises(error):
+        process_runner._command(tmp_path, "unused", package)
+    plugin = process_runner.ProcessPlugin(None, package, lambda _: None)
+    with pytest.raises(error):
+        asyncio.run(plugin.on_load())
+    assert plugin.proc is None and not os.path.exists(plugin.staging.name)
+
+
+def test_native_plugin_uses_base_python_only_for_trusted_packages(tmp_path, monkeypatch):
+    from backend.plugins import process_runner
+
+    base = tmp_path / "python.exe"
+    base.touch()
+    monkeypatch.setattr(process_runner, "sys", SimpleNamespace(platform="win32", _base_executable=str(base)))
+    monkeypatch.delenv("NEKO_PLUGIN_SANDBOX_IMAGE", raising=False)
+    monkeypatch.delenv("NEKO_PLUGIN_SANDBOX_REQUIRED", raising=False)
+    official = SimpleNamespace(official=True, escalation=False)
+    assert process_runner._command(tmp_path, "unused", official) == (
+        [str(base), "-ISB", str(tmp_path / "worker.py")], None,
+    )
+    monkeypatch.setenv("NEKO_PLUGIN_SANDBOX_IMAGE", "-invalid/repo")
+    monkeypatch.setattr(process_runner.shutil, "which", lambda _: "docker.exe")
+    with pytest.raises(RuntimeError, match="image reference"):
+        process_runner._command(tmp_path, "unused", official)

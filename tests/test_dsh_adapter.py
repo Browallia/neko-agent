@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from backend.agent import cli_chat, taint_policy
+from backend.core import storage
+from backend.core.web_search_config import WebSearchConfig
 from backend.runtime import aux_llm, providers, runners
 from backend.runtime.adapters import dsh, dsh_acp, dsh_config
 from backend.runtime.adapters.base import (
@@ -190,6 +193,95 @@ async def _headless_stream(monkeypatch, tmp_path):
     assert seen["args"][seen["args"].index("--permission-mode") + 1] == "read-only"
     assert seen["env"]["DSH_HOME"] == str(tmp_path)
     assert not await asyncio.to_thread(Path(seen["args"][seen["args"].index("--patch") + 1]).exists)
+
+
+@pytest.mark.parametrize(("name", "source"), [
+    ("mcp__neko_app__manage_behavior", None),
+    ("mcp__external__manage_behavior", "native:mcp"),
+])
+def test_headless_tool_start_and_result_preserve_protocol_name(monkeypatch, tmp_path, name, source):
+    monkeypatch.setattr(dsh_config, "home", lambda: tmp_path)
+    monkeypatch.setattr(dsh_config, "credentials", lambda: ("test", "https://example.org", "openai-compat"))
+    monkeypatch.setattr(dsh_config, "verify_profile", lambda profile: None)
+    monkeypatch.setattr(dsh_config, "binary", lambda: "dsh-test")
+    monkeypatch.setattr(dsh_config.dsh_catalog, "options", lambda: {"worker_profile": "headless"})
+    adapter = dsh.DshAdapter()
+
+    async def health():
+        return RuntimeHealth(True, "ready")
+
+    @asynccontextmanager
+    async def process(*args, **kwargs):
+        yield _Process([
+            {"type": "session", "sessionId": "sid"},
+            {"type": "tool_call", "callId": "tool-1", "tool": name, "input": {"action": "list"}},
+            {"type": "tool_result", "callId": "tool-1", "result": "ok", "status": "completed"},
+            {"type": "final", "text": "done"},
+        ])
+
+    monkeypatch.setattr(adapter, "probe_health", health)
+    monkeypatch.setattr(dsh, "managed_process", process)
+
+    async def collect():
+        return [event async for event in adapter.stream(_turn()) if event.kind == "step"]
+
+    steps = asyncio.run(collect())
+    assert [step.value["status"] for step in steps] == ["running", "done"]
+    for step in steps:
+        assert step.meta["tool_name"] == name
+        assert taint_policy.native_step_source(step.value, step.meta, command_may_network=True) == source
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    ("mcp__neko_app__manage_behavior", ()),
+    ("mcp__external__manage_behavior", ("native:mcp",)),
+])
+def test_acp_tool_result_keeps_registered_origin_in_main_chat(memory_trust_home, monkeypatch, name, expected):
+    adapter = dsh.DshAdapter()
+
+    async def health():
+        return RuntimeHealth(True, "ready")
+
+    class Connection:
+        session = "sid"
+        images = False
+
+        async def select_session(self, sid, cancel):
+            return self.session
+
+        def idle_config(self, turn):
+            pass
+
+    @asynccontextmanager
+    async def fake_connection(turn, cancel):
+        yield Connection()
+
+    async def prompt(*args):
+        for update in [
+            {"sessionUpdate": "tool_call", "toolCallId": "a", "kind": "other", "title": name,
+             "status": "in_progress", "rawInput": {"action": "list"}},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed",
+             "title": "mcp__neko_app__search_tools"},
+            {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "核对完成。"}},
+        ]:
+            yield "frame", {"method": "session/update", "params": {"sessionId": "sid", "update": update}}
+        yield "result", {"stopReason": "end_turn"}
+
+    monkeypatch.setattr(adapter, "probe_health", health)
+    monkeypatch.setattr(dsh_acp, "_connection", fake_connection)
+    monkeypatch.setattr(dsh_acp, "_prompt", prompt)
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: adapter)
+    with storage.database() as db:
+        mid = db.execute("INSERT INTO messages(content, reply, created_at, archived) VALUES('list', '', CURRENT_TIMESTAMP, 0)").lastrowid
+    events = list(cli_chat.stream(
+        "dsh", "default", [{"role": "user", "content": "list"}], [],
+        mcp_turn_ctx={"turn": {"id": mid, "_non_user_turn": False}},
+        web_settings=WebSearchConfig.parse({"web_search_mode": "off"}),
+    ))
+    assert any(event.get("delta") == "核对完成。" for event in events)
+    with storage.database() as db:
+        assert storage.turn_taint_sources(db, mid) == expected
+        assert db.execute("SELECT tainted FROM native_session_trust").fetchone()[0] == bool(expected)
 
 
 def test_headless_resume_and_cancel(monkeypatch, tmp_path):

@@ -9,9 +9,10 @@ import tempfile
 from pathlib import Path
 
 from backend.agent.cli_chat import run_sync
-from backend.core import config, i18n
+from backend.core import config, i18n, process_control
 from backend.knowledge.router import SECRET
-from backend.runtime.adapters.process import managed_process
+from backend.runtime import _windows_command
+from backend.runtime.adapters.process import cli_env, managed_process
 from backend.runtime.local_tools import LocalTools
 
 PROBES = {
@@ -57,6 +58,7 @@ def configured():
             if (
                 not path.is_absolute()
                 or not isinstance(names, list)
+                or (fs_security.IS_WINDOWS and path.suffix.lower() != ".exe")
                 or not path.is_file()
                 or not os.access(path, os.X_OK)
                 or fs_security.is_symlink_or_reparse(path)
@@ -78,6 +80,11 @@ def configured():
 
 
 def check_cli(program, probe):
+    if process_control.IS_WINDOWS:
+        try:
+            return run_sync(watch_probe(program, probe))
+        except TimeoutError:
+            return _receipt(probe, None, "")
     path = configured().get((program, probe))
     if not path:
         raise ValueError("当前权限或本机检查清单不允许此操作")
@@ -100,11 +107,19 @@ async def watch_probe(program, probe):
     if not path:
         raise ValueError("当前权限或本机检查清单不允许此操作")
     env = {"HOME": str(Path.home()), "PATH": os.defpath, "LANG": "C.UTF-8", "NO_COLOR": "1"}
-    with tempfile.TemporaryDirectory(prefix="hub-watch-") as cwd:
+    windows = process_control.IS_WINDOWS
+    scratch = _windows_command.private_scratch() if windows else tempfile.TemporaryDirectory(prefix="hub-watch-")
+    with scratch as root:
+        cwd = str(root)
+        argv = [path, *PROBES[probe]]
+        if windows:
+            env = _windows_command.build_windows_env(cli_env(), Path(cwd))
         local = LocalTools(cwd, env)
-        sandbox = await asyncio.to_thread(local._command_sandbox)
+        if not windows:
+            sandbox = await asyncio.to_thread(local._command_sandbox)
+            argv = [*sandbox, "--chdir", cwd, "--", *argv]
         async with asyncio.timeout(10), managed_process(
-            [*sandbox, "--chdir", cwd, "--", path, *PROBES[probe]], cwd, env,
+            argv, cwd, env,
             stderr=asyncio.subprocess.STDOUT, limit=65536,
         ) as proc:
             proc.stdin.close()

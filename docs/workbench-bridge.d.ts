@@ -22,8 +22,8 @@ export type ToastTone = "neutral" | "ok" | "warn" | "danger" | "info";
 type Unsubscribe = () => void;
 type Subscribe<T> = (listener: (value: T) => void) => Unsubscribe;
 export type PluginRequest = Pick<RequestInit, "method" | "signal"> & {
-  /** Trusted ESM only. Send during the native submit, click or Enter event. */
   userInput?: { event: Event; editor: HTMLTextAreaElement | HTMLInputElement };
+  userAction?: Event;
   headers?: HeadersInit;
   body?: string | Blob | ArrayBuffer | ArrayBufferView | null;
 };

@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from datetime import date
 from pathlib import Path
 
+from backend.agent import taint_policy
 from backend.core import (
     delivery_gate,
     event_review,
@@ -20,7 +21,6 @@ from backend.core import (
     fs_security,
     i18n,
     media,
-    owned_storage,
     retrieval,
     telemetry,
     watch_delivery_schema,
@@ -1014,7 +1014,6 @@ def init():
           UPDATE action_tokens SET state='revoked',nonce=NULL WHERE token_id=NEW.id AND state!='used';
         END;
         CREATE INDEX IF NOT EXISTS approvals_status_idx ON approvals(status, created_at DESC);
-        CREATE INDEX IF NOT EXISTS approvals_session_idx ON approvals(session_key,status);
         CREATE INDEX IF NOT EXISTS approvals_subtask_idx ON approvals(subtask_id, status);
         CREATE INDEX IF NOT EXISTS approvals_message_idx ON approvals(message_id, status);
         CREATE TABLE IF NOT EXISTS safety_audit_log(
@@ -1059,7 +1058,21 @@ def init():
         _migrate_subtasks(db)
         db.executescript("""
             BEGIN IMMEDIATE;
-        """ + owned_storage.SCHEMA + """
+            CREATE TABLE IF NOT EXISTS owned_calls(
+                owner TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                response TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(owner,request_id)
+            );
+            CREATE TABLE IF NOT EXISTS owned_outbox(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE,
+                task_ids TEXT NOT NULL CHECK(json_valid(task_ids)),
+                instruction TEXT, trigger_mode TEXT, status TEXT NOT NULL DEFAULT 'pending',
+                payload TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS owned_by_owner ON owned_outbox(owner,status,id);
+            CREATE INDEX IF NOT EXISTS owned_due ON owned_outbox(next_at,id)
+                WHERE status IN ('ready','queued','running');
             CREATE TABLE IF NOT EXISTS subtask_workspaces (
                 subtask_id INTEGER PRIMARY KEY REFERENCES subtasks(id) ON DELETE CASCADE,
                 repo TEXT NOT NULL,
@@ -1426,7 +1439,15 @@ def init():
         if "builtin_digest" not in {r[1] for r in db.execute("PRAGMA table_info(plugins)")}:
             db.execute("ALTER TABLE plugins ADD COLUMN builtin_digest TEXT NOT NULL DEFAULT ''")
         wiki.export(db)
-        owned_storage.migrate(db)
+        # Early v4 previews had no timestamp. Keep request keys even after
+        # discarding old responses, so retries cannot repeat a side effect.
+        if "created_at" not in {r[1] for r in db.execute("PRAGMA table_info(owned_calls)")}:
+            db.execute("ALTER TABLE owned_calls ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+        db.execute("UPDATE owned_calls SET created_at=strftime('%s','now') WHERE created_at=0")
+        db.execute("UPDATE owned_calls SET response='' WHERE response!='' AND created_at<strftime('%s','now','-30 days')")
+        db.execute("""DELETE FROM owned_outbox
+                    WHERE status IN ('done','failed','archived','expired','absorbed','cancelled')
+                      AND julianday(updated_at)<julianday('now','-30 days')""")
         if "details_pruned_attempt" not in sub_cols:
             db.execute("ALTER TABLE subtasks ADD COLUMN details_pruned_attempt INTEGER")
         if db.execute("INSERT OR IGNORE INTO settings VALUES ('internal:dreaming:weekly-seeded','1')").rowcount:
@@ -1823,6 +1844,7 @@ def hydrate_turns(db, rows):
     briefing_wikis = []
     briefing_proposals = []
     briefing_digests = []
+    briefing_conflicts = []
     for turn in turns:
         if raw_event := turn.get("delivery_event"):
             try:
@@ -1898,6 +1920,8 @@ def hydrate_turns(db, rows):
                         else:
                             section.pop("curation", None)
                         briefing_wikis.append(section)
+                    case "memory_conflicts":
+                        briefing_conflicts.append(section)
                     case "proposals":
                         if type(section.get("count")) is not int:
                             continue
@@ -1936,9 +1960,14 @@ def hydrate_turns(db, rows):
         from backend.knowledge import loose_ends
 
         loose_ends.hydrate(db, briefing_loose_ends)
+    if briefing_conflicts:
+        from backend.knowledge import memory_conflicts
+
+        memory_conflicts.reconcile_briefing_conflicts(briefing_conflicts, lang=i18n.ui_locale(db))
+    if briefing_loose_ends or briefing_conflicts:
         for turn in turns:
             if briefing := turn.get("morning_briefing"):
-                briefing["sections"] = [s for s in briefing["sections"] if s["kind"] != "loose_ends" or s["items"]]
+                briefing["sections"] = [s for s in briefing["sections"] if s["kind"] not in ("loose_ends", "memory_conflicts") or s["items"]]
     if briefing_todos:
         from backend.core import todos as _todos
 
@@ -2317,6 +2346,12 @@ def context_messages(
     # Native bootstrap budgets whole turns instead of pre-slicing each message.
     turn_limit = max_turn_chars if cold_background is None else None
     full_callbacks = {row["id"] for row in recent[:4] if row["callback_subtask_id"]}
+    if ref_inputs is not None:
+        callback_ids = {row["callback_subtask_id"] for row in recent if row["callback_subtask_id"]}
+        ref_inputs["external_callbacks"] = any(
+            taint_policy.subtask_result_is_external(db, {"subtask_id": tid}, missing_is_external=True)
+            for tid in callback_ids
+        )
     for row in reversed(recent):
         raw_content = (row["content"] or "").strip()
         raw_reply = (row["reply"] or "").strip()
@@ -2588,10 +2623,6 @@ def iter_trusted_user_utterances(db, *, message_id=None, after_id=None):
     yield from db.execute(f"SELECT id,content,created_at FROM messages WHERE {where} ORDER BY id", params)
 
 
-_USER_ANCHORED = "preference:user_anchored"
-_PRIOR_SESSION_TAINT = "session:prior_taint"
-
-
 def bind_native_session_turn(provider, session_id, message_id, *, resuming):
     """Make session taint sticky and publish it before a resumed CLI can call MCP."""
     if not session_id or type(message_id) is not int or message_id <= 0:
@@ -2600,15 +2631,14 @@ def bind_native_session_turn(provider, session_id, message_id, *, resuming):
         db.execute("BEGIN IMMEDIATE")
         # New sessions start clean unless this turn already consumed external data;
         # a pre-upgrade session of unknown provenance is not assumed clean.
-        direct = db.execute("""SELECT 1 FROM turn_taint WHERE message_id=? AND source NOT IN (?,?)
-            LIMIT 1""", (message_id, _USER_ANCHORED, _PRIOR_SESSION_TAINT)).fetchone()
+        direct = any(taint_policy.is_sticky_source(source) for source in turn_taint_sources(db, message_id))
         row = db.execute("""INSERT INTO native_session_trust(provider,session_id,message_id,tainted)
             SELECT ?,?,id,? FROM messages WHERE id=?
             ON CONFLICT(provider,session_id) DO UPDATE SET message_id=excluded.message_id,
                 tainted=native_session_trust.tainted OR ?
             RETURNING tainted""", (provider, session_id, resuming or bool(direct), message_id, bool(direct))).fetchone()
         if resuming and row and row[0]:
-            mark_turn_tainted(message_id, _PRIOR_SESSION_TAINT, db=db)
+            mark_turn_tainted(message_id, taint_policy.PRIOR_SESSION, db=db)
 
 
 def mark_turn_tainted(message_id, source, *, db=None):
@@ -2620,7 +2650,7 @@ def mark_turn_tainted(message_id, source, *, db=None):
     db.execute("DELETE FROM turn_taint WHERE created_at < datetime('now','-7 days')")
     db.execute("""INSERT INTO turn_taint(message_id,source) SELECT id,? FROM messages WHERE id=?
         ON CONFLICT(message_id,source) DO UPDATE SET created_at=CURRENT_TIMESTAMP""", (source[:100], message_id))
-    if source not in (_USER_ANCHORED, _PRIOR_SESSION_TAINT):
+    if taint_policy.is_sticky_source(source):
         # Web/app MCP and bridge tools can record taint after the session event,
         # even if the CLI turn is cancelled and never saves its session metadata.
         db.execute("UPDATE native_session_trust SET tainted=1 WHERE message_id=? AND tainted=0", (message_id,))
@@ -2632,8 +2662,8 @@ def turn_taint_sources(db, *message_ids):
         return ()
     return tuple(r[0] for r in db.execute(
         f"SELECT DISTINCT source FROM turn_taint WHERE message_id IN ({','.join('?' for _ in ids)}) "
-        "AND created_at >= datetime('now','-7 days') AND source != ? ORDER BY source", (*ids, _USER_ANCHORED)
-    ))
+        "AND created_at >= datetime('now','-7 days') ORDER BY source", ids
+    ) if taint_policy.blocks_preference(r[0]))
 
 
 def reminders_muted():

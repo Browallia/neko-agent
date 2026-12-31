@@ -25,7 +25,11 @@ if IS_WINDOWS:
     _THREAD_SUSPEND_RESUME = 0x0002
     _THREAD_QUERY_LIMITED_INFORMATION = 0x0800
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x00000400
+    _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
+    _JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
     _JobObjectBasicProcessIdList = 3
+    _JobObjectBasicUIRestrictions = 4
     _JobObjectExtendedLimitInformation = 9
     _TH32CS_SNAPPROCESS = 0x00000002
     _TH32CS_SNAPTHREAD = 0x00000004
@@ -230,20 +234,33 @@ def windows_rss_kib(pids: set[int]) -> int:
 class ProcessJob:
     """Windows Job Object binding a child process tree for atomic termination; no-op on POSIX."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, memory_limit_bytes: int | None = None,
+        active_process_limit: int | None = None, ui_restricted: bool = False,
+    ) -> None:
         self._handle: int | None = None
         self._assigned_pids: set[int] = set()
         if IS_WINDOWS:
             handle = _kernel32.CreateJobObjectW(None, None)
             if handle:
                 info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-                info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                if _kernel32.SetInformationJobObject(
-                    handle,
-                    _JobObjectExtendedLimitInformation,
-                    ctypes.byref(info),
-                    ctypes.sizeof(info),
-                ):
+                basic = info.BasicLimitInformation
+                basic.LimitFlags = (_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                                    | _JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION)
+                if memory_limit_bytes is not None:
+                    basic.LimitFlags |= _JOB_OBJECT_LIMIT_JOB_MEMORY
+                    info.JobMemoryLimit = memory_limit_bytes
+                if active_process_limit is not None:
+                    basic.LimitFlags |= _JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                    basic.ActiveProcessLimit = active_process_limit
+                limits_set = _kernel32.SetInformationJobObject(
+                    handle, _JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info),
+                )
+                # Handles, clipboard (read/write), system parameters, atoms, desktop and exit.
+                ui = wintypes.DWORD(0xFF & ~0x10)  # Do not impose DISPLAYSETTINGS.
+                if limits_set and (not ui_restricted or _kernel32.SetInformationJobObject(
+                    handle, _JobObjectBasicUIRestrictions, ctypes.byref(ui), ctypes.sizeof(ui),
+                )):
                     self._handle = handle
                 else:
                     _kernel32.CloseHandle(handle)

@@ -58,11 +58,11 @@ def _write_plugin(
 
 
 @pytest.fixture
-def host_root(tmp_path, monkeypatch):
+def host_root(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     return tmp_path
 
 

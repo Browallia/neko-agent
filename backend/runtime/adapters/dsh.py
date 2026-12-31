@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import time
 from contextlib import aclosing
 from dataclasses import replace
@@ -12,7 +13,7 @@ from backend.runtime.adapters.base import (
     RuntimeFailure,
     RuntimeTurn,
 )
-from backend.runtime.adapters.claude import _claude_tool_kind
+from backend.runtime.adapters.claude import _claude_tool_kind, _tool_step_meta
 from backend.runtime.adapters.process import managed_process, read_jsonl, wait_or_cancel
 from backend.runtime.step_summary import summarize_step
 
@@ -88,29 +89,33 @@ class Projection:
             {"message_id": message_id} if isinstance(message_id, str) else {},
         )
 
-    def tool(self, item_id, name="", *, status="running", detail="", output=""):
+    def tool(self, item_id, name="", *, title="", status="running", detail="", output=""):
         if not isinstance(item_id, str) or not item_id:
             return None
         previous = self.tools.pop(item_id, None)
         if previous:
-            name, started = previous
+            name, previous_title, started = previous
+            title = title or previous_title
         else:
             started = time.monotonic()
-        name = name or "DSH 工具"
+        title = title or name or "DSH 工具"
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            name = ""
         if status == "running":
-            self.tools[item_id] = (name, started)
-        kind = _claude_tool_kind(name)
+            self.tools[item_id] = (name, title, started)
+        kind = _claude_tool_kind(name) if name else "mcp"
         return RuntimeEvent(
             "step",
             summarize_step(
                 kind,
-                {"id": item_id, "title": name, "detail": detail, "output": output},
+                {"id": item_id, "title": title, "detail": detail, "output": output},
                 status=status,
                 workdir=self.workdir,
                 duration_ms=int((time.monotonic() - started) * 1000)
                 if previous
                 else None,
             ),
+            _tool_step_meta(name) if name else {},
         )
 
 
@@ -146,6 +151,7 @@ async def _frame_or_steer(proc, turn, cancel, steer):
 class DshAdapter:
     name = "dsh"
     supports_mcp = True
+    observes_native_web = True
     native_web_search = False
     probe_health = staticmethod(dsh_config.probe_health)
     supports_auxiliary_cli = True

@@ -16,6 +16,7 @@ from backend.knowledge import (
 from backend.runtime import aux_llm, subtasks
 
 
+@pytest.mark.real_storage_init
 def test_wiki_schema_migrates_existing_rows(env_home):  # noqa: F811
     db_path = env_home / "agent.sqlite3"
     with sqlite3.connect(db_path) as db:
@@ -52,7 +53,7 @@ def test_subtask_reports_merge_dedupe_and_rollback(env_home, client, monkeypatch
     seen = []
     target_id = None
 
-    def complete(messages, *, structured, timeout, max_attempts, internal=False):
+    def complete(messages, *, structured, timeout, internal=False):
         data = json.loads(messages[1]["content"])
         seen.append((timeout, data))
         if structured:
@@ -150,7 +151,7 @@ def test_turn_tool_and_echo_share_wiki_pipeline(env_home, client, monkeypatch): 
         "wiki_worthy": True, "topic_hint": "缓存架构",
     })
 
-    def complete(messages, *, structured, timeout, max_attempts, internal=False):
+    def complete(messages, *, structured, timeout, internal=False):
         payload = json.loads(messages[1]["content"])
         assert payload["existing_pages"][0]["id"] == known["id"]
         if structured:
@@ -264,8 +265,8 @@ def test_targeted_manual_distillation_preserves_concurrent_edit(env_home, monkey
     with storage.database() as db:
         page = wiki.compile_to_wiki(db, "原始正文", "work", "缓存架构")
 
-    def complete(messages, *, structured, timeout, max_attempts, internal=False):
-        assert (structured, timeout, max_attempts) == (False, 75, 1)
+    def complete(messages, *, structured, timeout, internal=False):
+        assert (structured, timeout) == (False, 75)
         with storage.database() as writer:
             writer.execute("BEGIN IMMEDIATE")
             writer.execute("UPDATE wiki_pages SET conclusions=? WHERE id=?", ("并发写入", page["id"]))
@@ -479,7 +480,7 @@ def test_subtask_wiki_inherits_persisted_context_before_using_the_model(env_home
 
     expected = "ocean" if signal == "anchor" else "energy"
 
-    def complete(messages, *, structured, timeout, max_attempts, internal=False):
+    def complete(messages, *, structured, timeout, internal=False):
         data = json.loads(messages[1]["content"])
         assert data["space"] == expected  # No separate classification request.
         return {"should_save": True} if structured else {"body": "### 原则\n\n保留基线。"}
@@ -510,7 +511,7 @@ def test_subtask_wiki_matches_report_before_defaulting(env_home, monkeypatch, de
         tid = _routing_task(db, mid, report_path="observations.md")
     calls = []
 
-    def complete(messages, *, structured, timeout, max_attempts, adapter=None, internal=False):
+    def complete(messages, *, structured, timeout, adapter=None, internal=False):
         calls.append(timeout)
         data = json.loads(messages[1]["content"])
         if "spaces" in data:
@@ -518,7 +519,7 @@ def test_subtask_wiki_matches_report_before_defaulting(env_home, monkeypatch, de
             assert "整理测量基准" in data["subtask"]["summary"]
             assert body in data["subtask"]["summary"]
             assert any(s["description"] and s["keywords"] for s in data["spaces"])
-            assert structured and max_attempts == 1
+            assert structured and internal
             return decision
         assert data["space"] == expected
         return {"should_save": True} if structured else {"body": "### 原则\n\n保留基线。"}
@@ -540,7 +541,7 @@ def test_subtask_wiki_rechecks_anchor_when_classified_during_inference(env_home,
         tid = _routing_task(db, mid)
     calls = []
 
-    def complete(messages, *, structured, timeout, max_attempts, adapter=None, internal=False):
+    def complete(messages, *, structured, timeout, adapter=None, internal=False):
         data = json.loads(messages[1]["content"])
         calls.append((timeout, data.get("space")))
         if timeout == classified_during and len(calls) == (1 if timeout == 15 else 3):
@@ -568,7 +569,7 @@ def test_subtask_wiki_aligns_cross_space_and_dedupes_after_anchor_is_classified(
         tid = _routing_task(db, mid, title="更新验潮方法", answer="复核水位基准")
     calls = []
 
-    def complete(messages, *, structured, timeout, max_attempts, adapter=None, internal=False):
+    def complete(messages, *, structured, timeout, adapter=None, internal=False):
         data = json.loads(messages[1]["content"])
         calls.append(timeout)
         if timeout == 15:
@@ -604,7 +605,7 @@ def test_subtask_wiki_does_not_override_assigned_space_with_cross_space_candidat
         mid = _routing_turn(db, "energy")
         tid = _routing_task(db, mid, title="更新验潮方法", answer="复核水位基准")
 
-    def complete(messages, *, structured, timeout, max_attempts, internal=False):
+    def complete(messages, *, structured, timeout, internal=False):
         data = json.loads(messages[1]["content"])
         assert data["space"] == "energy"
         assert all(p["id"] != existing["id"] for p in data["existing_pages"])
@@ -651,7 +652,7 @@ def test_subtask_wiki_redacts_long_pem_before_sampling(env_home, monkeypatch, so
 
     seen = []
 
-    def complete(messages, *, structured, timeout, max_attempts, adapter=None, internal=False):
+    def complete(messages, *, structured, timeout, adapter=None, internal=False):
         payload = json.loads(messages[1]["content"])
         seen.append(timeout)
         assert fake_line not in messages[1]["content"]
@@ -729,7 +730,7 @@ def test_subtask_wiki_does_not_replace_cross_space_target_that_disappears(env_ho
         tid = _routing_task(db, _routing_turn(db), title="验潮基准", answer="复核验潮基准")
     calls = []
 
-    def complete(messages, *, structured, timeout, max_attempts, adapter=None, internal=False):
+    def complete(messages, *, structured, timeout, adapter=None, internal=False):
         data = json.loads(messages[1]["content"])
         calls.append(timeout)
         if timeout == 15:
@@ -763,7 +764,7 @@ def test_subtask_wiki_stops_after_one_reroute(env_home, monkeypatch):  # noqa: F
         tid = _routing_task(db, mid)
     calls = []
 
-    def complete(messages, *, structured, timeout, max_attempts, internal=False):
+    def complete(messages, *, structured, timeout, internal=False):
         space = json.loads(messages[1]["content"])["space"]
         calls.append((timeout, space))
         if structured:
@@ -852,6 +853,7 @@ def test_ack_conflict_is_guarded_idempotent_and_preserves_lock(client, lock):  #
         assert not any(x["code"] == "conflict" for x in client.get("/api/wiki/lint").json()["issues"])
 
 
+@pytest.mark.real_storage_init
 def test_guardian_rule_only_ack_and_english(client):  # noqa: F811
     from backend.knowledge.guardian import evaluate_guardian
 

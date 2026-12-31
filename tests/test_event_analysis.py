@@ -2,8 +2,8 @@
 
 import asyncio
 import json
-import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -18,11 +18,11 @@ def anyio_backend():
 
 
 @pytest.fixture
-def source(tmp_path, monkeypatch):
+def source(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     permissions = {"attention:publish", "continuation:signal"}
     gen = SimpleNamespace(current=lambda: True, permissions=permissions, loading=False)
     instance = SimpleNamespace(ctx=SimpleNamespace())
@@ -129,6 +129,36 @@ def test_main_chat_with_history_tools_and_receipts(source, monkeypatch, outcome)
             if outcome == "notify":
                 assert message["reply"] == "交付日期已确认。"
     asyncio.run(run())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["review", "research"])
+async def test_event_triage_dispatches_with_explicit_complex_kind(
+    source, monkeypatch, mode,
+):
+    from backend.runtime import subtasks
+
+    assert inbox(source).analyze("batch", revision=1, title="PR update", summary="Branch changes")
+    mid = event_analysis.claim()[0]["id"]
+    enqueue = Mock(return_value={"id": 42})
+    monkeypatch.setattr(subtasks, "enqueue_for_message", enqueue)
+    prompt = "核对 PR 分支里的 Python 代码、bug 修复和单元测试"
+    decision = event_analysis.EventTriageDecision.model_validate(
+        {"decision": "dispatch", "title": "核对变更", "prompt": prompt, "task_mode": mode},
+    )
+
+    event_analysis.apply_decision(mid, decision)
+
+    enqueue.assert_called_once_with(
+        mid,
+        None,
+        prompt,
+        title="核对变更",
+        task_kind="complex",
+        task_mode=mode,
+        _dispatch_key="triage",
+        _event_ref=None,
+    )
 
 
 @pytest.mark.parametrize("case", ["budget", "offline", "disabled", "interrupted", "revision"])
@@ -331,6 +361,11 @@ def test_event_limits_and_replay(source):
         assert box.analyze(str(i), revision=1, title="mail", summary="")
     assert event_analysis.claim()
     assert not box.analyze("12", revision=1, title="mail", summary="")
+    for _ in range(3):
+        assert event_analysis.claim()
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM turn_taint WHERE source=?", (f"plugin:{box.plugin_id}",)).fetchone()[0] == 12
+    assert not box.analyze("12", revision=1, title="mail", summary="")
 
 
 def test_durable_confirmation(source):
@@ -473,14 +508,14 @@ def test_event_worker_does_not_inherit_full_access(source, monkeypatch):
     async def progress(*args):
         pass
 
-    async def stream(adapter, turn, settings, cancel):
+    async def stream(adapter, turn, settings, cancel, **kwargs):
         captured.append((turn, settings))
         yield RuntimeEvent("delta", "reviewed")
         yield RuntimeEvent("done", None)
 
     monkeypatch.setattr(config, "CODEX_BIN", "fake")
     monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: object())
-    monkeypatch.setattr(runners, "stream_with_web", stream)
+    monkeypatch.setattr(runners.subtask_provenance, "stream_with_web", stream)
 
     async def run():
         return await runners.run_subtask(task, [], progress, asyncio.Event())
@@ -642,7 +677,7 @@ async def test_worker_prefetch_bound_reference_readonly_and_downgrade(source, mo
 
     monkeypatch.setattr(config, "CODEX_BIN", "fake")
     monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: SimpleNamespace(is_configured=lambda: True))
-    monkeypatch.setattr(runners, "stream_with_web", model)
+    monkeypatch.setattr(runners.subtask_provenance, "stream_with_web", model)
     messages = [{"role": "user", "content": "Review changes"}]
     # Keep the fixture focused on adapter input rather than live budget accounting.
     for candidate in (task, without_selection):
@@ -967,7 +1002,7 @@ async def test_trusted_worker_offers_only_public_web_tools(source, monkeypatch, 
     monkeypatch.setattr(event_analysis, 'prefetch', attachment)
     monkeypatch.setattr(config, 'CODEX_BIN', 'fake')
     monkeypatch.setattr(runners.adapters, 'get_adapter', lambda _: object())
-    monkeypatch.setattr(runners, 'stream_with_web', model)
+    monkeypatch.setattr(runners.subtask_provenance, 'stream_with_web', model)
     result = await runners.run_subtask(task, [{'role': 'user', 'content': 'Review'}], progress, asyncio.Event())
     assert result.text == 'reviewed'
 

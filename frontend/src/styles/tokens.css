@@ -49,7 +49,7 @@
   --brand-agy: #00944a;
   --brand-claude: #d97757;
   --brand-codex: #3941ff;
-  --brand-copilot: #6e40c9;
+  --brand-copilot: #5b55e6;
   --brand-deepseek: #4d6bfe;
 }
 :root[data-resolved-theme="dark"] {
@@ -57,7 +57,7 @@
   --brand-agy: #00b95c;
   --brand-claude: #d97757;
   --brand-codex: #7a9dff;
-  --brand-copilot: #a371f7;
+  --brand-copilot: #9188ff;
   --brand-deepseek: #779bff;
 }
 

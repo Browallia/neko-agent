@@ -142,6 +142,8 @@ from backend.knowledge.dreaming_report import (
 )
 from backend.knowledge.dreaming_report import report_highlights as report_highlights
 from backend.knowledge.dreaming_report import write_report as write_report
+from backend.knowledge.memory_conflicts import PAIR_LIMIT, capture_scope, report_summary
+from backend.knowledge.memory_conflicts import memory_lines as memory_lines
 from backend.knowledge.router import SECRET, SUGGESTED_SPACE_SLUG, space_keywords
 from backend.plugins.digest_bus import (
     previous_completed_week_key as previous_completed_week_key,
@@ -392,14 +394,6 @@ def learn(db, state):
     return signals
 
 
-def memory_lines(text):
-    return {
-        i: line[2:]
-        for i, line in enumerate(text.splitlines(), 1)
-        if line.startswith("- ") and line[2:].strip() and not SECRET.search(line)
-    }
-
-
 def propose_merge(state, source, draft, kind="behavior"):
     if not isinstance(draft, dict):
         return
@@ -478,13 +472,7 @@ def conflict_pairs(drafts, memory):
         a, b = sorted(ids)
         if memory[a].strip() != memory[b].strip() and [a, b] not in pairs:
             pairs.append([a, b])
-    return pairs[:3]
-
-
-def conflict_text(pairs, memory):
-    return "；".join(
-        f"第{a}行「{memory[a][:48]}」与第{b}行「{memory[b][:48]}」" for a, b in pairs
-    )
+    return pairs[:PAIR_LIMIT]
 
 
 def review_shared_memory(*, kind="behavior", incremental=False):
@@ -492,17 +480,15 @@ def review_shared_memory(*, kind="behavior", incremental=False):
     source = read()
     memory = memory_lines(source)
     if len(memory) < 2:
-        return "", []
+        return {}
     digest = wiki.digest(source)
     cache_key = "shared_memory_review" if kind == "behavior" else "profile_review"
     if incremental:
         cache_key += "_daily"
     cached = meta().get(cache_key, {})
     if cached.get("digest") == digest:
-        if incremental:
-            return "", []
         pairs = cached.get("pairs", [])
-        return conflict_text(pairs, memory), [digest, pairs] if pairs else []
+        return capture_scope(digest, pairs, memory) if pairs else {}
 
     evidence = {"memory": memory}
     prompt = [
@@ -521,28 +507,28 @@ def review_shared_memory(*, kind="behavior", incremental=False):
     ]
     options = {}
     if kind == "profile" and storage.get_settings().get("include_profile_in_cloud") != "true":
-        route = next((route for route in aux_llm.routes() if aux_llm.route_is_local(route)), None)
+        route = next((route for route in aux_llm.internal_routes() if aux_llm.route_is_local(route)), None)
         if route is None:
-            return "", []
+            return {}
         options.update(route=route, require_local=True)
-    result = aux_llm.complete(prompt, structured=True, timeout=40, **options)
+    result = aux_llm.complete(prompt, structured=True, timeout=40, internal=True, **options)
     if not isinstance(result, dict) or not result:
-        return "", []
+        return {}
     pairs = conflict_pairs(result.get("conflicts"), memory)
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         state = meta()
         if read() != source:
-            return "", []
+            return {}
         if not pairs and not incremental:
             propose_merge(state, source, result.get("merge"), kind)
         state[cache_key] = {"digest": digest, "pairs": pairs}
         save(state)
-    return conflict_text(pairs, memory), [digest, pairs] if pairs else []
+    return capture_scope(digest, pairs, memory) if pairs else {}
 
 
 def review_preferences(now, *, incremental=False):
-    texts, conflicts = [], []
+    scopes = {}
     for kind in ("behavior", "profile"):
         if incremental:
             path = storage.MEM / (kind + ".md")
@@ -553,12 +539,10 @@ def review_preferences(now, *, incremental=False):
                     (kind, (now - timedelta(days=1)).isoformat(), now.isoformat())).fetchone()
             if not confirmed and not 0 <= now.timestamp() - stamp <= 86400:
                 continue
-        text, pairs = review_shared_memory(kind=kind, incremental=incremental)
-        if text:
-            texts.append(text)
-            if kind == "behavior":
-                conflicts = pairs  # Compatibility with the original highlights reader.
-    return "；".join(texts), conflicts
+        if scope := review_shared_memory(kind=kind, incremental=incremental):
+            scopes[kind] = scope
+    with storage.database() as db:
+        return report_summary(scopes, i18n.output_language(db)), {"version": 2, "scopes": scopes} if scopes else []
 
 
 def discover_skills(briefing_day=None, *, now=None):
@@ -573,7 +557,7 @@ def reclassify_unassigned_turns(
     *, days=14, limit=60, batch_size=12, now=None, adapter=None, lane="nightly",
 ) -> list[dict]:
     """Advance the domain sweep even past abstentions; retry leftovers next sweep."""
-    if adapter is None and not aux_llm.routes():
+    if adapter is None and not aux_llm.internal_routes():
         return []
     now = now or datetime.now().astimezone()
     batch_size = max(1, min(12, batch_size))
@@ -830,7 +814,7 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         "pruned": [],
         "kept_count": 0,
     }
-    if not aux_llm.routes():
+    if not aux_llm.internal_routes():
         return result
 
     query = "SELECT * FROM wiki_pages"
@@ -899,6 +883,7 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         ],
         structured=True,
         timeout=35,
+        internal=True,
     )
     if not isinstance(plan, dict):
         return result

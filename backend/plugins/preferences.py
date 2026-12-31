@@ -65,6 +65,8 @@ def default_host_preferences(package: Package) -> dict:
         },
     }
 
+    if "runtime:owner" in package.manifest.get("permissions", ()):
+        defaults["owner_tools"] = {"enabled": False}
     if outbound_network(package):
         defaults["network"] = {"allow_env_proxy": False}
     return defaults
@@ -89,6 +91,9 @@ def host_preferences(package: Package) -> dict:
     if not isinstance(saved, dict):
         return defaults
     merged = defaults
+    if "owner_tools" in defaults:
+        tools = saved.get("owner_tools")
+        defaults["owner_tools"]["enabled"] = isinstance(tools, dict) and tools.get("enabled") is True
     if "network" in defaults:
         network = saved.get("network")
         merged["network"] = {
@@ -148,11 +153,18 @@ def view_preferences(package: Package, view_id: str) -> dict[str, bool]:
 
 def update_host_preferences(package: Package, patch: dict) -> None:
     allowed = {"briefing", "digest", "views"}
+    if "runtime:owner" in package.manifest.get("permissions", ()):
+        allowed.add("owner_tools")
     if outbound_network(package):
         allowed.add("network")
     if not isinstance(patch, dict) or not (patch.keys() <= allowed):
         raise PluginError("无效的插件展示偏好设置")
     current = host_preferences(package)
+    if "owner_tools" in patch:
+        tools = patch["owner_tools"]
+        if not isinstance(tools, dict) or set(tools) != {"enabled"} or type(tools["enabled"]) is not bool:
+            raise PluginError("请明确选择是否允许独立会话使用本机工具")
+        current["owner_tools"] = tools
     if "network" in patch:
         network = patch["network"]
         if (

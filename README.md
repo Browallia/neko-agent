@@ -101,7 +101,7 @@ To keep main-chat latency low while preserving continuity across weeks and topic
 
 Browse and install extensions in one click from **Plugin Center → Plugin Marketplace**, backed by the [official plugin repository (Browallia/neko-plugins)](https://github.com/Browallia/neko-plugins) or your own custom registry. Plugin tools are discovered on demand so they do not bloat the main chat context, secrets are isolated per plugin, and plugins declaring `events:publish` can emit domain-scoped events without colliding across namespaces. Pure static theme plugins require no backend code and include automatic safe-recovery mode. In-process Python plugins run as trusted host code—**only install and enable plugins you trust**.
 
-When an upgrade requests new privileges, the host disables the plugin and shows `permission_diff`. Review its fingerprint and permissions before re-enabling it. Compatible plugins can opt into `python_process` for sandboxed execution over JSON-RPC.
+When an upgrade requests new privileges, the host disables the plugin and shows `permission_diff`. Review its fingerprint and permissions before re-enabling it. Compatible plugins can opt into `python_process` for separate-process execution over JSON-RPC (see [platform isolation and trust requirements](docs/plugin-sdk.md)).
 
 | Official Plugin | Overview | Repository |
 | --- | --- | --- |
@@ -156,7 +156,7 @@ python -m venv .venv
 .\start.ps1
 ```
 
-Visit `http://127.0.0.1:8000`. Windows supports confined workspace file tools but does not offer `run_command` without a supported sandbox.
+Visit `http://127.0.0.1:8000`. Windows supports confined workspace file tools and native PowerShell `run_command`. Standard permissions require confirmation of the specific command. Commands start in the workspace with a private temporary profile and a Windows Job Object, but do **not** run in a filesystem sandbox. See the [deployment guide](docs/deployment-and-ops.md#原生-windows-执行边界).
 
 **Manual upgrades only** — version checks and graceful restart remain available. Stop Neko first and back up the data directory. From the Release installation root run `.\current\scripts\install.ps1 -InstallDir .`; for source, run `git pull --ff-only`, `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`, `npm --prefix frontend ci` and `npm --prefix frontend run build` in order. Restart with the same data directory or service manager after all steps succeed.
 

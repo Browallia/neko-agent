@@ -44,13 +44,9 @@ for (const engine of [chromium, webkit]) {
         });
         await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`);
         const rail = page.locator(".task-track .subtask-capsule.running");
-        const [row, dot, stop] = await Promise.all([rail, rail.locator(".subtask-pulse-dot"), rail.locator(".subtask-stop-btn")].map(bounds));
-        near(cy(row), cy(stop), "stop center");
-        if (width <= 768) {
-          near(cy(dot), cy(stop), "status center");
-          assert.ok(row.x + row.width - stop.x - stop.width >= 6, "stop has an end gutter");
-          near((await bounds(rail.locator(".subtask-title"))).x, (await bounds(rail.locator(".subtask-meta"))).x, "text column");
-        }
+        await rail.waitFor();
+        assert.equal(await rail.locator(".subtask-stop-btn").count(), 0);
+        near((await bounds(rail.locator(".subtask-title"))).x, (await bounds(rail.locator(".subtask-meta"))).x, "text column");
         for (const id of [1, 2]) {
           const footer = page.locator(`#turn${id} .callback-delivery`);
           const summary = footer.locator("summary");

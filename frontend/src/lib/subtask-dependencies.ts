@@ -16,6 +16,12 @@ export function readDependencies(task: TaskDependencies): number[] {
     .sort((a, b) => a - b);
 }
 
+export type TaskPipeline = { pipeline_key?: string | null; owner?: string };
+
+export function taskPipelineKey(task: TaskPipeline) {
+  return task.pipeline_key ? JSON.stringify([task.owner ?? "main", task.pipeline_key]) : null;
+}
+
 /** Group and order the supplied tasks, keeping external references on their rows. */
 export function groupSubtaskDependencies<T extends TaskDependencies>(tasks: readonly T[], groupKey?: (task: T) => string | null | undefined) {
   const byId = new Map(tasks.map(task => [task.id, { task, dependencies: readDependencies(task) }]));
@@ -85,7 +91,7 @@ export function groupSubtaskDependencies<T extends TaskDependencies>(tasks: read
   return groups;
 }
 
-/** Limit the dependency graph to the tasks displayed in one chat message. */
-export function groupMessageSubtasks<T extends TaskDependencies>(tasks: readonly T[]): { id: number; tasks: T[] }[] {
-  return groupSubtaskDependencies(tasks).map(({ id, rows }) => ({ id, tasks: rows.map(({ task }) => task) }));
+/** Group only the tasks mounted on this message, including cross-turn pipeline peers. */
+export function groupMessageSubtasks<T extends TaskDependencies & TaskPipeline>(tasks: readonly T[]): { id: number; tasks: T[] }[] {
+  return groupSubtaskDependencies(tasks, taskPipelineKey).map(({ id, rows }) => ({ id, tasks: rows.map(({ task }) => task) }));
 }

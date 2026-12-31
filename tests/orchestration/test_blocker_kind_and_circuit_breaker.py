@@ -545,6 +545,7 @@ def test_cb06_cb08_breaker_settles_callbacks_and_siblings_once(
     assert [data["message_id"] for kind, data in required if kind == "decision.required"] == [card_mid]
 
 
+@pytest.mark.real_storage_init
 @P1
 def test_cb09_legacy_plans_and_closeout_upgrade_and_recover_idempotently(harness):
     done = harness.dispatch()

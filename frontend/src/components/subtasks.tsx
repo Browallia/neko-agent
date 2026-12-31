@@ -2,7 +2,7 @@ import { readingSize } from "../i18n/format.ts";
 import { tr, getLocale } from "../i18n/index.ts";
 import { createPortal } from "react-dom";
 import "./execution.css";
-import { PreviousConclusion, ResumeLink, type TaskLineage } from "./task-lineage";
+import { PreviousConclusion, type TaskLineage } from "./task-lineage";
 import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
 import { effortLabel, type ProviderEfforts } from "./codex-effort";
 import type { SubscribeEvents } from "../hooks/use-events";
@@ -11,20 +11,14 @@ import { agentAuthHeaders, readAgentToken, throwIfAgentAuthFailed } from "../lib
 import { boardStatusLabels } from "../lib/subtask-board";
 import { groupMessageSubtasks } from "../lib/subtask-dependencies.ts";
 import {
-  buildCardStatsText,
   buildDrawerMessagePayload,
   buildReportEndpoint,
   safeSnapshot,
   createOptimisticMessage,
-  formatCacheHitRate,
   formatElapsedMs,
   formatModelFallback,
-  formatStepDuration,
-  formatTokensCompact,
-  isStepDefaultExpanded,
   mergeExecutionSteps,
   mergeThreadMessages,
-  stepKindMeta,
   statusLabels,
   workspaceSummary,
   type SubtaskMessage,
@@ -36,7 +30,6 @@ import {
 import { Fragment, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  ArrowRight,
   ArrowUpRight,
   Check,
   CheckCircle2,
@@ -47,16 +40,16 @@ import {
   Download,
   FileText,
   Pause,
-  Play,
   RotateCcw,
   ArrowUp,
   Workflow,
   Slash,
   Square,
 } from "lucide-react";
-import { ModelBrand } from "./model-brand";
+import { currentActivity, ExecutionProgress, type Milestone, type TraceGroup } from "./subtask-progress";
 import { formatModelDisplay, type CodexChannels } from "../lib/model-meta";
 import { Markdown } from "./markdown";
+import { CollapsibleContent } from "./collapsible-content";
 import { ApprovalCard } from "./approval-card";
 import type { ApprovalDecisionScope, ApprovalItem } from "../lib/approval-types";
 
@@ -84,27 +77,6 @@ export function formatRunnerName(provider: string, model?: string | null): strin
     return base;
   }
   return `${base} · ${fmt.channel ? fmt.channel + " · " : ""}${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`;
-}
-
-export function humanizeProgress(progress?: string | null): string {
-  const raw = (progress || "").trim();
-  if (!raw) return tr("执行分析中…");
-  if (/执行步骤\s*[:：]\s*tool|step_update|tool_call|tool_use/i.test(raw)) {
-    return tr("调用工具…");
-  }
-  if (/执行步骤\s*[:：]\s*(thinking|thought|reasoning)/i.test(raw)) {
-    return tr("深度推理中…");
-  }
-  if (/正在启动\s*(agy|codex)\s*cli/i.test(raw)) {
-    return tr("准备执行环境…");
-  }
-  if (/(agy|codex)\s*会话已(就绪|启动)/i.test(raw)) {
-    return tr("检索上下文…");
-  }
-  if (/^(正在生成回复|codex 输出)[:：]/i.test(raw)) {
-    return tr("生成分析结果…");
-  }
-  return raw;
 }
 
 export type Subtask = TaskLineage & {
@@ -144,6 +116,7 @@ export type Subtask = TaskLineage & {
   workdir?: string | null;
   workspace?: SubtaskWorkspace;
   progress?: string | null;
+  latest_milestone?: string | null;
   runner_meta?: string | null;
   result_message_id?: number | null;
   step_count?: number;
@@ -163,7 +136,7 @@ type Report = {
   chars: number;
 };
 
-export function ReportChip({ id, filename, chars, json, endpoint, fallbackTitle, compact, footer }: {
+export function ReportChip({ id, filename, chars, json, endpoint, fallbackTitle, compact }: {
   id: number;
   filename?: string | null;
   chars?: number | null;
@@ -171,21 +144,16 @@ export function ReportChip({ id, filename, chars, json, endpoint, fallbackTitle,
   endpoint?: string;
   fallbackTitle?: string;
   compact?: boolean;
-  footer?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   if (!filename) return null;
   const reportEndpoint = buildReportEndpoint(id, filename, endpoint);
-  const size = chars == null ? "" : readingSize(chars, !!footer);
-  const charsPerMinute = 3000;
-  const minutes = footer && chars != null && chars > 0 ? Math.max(1, Math.round(chars / charsPerMinute)) : null;
-  const className = footer ? "subtask-report-footer" : compact ? "board-report-action" : "subtask-report-chip";
+  const size = chars == null ? "" : readingSize(chars, false);
   return <>
-    <button type="button" className={className} aria-haspopup="dialog" title={filename} onClick={() => setOpen(true)}>
-      <FileText aria-hidden="true" />
-      <span>{tr("阅读完整报告")}</span>
-      {!compact && size && <small>· {size}{minutes && tr(" · {0} 分钟阅读", minutes)}</small>}
-      {footer && <ArrowRight className="subtask-report-arrow" aria-hidden="true" />}
+    <button type="button" className={compact ? "task-row-action" : "subtask-report-chip"} aria-haspopup="dialog" title={compact ? undefined : filename} onClick={() => setOpen(true)}>
+      {!compact && <FileText aria-hidden="true" />}
+      <span>{tr(compact ? "查看报告" : "阅读完整报告")}</span>
+      {!compact && size && <small>· {size}</small>}
     </button>
     {open && createPortal(
       <ReportViewer endpoint={reportEndpoint} fallbackTitle={fallbackTitle} json={json} close={() => setOpen(false)} />,
@@ -524,10 +492,7 @@ function useLiveElapsed(startedAt?: string | null, active = false): number | nul
   return Math.max(0, nowMs - startMs);
 }
 
-function formatDuration(task: Subtask, liveMs: number | null): string | null {
-  if (task.status === "running" && liveMs !== null) {
-    return formatElapsedMs(liveMs);
-  }
+function formatDuration(task: Subtask): string | null {
   let ms = 0;
   if (task.runner_meta) {
     try {
@@ -546,51 +511,54 @@ function formatDuration(task: Subtask, liveMs: number | null): string | null {
   return formatElapsedMs(ms);
 }
 
-// Layout-only: the caller supplies the group and the children in display order.
-export function TaskTrack({ tasks, children, label = tr("子任务") }: { tasks: Subtask[]; children: ReactNode; label?: string }) {
-  const [expanded, setExpanded] = useState(true);
-  const id = useId();
-  const grouped = tasks.length > 1;
-  const completed = tasks.filter(task => task.status === "done" && !deliveryWarning(task)).length;
-  const attention = tasks.find(task => task.status === "waiting_approval")
-    ?? tasks.find(task => task.status === "failed");
-  return (
-    <div className={grouped ? "task-track" : undefined}>
-      {grouped && <button type="button" className="track-heading" aria-controls={id} aria-expanded={expanded}
-        onClick={() => setExpanded(!expanded)}>
-        <Workflow aria-hidden="true" /><strong>{label}</strong>
-        <span>{completed} / {tasks.length} {tr("已完成")}</span>
-        <span className="track-meter" aria-hidden="true">
-          <i style={{ transform: `scaleX(${completed / tasks.length})` }} />
-        </span>
-        {attention && <span className="track-alert">{statusLabels[attention.status]}</span>}
-        <span className="spacer" />{expanded ? tr("收起") : tr("展开")}<ChevronDown aria-hidden="true" />
-      </button>}
-      <div className={grouped ? "tide-fold" : undefined} inert={grouped && !expanded} id={id}><div>{children}</div></div>
-    </div>
-  );
+function chatReport(task: Subtask) {
+  return task.delivery_report_path === undefined ? task.report_path : task.delivery_report_path;
 }
 
-export function ChatSubtaskCards({ tasks, renderTask }: {
+function TaskTrack({ tasks, children, json }: { tasks: Subtask[]; children: ReactNode; json: (path: string) => Promise<Execution> }) {
+  const completed = tasks.filter(task => task.status === "done" && !deliveryWarning(task)).length;
+  const allDone = completed === tasks.length;
+  const [expanded, setExpanded] = useState<boolean>();
+  const open = expanded ?? !allDone;
+  const id = useId();
+  const runningIndex = tasks.findIndex(task => task.status === "running");
+  const current = runningIndex >= 0 ? tasks[runningIndex] : tasks.find(task => task.status === "waiting_approval")
+    ?? tasks.find(task => task.status === "paused_budget" || task.status === "failed" || deliveryWarning(task));
+  const reportTask = allDone ? tasks.slice().reverse().find(task => chatReport(task)) : undefined;
+  return <div className="task-track">
+    <div className="track-header">
+      <button type="button" className="track-heading" aria-controls={id} aria-expanded={open} onClick={() => setExpanded(!open)}>
+        <Workflow aria-hidden="true" />
+        <span className="track-text">
+          <strong>{safeSnapshot(tasks[0].title)}</strong>
+          <span className="track-meta">
+            {current && <span>{current.status === "running" ? tr("进行中") : deliveryWarning(current) ?? statusLabels[current.status]}</span>}
+            {runningIndex >= 0 && <span>{tr("第{0}步", runningIndex + 1)}</span>}
+            <span>{allDone ? tr("全部完成") : tr("{0}/{1} 已完成", completed, tasks.length)}</span>
+          </span>
+        </span>
+        <ChevronDown aria-hidden="true" />
+      </button>
+      {!open && reportTask && <ReportChip id={reportTask.id} filename={chatReport(reportTask)} json={json} compact />}
+    </div>
+    <div className="task-rail" hidden={!open} id={id}>{children}</div>
+  </div>;
+}
+
+export function ChatSubtaskCards({ tasks, renderTask, json }: {
   tasks: readonly Subtask[];
   renderTask: (task: Subtask) => ReactNode;
+  json: (path: string) => Promise<Execution>;
 }) {
   if (!tasks.length) return null;
-  return (
-    <div className="chat-subtask-stack">
-      {groupMessageSubtasks(tasks).map(group => group.tasks.length === 1
-        ? <Fragment key={group.id}>{renderTask(group.tasks[0])}</Fragment>
-        : <TaskTrack key={group.id} tasks={group.tasks} label={tr("依赖链")}>
-            {group.tasks.map(task => renderTask(task))}
-          </TaskTrack>)}
-    </div>
-  );
+  return <div className="chat-subtask-stack">
+    {groupMessageSubtasks(tasks).map(group => group.tasks.length === 1
+      ? <Fragment key={group.id}>{renderTask(group.tasks[0])}</Fragment>
+      : <TaskTrack key={group.id} tasks={group.tasks} json={json}>{group.tasks.map(task => renderTask(task))}</TaskTrack>)}
+  </div>;
 }
 
-export type BoardRow = {
-  relationship?: string;
-  matched?: boolean;
-};
+export type BoardRow = { matched?: boolean };
 
 function WorkspacePath({ label, path }: { label: string; path: string }) {
   const [copyState, setCopyState] = useState<"copied" | "failed">();
@@ -620,8 +588,8 @@ function WorkspacePath({ label, path }: { label: string; path: string }) {
   </>;
 }
 
-function TaskWorkspace({ workspace, defaultOpen = false }: { workspace: SubtaskWorkspace; defaultOpen?: boolean }) {
-  const [open, setOpen] = useState(defaultOpen);
+function TaskWorkspace({ workspace }: { workspace: SubtaskWorkspace }) {
+  const [open, setOpen] = useState(false);
   const { path, repo, branch, base_ref, base_sha, head_sha, dirty, changed_files } = workspace;
   return <details className="subtask-workspace" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>
@@ -680,96 +648,42 @@ export function TaskCard({
   const [expanded, setExpanded] = useState(false);
 
   const { status } = task;
-  const isActive = pending(task);
-  const liveMs = useLiveElapsed(task.started_at, status === "running" || status === "waiting_approval");
-  const duration = formatDuration(task, liveMs);
-  const runnerName = formatRunnerName(task.target_provider, task.target_model);
-  const statsText = buildCardStatsText(task);
-  const runnerLabel = runnerLabels[task.target_provider] || task.target_provider;
-
-  const pendingApprovals = approvals.filter((a) => a.status === "pending");
-  const actionLine =
-    status === "paused_budget" ? statusLabels.paused_budget
-    : status === "waiting_approval" || pendingApprovals.length > 0
-      ? tr("需安全确认：{0}", pendingApprovals[0]?.action_summary || humanizeProgress(safeSnapshot(task.progress)))
-      : status === "queued"
-        ? tr("正在排队准备…")
-        : status === "running"
-          ? humanizeProgress(safeSnapshot(task.progress))
-        : status === "done"
-          ? (task.progress ? safeSnapshot(task.progress) : tr("已完成 · 点击查看轨迹与续聊"))
-          : status === "failed"
-            ? safeSnapshot(task.error) || tr("执行未完成 · 点击查看错误详情")
-            : tr("任务已停止 · 点击继续对话或重试");
-
+  const duration = formatDuration(task);
+  const pendingApproval = approvals.find(a => a.status === "pending");
+  const waiting = status === "waiting_approval" || Boolean(pendingApproval);
+  const retryable = status === "failed" || status === "cancelled";
   const warning = deliveryWarning(task);
-  const statusLabel = pendingApprovals.length ? tr("待确认") : warning ?? (board ? boardStatusLabels : statusLabels)[status];
-  const actions = <>
-    {isActive && <button type="button" className="subtask-stop-btn" disabled={blocked} onClick={() => act("cancel")}>
-      <Square />{tr("停止")}
-    </button>}
-    {(status === "failed" || status === "cancelled") && (
-      <button type="button" className="subtask-retry-btn" disabled={blocked} onClick={() => act("retry")}>
-        <RotateCcw />{tr("重试")}
-      </button>
-    )}
-    {board && task.report_path && <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} compact />}
-  </>;
-  const hasActionLine = status !== "done" && status !== "queued" || task.progress || pendingApprovals.length > 0;
-  // The chat capsule describes this attempt; the board and execution drawer can still show older reports.
-  const reportPath = !board && task.delivery_report_path !== undefined ? task.delivery_report_path : task.report_path;
-  const actionText = board
-    ? [board.relationship, status === "failed" && task.error ? actionLine : ""].filter(Boolean).join(" · ")
-    : hasActionLine ? actionLine : "";
+  const displayStatus = waiting ? "waiting_approval" : warning ? "failed" : status;
+  const statusLabel = waiting ? tr("待确认") : warning ?? (status === "running" ? tr("运行中")
+    : status === "paused_budget" ? tr("已暂停") : boardStatusLabels[status]);
+  const progress = waiting ? safeSnapshot(pendingApproval?.action_summary)
+    : status === "running" ? safeSnapshot(task.latest_milestone) : "";
+  const reportPath = board ? task.report_path : chatReport(task);
+  const open = () => setExpanded(true);
 
   return (
-    <div className={`subtask-capsule ${warning ? "failed" : status}${board ? " board-row" : ""}`}
-      data-task-located={located ? task.id : undefined}
+    <div className={`subtask-capsule ${displayStatus}${board ? " board-row" : ""}`}
+      data-task-id={task.id} data-task-located={located ? task.id : undefined}
       data-match={board?.matched === undefined ? undefined : board.matched ? "yes" : "no"}>
-      <button type="button" className="subtask-bar" aria-haspopup="dialog"
-        title={`${safeSnapshot(task.title)} · ${runnerName} · ${actionLine}`}
-        onClick={() => setExpanded(true)}>
-        <span className={"subtask-indicator " + status} aria-hidden="true">
-          {status === "queued" ? <Clock3 /> : status === "paused_budget" ? <Pause /> : isActive ? <span className="subtask-pulse-dot" />
-            : warning ? <AlertCircle /> : status === "done" ? <Check /> : status === "failed" ? <AlertCircle /> : <Slash />}
+      <button type="button" className="subtask-bar" aria-haspopup="dialog" onClick={open}>
+        <span className="subtask-indicator" aria-hidden="true">
+          {waiting ? <AlertCircle /> : status === "running" ? <span className="subtask-pulse-dot" />
+            : status === "queued" ? <Clock3 /> : status === "paused_budget" ? <Pause />
+            : warning || status === "failed" ? <AlertCircle /> : status === "done" ? <Check /> : <Slash />}
         </span>
-        <span className="subtask-title">{board && <span className="board-task-id">#{task.id} </span>}{safeSnapshot(task.title)}</span>
+        <span className="subtask-title">{safeSnapshot(task.title)}</span>
         <span className="subtask-meta">
-          <span className="subtask-model-tag" title={board ? runnerName : undefined}><ModelBrand provider={task.target_provider} model={task.target_model} />{board ? runnerLabel : runnerName}</span>
-          {!board && statsText && <span className="subtask-stats-line" title={statsText}>{statsText}</span>}
-          {duration && <span className={"subtask-duration" + (isActive ? " live" : "")}>{duration}</span>}
-          {!board && <span className="subtask-meta-compact">
-            <ModelBrand provider={task.target_provider} />
-            {runnerLabel}
-            {task.step_count != null && task.step_count > 0 && tr(" · {0} 步", task.step_count)}
-            {duration && ` · ${duration}`}
-          </span>}
           <span className="subtask-state">{statusLabel}</span>
-          <ChevronRight className="subtask-chevron" aria-hidden="true" />
+          {duration && status === "done" && <span className="subtask-duration">{duration}</span>}
+          {progress && <span className="subtask-action-line" title={progress}>{progress}</span>}
         </span>
-        {actionText && <span className="subtask-action-line" title={actionText}>{actionText}</span>}
+        <ChevronRight className="subtask-chevron" aria-hidden="true" />
       </button>
-      {board ? (isActive || status === "failed" || status === "cancelled" || task.report_path) &&
-        <div className="board-actions">{actions}</div> : actions}
-      {task.resumed_from_subtask_id && <ResumeLink id={task.resumed_from_subtask_id} />}
-      {task.model_fallback && <p className="subtask-note">{formatModelFallback(task.model_fallback)}</p>}
-
-      {onResolveApproval && pendingApprovals.length > 0 && !expanded && (
-        <div className="subtask-inline-approval">
-          {pendingApprovals.map((item) => (
-            <ApprovalCard
-              key={item.id}
-              item={item}
-              compact
-              onResolve={onResolveApproval}
-            />
-          ))}
-        </div>
-      )}
-
-      {task.workspace && <TaskWorkspace workspace={task.workspace} />}
-      {!board && reportPath &&
-        <ReportChip id={task.id} filename={reportPath} chars={task.report_chars} json={json} footer />}
+      {waiting ? <button type="button" className="task-row-action" aria-haspopup="dialog" onClick={open}>{tr("查看事项")}</button>
+        : retryable ? <button type="button" className="task-row-action" disabled={blocked} onClick={() => act("retry")}>{tr("重试")}</button>
+        : status === "done" && !warning && (reportPath
+          ? <ReportChip id={task.id} filename={reportPath} json={json} compact />
+          : task.result && <button type="button" className="task-row-action" aria-haspopup="dialog" onClick={open}>{tr("查看结果")}</button>)}
       {expanded && createPortal(
         <ExecutionDrawer id={task.id} source={task} json={json} api={api} subscribe={subscribe} act={act} blocked={blocked}
           close={() => setExpanded(false)} onLocate={onLocate}
@@ -790,6 +704,8 @@ export type Execution = Subtask & {
   messages?: SubtaskMessage[];
   live_output?: string;
   stats?: SubtaskStats;
+  milestones?: Milestone[];
+  execution_trace?: TraceGroup[];
 };
 
 type ExecutionDrawerProps = {
@@ -812,8 +728,8 @@ type ExecutionDrawerProps = {
 export function ExecutionDrawer({
   id, source, json, api, subscribe, act, blocked, close, onLocate, approvals = [], onResolveApproval, routes,
 }: ExecutionDrawerProps & { close: () => void }) {
-  const liveBoxRef = useRef<HTMLPreElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const threadRef = useRef<HTMLDetailsElement>(null);
   const stickBottomRef = useRef(false);
   const read = useRef(json);
   read.current = json;
@@ -821,14 +737,13 @@ export function ExecutionDrawer({
   const [snapshot, setTask] = useState<Execution>();
   const [copied, setCopied] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [followLive, setFollowLive] = useState(true);
   const [retryRoute, setRetryRoute] = useState("");
   const retryModels = Object.entries(routes).flatMap(([provider, models]) =>
     models.map((model) => ({ provider, model, key: JSON.stringify([provider, model]) })),
   );
-  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
 
   // Direct drawer chat state
+  const deliveryModeName = `delivery-mode-${useId()}`;
   const [draft, setDraft] = useState("");
   const [sendMode, setSendMode] = useState<"queue" | "steer">("queue");
   const [sending, setSending] = useState(false);
@@ -910,17 +825,18 @@ export function ExecutionDrawer({
   const isActive = Boolean(task && pending(task));
   const liveMs = useLiveElapsed(task?.started_at, task?.status === "running");
 
-  // Auto-scroll live output buffer when followLive is enabled
-  useEffect(() => {
-    if (followLive && liveBoxRef.current && task?.live_output) {
-      liveBoxRef.current.scrollTop = liveBoxRef.current.scrollHeight;
-    }
-  }, [task?.live_output, followLive]);
-
   const mergedSteps = useMemo(() => mergeExecutionSteps(task?.steps || []), [task?.steps]);
+  const request = task?.prompt?.trim();
+  const serverThread = useMemo(
+    () => (task?.messages || []).filter(msg =>
+      // The initial dispatch is also stored (or synthesized for older tasks) as the first user turn.
+      !(request && msg.turn_seq === 1 && msg.role === "user" && msg.source === "main_chat" && msg.content.trim() === request),
+    ),
+    [task?.messages, request],
+  );
   const threadMessages = useMemo(
-    () => mergeThreadMessages(task?.messages || [], optimisticMsgs),
-    [task?.messages, optimisticMsgs],
+    () => mergeThreadMessages(serverThread, optimisticMsgs),
+    [serverThread, optimisticMsgs],
   );
 
   // Reset transient drawer state when switching to another subtask
@@ -935,7 +851,10 @@ export function ExecutionDrawer({
   // Keep thread visible after sending a direct drawer message or receiving new replies near bottom
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || !threadMessages.length) return;
+    const thread = threadRef.current;
+    if (!el || !thread || !threadMessages.length) return;
+    if (stickBottomRef.current) thread.open = true; // The first follow-up may have just mounted the thread.
+    if (!thread.open) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
     if (stickBottomRef.current || nearBottom) {
       stickBottomRef.current = false;
@@ -949,16 +868,16 @@ export function ExecutionDrawer({
 
   // Prune optimistic bubbles once reconciled by server
   useEffect(() => {
-    if (!optimisticMsgs.length || !task?.messages?.length) return;
+    if (!optimisticMsgs.length || !serverThread.length) return;
     const serverSet = new Set(
-      task.messages
+      serverThread
         .filter((m) => m.role === "user")
         .map((m) => `${m.mode}:${m.content.trim()}`),
     );
     setOptimisticMsgs((prev) =>
       prev.filter((m) => !serverSet.has(`${m.mode}:${m.content.trim()}`)),
     );
-  }, [task?.messages, optimisticMsgs.length]);
+  }, [serverThread, optimisticMsgs.length]);
 
   if (!task) return <ModalDialog sheet className="drawer execution execution-3band"
     aria-label={tr("后台任务执行记录")} onDismiss={close}>
@@ -979,20 +898,17 @@ export function ExecutionDrawer({
       ? liveMs
       : stats?.elapsed_ms ?? task.metrics?.duration_ms ?? null,
   );
-  const cacheRate = formatCacheHitRate(stats?.input_tokens, stats?.cached_input_tokens);
   const isBudgetPaused = task.status === "paused_budget";
-
-  const toggleStep = (key: string, currentExpanded: boolean) => {
-    setExpandedSteps((prev) => ({ ...prev, [key]: !currentExpanded }));
-  };
+  const activity = task.status === "running" ? currentActivity(task.execution_trace) : "";
 
   async function submitDrawerMessage() {
     const payload = buildDrawerMessagePayload(draft, sendMode, isActive);
     if (!payload || sending || isBudgetPaused) return;
     setSendError("");
     setSending(true);
-    const nextSeq = (threadMessages.at(-1)?.turn_seq || 0) + 1;
+    const nextSeq = Math.max(task?.messages?.at(-1)?.turn_seq ?? 0, threadMessages.at(-1)?.turn_seq ?? 0) + 1;
     const optimistic = createOptimisticMessage(id, payload.content, payload.mode, nextSeq);
+    if (threadRef.current) threadRef.current.open = true;
     stickBottomRef.current = true;
     setOptimisticMsgs((prev) => [...prev, optimistic]);
     setDraft("");
@@ -1041,12 +957,14 @@ export function ExecutionDrawer({
         <SheetHandle />
         <div className="execution-title-wrap">
           <div className="execution-heading">
-            <strong className="execution-title">#{task.id} {task.title}</strong>
-            {task.resumed_from_subtask_id && <ResumeLink id={task.resumed_from_subtask_id} />}
+            <span className="execution-task-number">{tr("子任务")} #{task.id}</span>
+            <h1 className="execution-title">{task.title}</h1>
+            <span className={"execution-status-pill " + task.status}>
+              {task.status === "running" && <span className="subtask-pulse-dot" aria-hidden="true" />}
+              {task.waiting_auth ? tr("等待授权") : deliveryWarning(task) ?? (task.status === "running" ? tr("运行中") : statusLabels[task.status])}
+            </span>
           </div>
-          <span className={"execution-status-pill " + task.status}>
-            {task.waiting_auth ? tr("等待授权") : deliveryWarning(task) ?? statusLabels[task.status]}
-          </span>
+          <div className="execution-meta">{[runnerName, effort, elapsedDisplay].filter(Boolean).join(" · ")}</div>
         </div>
         <div className="execution-header-actions">
           {isActive ? (
@@ -1089,59 +1007,20 @@ export function ExecutionDrawer({
         </div>
       )}
 
-      {/* Scrollable Middle Area (4 Separated Blocks) */}
+      {/* Scrollable Middle Area */}
       <div className="execution-scroll" ref={scrollRef}>
         {failed && !snapshot ? (
           <p className="execution-empty-msg">{tr("暂时无法读取执行记录，正在自动重试…")}</p>
         ) : (
           <div className="subtask-detail execution-blocks">
-            {/* Block 1: Top Stats Strip */}
-            <section className="exec-kpi-strip" aria-label={tr("执行统计")}>
-              <div className="exec-kpi-item">
-                <span className="exec-kpi-label">{tr("执行器")}</span>
-                <strong className="exec-kpi-val">
-                  {runnerName}{effort ? ` · ${effort}` : ""}
-                </strong>
-              </div>
-              {elapsedDisplay && (
-                <div className="exec-kpi-item">
-                  <span className="exec-kpi-label">{tr("耗时")}</span>
-                  <strong className="exec-kpi-val">{elapsedDisplay}</strong>
-                </div>
-              )}
-              <div className="exec-kpi-item">
-                <span className="exec-kpi-label">{tr("步骤 / 轮次")}</span>
-                <strong className="exec-kpi-val">
-                  {stats?.step_counts.total ?? mergedSteps.filter((s) => !s.status).length} {tr("步")}
-                  {" · "}
-                  {stats?.num_turns ?? task.metrics?.num_turns ?? 1} {tr("轮")}
-                </strong>
-              </div>
-              {stats && (stats.step_counts.command > 0 || stats.step_counts.file > 0 || stats.step_counts.search > 0) && (
-                <div className="exec-kpi-item">
-                  <span className="exec-kpi-label">{tr("分类")}</span>
-                  <strong className="exec-kpi-val">
-                    {[
-                      stats.step_counts.command ? tr("命令 {0}", stats.step_counts.command) : "",
-                      stats.step_counts.file ? tr("文件 {0}", stats.files_count || stats.step_counts.file) : "",
-                      stats.step_counts.search ? tr("检索 {0}", stats.step_counts.search) : "",
-                    ].filter(Boolean).join(" / ")}
-                  </strong>
-                </div>
-              )}
-              {(task.tokens > 0 || cacheRate) && (
-                <div className="exec-kpi-item">
-                  <span className="exec-kpi-label">{tr("Token / 缓存")}</span>
-                  <strong className="exec-kpi-val">
-                    {formatTokensCompact(task.tokens) || "0 tok"}
-                    {cacheRate ? tr(" · 命中 {0}", cacheRate) : ""}
-                  </strong>
-                </div>
-              )}
-            </section>
-
+            {request && <section className="execution-request">
+              <div className="execution-section-head"><h2>{tr("派发给子任务的请求")}</h2></div>
+              <CollapsibleContent key={task.id} kind="request">{request}</CollapsibleContent>
+            </section>}
+            <ExecutionProgress milestones={task.milestones} trace={task.execution_trace} steps={mergedSteps}
+              attempt={task.attempt} active={isActive} pruned={task.details_pruned} />
             <PreviousConclusion task={task} />
-            {task.workspace && <TaskWorkspace workspace={task.workspace} defaultOpen />}
+            {task.workspace && <TaskWorkspace workspace={task.workspace} />}
             {task.quota_fallback_from && (
               <p className="subtask-note">
                 {runnerLabels[task.quota_fallback_from] || task.quota_fallback_from}{" "}
@@ -1169,27 +1048,9 @@ export function ExecutionDrawer({
               </form>
             )}
 
-            {/* Block 2: Live Stream Output (when running) OR Final Result + Report Chip (when done) */}
-            {isActive ? (
-              <section className="subtask-section exec-live-section">
-                <div className="exec-section-head">
-                  <small className="subtask-section-label">
-                    {tr("实时输出流")}{task.progress ? ` · ${humanizeProgress(task.progress)}` : ""}
-                  </small>
-                  <button
-                    type="button"
-                    className="exec-follow-btn"
-                    onClick={() => setFollowLive((v) => !v)}
-                  >
-                    {followLive ? <Pause size={12} /> : <Play size={12} />}
-                    {followLive ? tr("暂停跟随") : tr("自动滚底")}
-                  </button>
-                </div>
-                <pre ref={liveBoxRef} className="exec-live-output">
-                  {task.live_output || tr("正在等待回复…")}
-                </pre>
-              </section>
-            ) : task.result ? (
+            {isActive ? (task.live_output && <details className="execution-secondary">
+              <summary>{tr("实时输出流")}</summary><pre className="exec-live-output">{task.live_output}</pre>
+            </details>) : task.result ? (
               <section className="subtask-section">
                 <div className="exec-section-head">
                   <small className="subtask-section-label">{tr("最终结论")}</small>
@@ -1233,103 +1094,10 @@ export function ExecutionDrawer({
               </div>
             ) : null}
 
-            {/* Block 3: Expandable Merged Trajectory List */}
-            <section className="subtask-section">
-              <div className="exec-section-head">
-                <small className="subtask-section-label">{tr("执行步骤（最新在前）")}</small>
-                {stats && stats.step_counts.failed > 0 && (
-                  <span className="exec-failed-badge">{stats.step_counts.failed} {tr("项异常")}</span>
-                )}
-              </div>
-              {snapshot?.details_pruned ? <p className="exec-muted-hint">{tr("执行明细已归档清理，完整结果见上方报告")}</p> : !failed && !mergedSteps.some((step) => step.detail || step.title) && (
-                <p className="exec-muted-hint">
-                  {isActive ? tr("等待执行器上报步骤…") : tr("未保存详细步骤，仅显示状态节点。")}
-                </p>
-              )}
-              <ol className="exec-trace-list">
-                {mergedSteps.slice().reverse().map((step, index) => {
-                  const key = `${step.attempt}-${step.item_id || step.seq || index}-${step.status || "step"}`;
-                  if (step.status) {
-                    const label =
-                      task.waiting_auth &&
-                      step.attempt === task.attempt &&
-                      ["failed", "done"].includes(step.status)
-                        ? tr("等待授权")
-                        : statusLabels[step.status];
-                    return (
-                      <li key={key} className="exec-trace-lifecycle">
-                        <span className={"exec-life-dot " + step.status} />
-                        <span className="exec-life-label">
-                          {task.attempt > 1 ? tr("第 {0} 次 · ", step.attempt) : ""}
-                          {label}
-                        </span>
-                        <time>{new Date(step.created_at).toLocaleTimeString(getLocale())}</time>
-                      </li>
-                    );
-                  }
-
-                  const meta = stepKindMeta(step.kind);
-                  const stepSt = step.step_status || "done";
-                  const hasPreview = Boolean(step.output_preview);
-                  const isOpen =
-                    key in expandedSteps
-                      ? expandedSteps[key]
-                      : isStepDefaultExpanded(step);
-                  const durText = formatStepDuration(step.duration_ms);
-                  const titleText = step.title || step.detail || tr("执行步骤");
-
-                  return (
-                    <li key={key} className={"exec-step-card " + stepSt}>
-                      <div
-                        className={"exec-step-row" + (hasPreview ? " clickable" : "")}
-                        role={hasPreview ? "button" : undefined}
-                        tabIndex={hasPreview ? 0 : undefined}
-                        aria-expanded={hasPreview ? isOpen : undefined}
-                        onClick={() => hasPreview && toggleStep(key, isOpen)}
-                        onKeyDown={(e) => {
-                          if (!hasPreview) return;
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            toggleStep(key, isOpen);
-                          }
-                        }}
-                      >
-                        <span className={"exec-step-icon " + (step.kind || "message")} title={meta.label}>
-                          {meta.symbol}
-                        </span>
-                        <span className="exec-step-title">{titleText}</span>
-                        {step.summary && step.summary !== titleText && (
-                          <span className="exec-step-summary">{step.summary}</span>
-                        )}
-                        {durText && !step.summary?.includes(durText) && (
-                          <span className="exec-step-dur">{durText}</span>
-                        )}
-                        <span className={"exec-step-state " + stepSt}>
-                          {stepSt === "running" ? tr("进行中") : stepSt === "failed" ? tr("失败") : tr("完成")}
-                        </span>
-                        {hasPreview && (
-                          <span className="exec-step-caret" aria-hidden="true">
-                            {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                          </span>
-                        )}
-                      </div>
-                      {hasPreview && isOpen && (
-                        <pre className={"exec-step-preview" + (stepSt === "failed" ? " error" : "")}>
-                          {step.output_preview}
-                        </pre>
-                      )}
-                    </li>
-                  );
-                })}
-              </ol>
-            </section>
-
-            {/* Block 4: Multi-Turn Conversation Thread */}
+            {/* Multi-Turn Conversation Thread */}
             {threadMessages.length > 0 && (
-              <section className="subtask-section exec-thread-section">
-                <small className="subtask-section-label">
-                  {tr("任务内追问（不会发到主对话）")}
-                </small>
+              <details className="execution-secondary exec-thread-section" ref={threadRef}>
+                <summary>{tr("任务内追问（不会发到主对话）")}</summary>
                 <div className="exec-thread-list">
                   {threadMessages.map((msg) => (
                     <div
@@ -1366,7 +1134,7 @@ export function ExecutionDrawer({
                     </div>
                   ))}
                 </div>
-              </section>
+              </details>
             )}
           </div>
         )}
@@ -1378,29 +1146,12 @@ export function ExecutionDrawer({
           <p role="status">{tr("任务已达到 Token 消耗保护上限，请先在主聊天的确认卡中选择继续或停下。")}</p>
         </footer>
       ) : <footer className="execution-composer">
+        {activity && <p className="execution-activity"><span className="subtask-pulse-dot" aria-hidden="true" />{activity}</p>}
         {isActive && (
-          <div className="exec-mode-bar" role="radiogroup" aria-label={tr("发送时机")}>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={sendMode === "queue"}
-              className={"exec-mode-pill" + (sendMode === "queue" ? " active" : "")}
-              title={tr("不打断当前步骤，做完后再处理这条消息")}
-              onClick={() => setSendMode("queue")}
-            >
-              {tr("等当前步骤结束")}
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={sendMode === "steer"}
-              className={"exec-mode-pill steer" + (sendMode === "steer" ? " active" : "")}
-              title={tr("会在当前任务中尽快处理，可能打断正在进行的步骤")}
-              onClick={() => setSendMode("steer")}
-            >
-              {tr("立刻调整方向")}
-            </button>
-          </div>
+          <fieldset className="exec-mode-bar" aria-label={tr("发送时机")}>
+            <label><input type="radio" name={deliveryModeName} checked={sendMode === "queue"} onChange={() => setSendMode("queue")} />{tr("等当前步骤结束")}</label>
+            <label><input type="radio" name={deliveryModeName} checked={sendMode === "steer"} onChange={() => setSendMode("steer")} />{tr("立刻调整")}</label>
+          </fieldset>
         )}
         {sendError && <p className="exec-send-error" role="alert">{sendError}</p>}
         <form
@@ -1412,11 +1163,12 @@ export function ExecutionDrawer({
         >
           <textarea
             rows={1}
+            aria-label={tr("补充说明")}
             value={draft}
             disabled={sending}
             placeholder={
               isActive
-                ? tr("给正在运行的任务补充说明…")
+                ? tr("给任务补充说明…")
                 : tr("接着这个任务提问，或请 Neko 继续做…")
             }
             onChange={(e) => setDraft(e.target.value)}

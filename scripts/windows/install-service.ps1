@@ -132,8 +132,8 @@ if ($Manager -eq 'winsw') {
 `$env:NEKO_NO_BANNER = '1'
 `$binDir = Join-Path `$env:PERSONAL_AGENT_HOME 'bin'
 if (Test-Path `$binDir) { `$env:PATH = "`$binDir;`$env:PATH" }
-Set-Location -LiteralPath '$rootLiteral'
 while (`$true) {
+    Set-Location -LiteralPath '$rootLiteral'
     & '$pythonLiteral' -m backend.ops.server_runner --host $BindHost --port $Port
     `$code = `$LASTEXITCODE
     if (`$code -ne 0) {
@@ -145,7 +145,7 @@ while (`$true) {
     if (Test-Path `$statusFile) {
         try {
             `$st = (Get-Content -Raw -Path `$statusFile | ConvertFrom-Json).status
-            if (`$st -in @('stopping', 'verifying', 'restarting', 'scheduled')) { `$restarting = `$true }
+            if (`$st -in @('stopping', 'verifying', 'restarting', 'scheduled', 'rolling_back')) { `$restarting = `$true }
         } catch {}
     }
     if (-not `$restarting) {

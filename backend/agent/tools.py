@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from backend.agent import checks, decisions, memory_trust, preferences
+from backend.agent import checks, decisions, memory_trust, preferences, taint_policy
 from backend.agent.tool_schemas import PREFERENCE_TOOLS
 from backend.core import config, i18n, media, storage, todos
 from backend.core.storage import (
@@ -372,6 +372,17 @@ def plugin_tool_risk(binding):
     return risk
 
 
+def local_plugin_write(binding, args):
+    if not binding:
+        return False
+    _, tool, _ = binding
+    # A tool capable of scheduling follow-up work keeps its own approval flow.
+    continuation = {"continue_work", "continue_with"}
+    return (tool.get("side_effect") == "write" and not tool.get("uses_network")
+            and continuation.isdisjoint(tool.get("parameters", {}).get("properties", {}))
+            and continuation.isdisjoint(args))
+
+
 def execute_tool(
     name: str,
     args: dict,
@@ -421,6 +432,10 @@ def execute_tool(
         return False, {"ok": False, "error": "任务来源由宿主指定"}, "任务来源无效", None
     if plugin_only and binding is None:
         return False, {"ok": False, "error": "插件工具已停用或不存在"}, "插件不可用", None
+    direct = bool(binding and main and caller.user_message_id and owns_tasks(binding[0])
+                  and caller.user_message_id == caller.message_id == turn.get("id")
+                  and "_continuation_context" not in turn and not turn.get("_background_app_mcp")
+                  and not any(turn.get(k) for k in ("system_record", "callback_subtask_id", "morning_briefing", "capture_source")))
     risk = plugin_tool_risk(binding) if binding else None
     if binding:
         args = redact_data(args)
@@ -450,7 +465,7 @@ def execute_tool(
             session_key=eff_ctx.session_key,
             adapter="app_tool",
             source="mcp" if binding else "app_tool",
-            risk_hint=risk,
+            risk_hint=risk, direct_plugin_write=direct and local_plugin_write(binding, args),
         )
         if decision.level == "L3":
             get_approval_broker().record_audit(
@@ -516,7 +531,12 @@ def execute_tool(
                     args = {**args, "continue_with": ref}
             external = memory_trust.plugin_is_external(binding)
             if external:
-                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, f"plugin:{name}")
+                if caller and caller.scope_type == "subtask" and caller.subtask_id and caller.subtask_attempt:
+                    from backend.runtime.subtask_provenance import record
+
+                    record({"id": caller.subtask_id, "attempt": caller.subtask_attempt}, "worker:plugin")
+                else:
+                    storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, f"plugin:{name}")
             accepted = False
             try:
                 if main and caller.user_message_id and owns_tasks(package) and not turn.get("_background_app_mcp"):
@@ -524,9 +544,7 @@ def execute_tool(
 
                     subjects = [v for k, v in args.items() if k.endswith("_id") and k != "request_id"]
                     with session_input.incoming(package, args, subjects, message_id=caller.user_message_id,
-                                                source="neko", reference=caller.user_message_id,
-                                                direct=caller.user_message_id == caller.message_id == turn.get("id")
-                                                and "_continuation_context" not in turn):
+                                                direct=direct):
                         result = service.invoke_sync(name, args, binding)
                 else:
                     result = service.invoke_sync(name, args, binding)
@@ -740,7 +758,7 @@ def execute_tool(
                     raise ValueError("未知执行器")
                 # An explicit Hub selection already reflects the current turn and memory.
                 # Only auto should fall back to legacy routing rules.
-                if provider != "auto" and subtasks.route_exhausted(provider, model):
+                if provider != "auto" and subtasks.is_runner_quota_exhausted(provider):
                     raise HTTPException(
                         429, "指定执行器额度不足，未改派。请确认是否更换执行器。"
                     )
@@ -805,8 +823,8 @@ def execute_tool(
                     (main, status, status, limit),
                 ).fetchall()
             items = [dict(r) for r in rows]
-            if any(item["owner"] != "main" for item in items):
-                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, "system:subtask_result")
+            if any(taint_policy.subtask_is_externally_tainted(item) for item in items):
+                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, taint_policy.SUBTASK_RESULT)
             for item in items:
                 item["delivery_status"] = subtasks.delivery_status(item)
                 item["blocker_kind"] = subtasks.blocker_kind(item)
@@ -838,8 +856,12 @@ def execute_tool(
             row = subtasks.detail(tid)
             if row.get("owner", "main") != "main" and not main:
                 raise ValueError("该任务不在当前会话中")
-            storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, "system:subtask_result")
             exec_data = subtasks.execution(tid)
+            with database() as db:
+                # The task can start a new attempt between detail and execution reads.
+                is_external = taint_policy.subtask_result_is_external(db, args, missing_is_external=True)
+            if taint_policy.subtask_is_externally_tainted(row) or is_external:
+                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, taint_policy.SUBTASK_RESULT)
             raw_steps = [
                 {
                     "kind": s.get("kind"),

@@ -74,19 +74,23 @@ export function createScopedPluginApi(pluginId: string, fetchHost: Api, options:
     if (options.allowed === false) throw Error(tr("插件未声明 API 能力"));
     const [url, sanitized] = pluginRequest(path, pluginId, init);
     let target = url;
-    if (options.trustedInput && init?.userInput) {
-      const { event, editor } = init.userInput;
-      if (!(event instanceof Event && event.isTrusted && event.eventPhase !== Event.NONE && !sent.has(event)
+    if (init?.userInput || init?.userAction) {
+      const event = init.userInput?.event ?? init.userAction;
+      const editor = init.userInput?.editor;
+      if (!(options.trustedInput && event instanceof Event && event.isTrusted && event.eventPhase !== Event.NONE && !sent.has(event)
         && navigator.userActivation?.isActive === true
         && (event.type === "submit" || event.type === "click"
           || (event instanceof KeyboardEvent && event.key === "Enter" && event.target === editor && !event.isComposing))
-        && (editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement) && editor.isConnected
         && sanitized.method === "POST" && typeof sanitized.body === "string"
-        && editor.value.trim() && JSON.parse(sanitized.body)?.text === editor.value.trim())) {
+        && (!init.userInput || ((editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement)
+          && editor.isConnected && editor.value.trim() && JSON.parse(sanitized.body)?.text === editor.value.trim())))) {
         throw Error(tr("不支持的插件请求方法或请求体"));
       }
       sent.add(event);
       target = "session-input/" + pluginId + "/" + url.slice(("plugins/" + pluginId + "/api/").length);
+      const headers = new Headers(sanitized.headers);
+      headers.set("X-Neko-Interaction", init.userInput ? "editor" : "picker");
+      sanitized.headers = headers;
       sanitized.credentials = "same-origin";
     }
     const signal = options.signal && init?.signal ? AbortSignal.any([options.signal, init.signal]) : options.signal ?? init?.signal;

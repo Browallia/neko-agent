@@ -6,12 +6,7 @@ import { createThemeRuntime, fetchThemeAsset, persistThemeCache, safeCompiledCss
   themeBlockKey, themeDeclarations, THEME_CACHE, MAX_CACHE_BYTES,
   type ThemeChoice } from "../src/lib/theme-runtime.ts";
 
-// Use deterministic in-memory bytes. Blob streaming can span several event
-// loop iterations and leak a late success into the next test's URL mocks.
-const image = new Uint8Array([137, 80, 78, 71]);
-function imageResponse() {
-  return new Response(image, { headers: { "Content-Type": "image/png" } });
-}
+const image = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" });
 const appearance = { theme: "light", palette: "tide" } as const;
 
 function theme(id: string, path: string): ThemeChoice {
@@ -43,8 +38,8 @@ test("late asset responses cannot replace a newer theme and lock clears created 
   runtime.apply(appearance, false, next);
   const [first, second] = [...requests.values()];
   assert.equal(first.signal.aborted, true);
-  second.respond(imageResponse());
-  first.respond(imageResponse());
+  second.respond(new Response(image));
+  first.respond(new Response(image));
   await flush();
   assert.deepEqual(made, ["blob:theme/1"]);
   assert.equal(resolveThemeAsset("avatar"), made[0]);
@@ -161,7 +156,7 @@ test("compiled CSS binds one request per authenticated path and stop removes sty
   assert.equal(api.mock.callCount(), 1);
   assert.match(api.mock.calls[0].arguments[0], /theme\/assets\/assets\/grain.png\?fingerprint=/);
   assert.equal(api.mock.calls[0].arguments[1]?.redirect, "error");
-  answer.resolve(imageResponse());
+  answer.resolve(new Response(image));
   await flush();
   assert.match(style.textContent!, /--neko-theme-css-asset-0: url\("blob:theme\/grain"\)/);
   assert.ok(style.textContent?.endsWith(packageCss.css));
@@ -181,7 +176,7 @@ test("only the compiler's single layer is consumed, and block keys separate effe
   const win = new Window();
   t.after(() => win.close());
   const fail = t.mock.fn((_choice: ThemeChoice, _collapsed: boolean) => {});
-  const api = t.mock.fn(async () => imageResponse());
+  const api = t.mock.fn(async () => new Response(image));
   const runtime = createThemeRuntime(win.document, api, fail);
   const choice = { ...theme("neko-invalid", "assets/a.png"), custom_css: { ...packageCss, css: "</style>" } };
   runtime.apply(appearance, false, choice);
@@ -209,7 +204,7 @@ test("stylesheet bytes do not count toward the scalar snapshot and an oversized 
 test("asset path defense and HTTP/MIME/size checks never accept an off-contract response", async t => {
   const identity = theme("neko-cache", "assets/a.png");
   const signal = new AbortController().signal;
-  const request = t.mock.fn(async () => imageResponse());
+  const request = t.mock.fn(async () => new Response(image));
   for (const path of ["assets/../a.png", "assets/a.svg", "assets/%2e%2e/a.png", "https://example.invalid/a.png"]) {
     await assert.rejects(fetchThemeAsset(request, identity, path, signal));
   }
@@ -230,7 +225,7 @@ test("split wallpaper follows mode, an absent upload degrades locally, and stopp
   choice.wallpaper = { ...defaults, mode: "split", light: { ...defaults.light, image: ref }, dark: { ...defaults.dark, image: missing } };
   const make = t.mock.method(URL, "createObjectURL", () => "blob:theme/wallpaper");
   const revoke = t.mock.method(URL, "revokeObjectURL", (_url: string) => {});
-  const api = t.mock.fn(async (path: string) => path.includes("bbbb") ? new Response(null, { status: 404 }) : imageResponse());
+  const api = t.mock.fn(async (path: string) => path.includes("bbbb") ? new Response(null, { status: 404 }) : new Response(image));
   const runtime = createThemeRuntime(win.document, api, () => assert.fail("missing personal asset must not retire the whole theme"));
   runtime.apply(appearance, false, choice);
   await flush();

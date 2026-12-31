@@ -189,12 +189,12 @@ it("renders complete status counts, task groups, memory actions and Wiki empty s
     await act(async () => root.render(<Panel />));
     act(() => host.querySelectorAll<HTMLButtonElement>(".memory-switch button:last-child").forEach(b => b.click()));
     expect(texts(".batch-doctor-summary .batch-lamp-label")).toEqual(["2 项需处理"]);
-    expect(texts(".board-meta > span:first-child")).toEqual(["2 项连续流程 ·"]);
+    expect(texts(".board-track-heading .track-meta > span:first-child")).toEqual(["0/2 已完成"]);
     expect(texts(".memory-setting .primary")).toEqual(["保存关于我", "保存回复风格与习惯", "保存模型分配偏好"]);
     await act(() => setLanguages(en));
     expect(texts(".batch-doctor-summary .batch-lamp-label")).toEqual(["Needs attention: 2"]);
-    expect(texts(".board-meta > span:first-child")).toEqual(["Sequence: 2 tasks ·"]);
-    expect(texts(".board-counts > span:first-child")).toEqual(["Matches: 2"]);
+    expect(texts(".board-track-heading .track-meta > span:first-child")).toEqual(["0/2 complete"]);
+    expect(texts(".board-filters [aria-pressed=true]")).toEqual(["In progress"]);
     expect(texts(".memory-setting .primary")).toEqual(["Save About me", "Save Reply style & preferences", "Save Model preferences"]);
     expect(texts(".wiki-inspector-content [role=group] > small")).toEqual(["No outgoing links yet", "No incoming links yet"]);
     expect(api).toHaveBeenCalledTimes(4);

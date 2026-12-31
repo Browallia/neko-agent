@@ -890,6 +890,7 @@ def open_confined_regular(
     writing: bool = False,
     create_parents: bool = False,
     mode: int = 0o600,
+    single_link: bool = False,
 ) -> BinaryIO:
     """Open a regular file confined under `root` without following any symlink/junction."""
     root = Path(root)
@@ -914,8 +915,11 @@ def open_confined_regular(
                 relative.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode, dir_fd=dir_fd
             )
             with os.fdopen(file_fd, "wb" if writing else "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
                     raise OSError(errno.EINVAL, "Not a regular file", str(root / relative))
+                if single_link and info.st_nlink != 1:
+                    raise PermissionError(errno.EACCES, "Hard-linked file", str(root / relative))
                 if writing:
                     stream.truncate()
                 yield stream
@@ -925,6 +929,8 @@ def open_confined_regular(
 
     fd = _windows_confined_fd(root, relative, writing=writing, create_parents=create_parents)
     with os.fdopen(fd, "wb" if writing else "rb") as stream:
+        if single_link and os.fstat(stream.fileno()).st_nlink != 1:
+            raise PermissionError(errno.EACCES, "Hard-linked file", str(root / relative))
         if writing:
             stream.truncate()
         yield stream

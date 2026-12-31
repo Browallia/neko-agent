@@ -15,6 +15,7 @@ from backend.runtime import (
     continuations,
     owned_tasks,
     runners,
+    step_summary,
     subtask_workspaces,
     subtasks,
 )
@@ -56,6 +57,7 @@ def assert_no_chat():
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 
+@pytest.mark.real_storage_init
 @pytest.mark.parametrize("previous_schema", [2, 3])
 def test_upgrade_preserves_every_column_index_and_both_directions_of_foreign_keys(previous_schema):
     with storage.database() as db:
@@ -116,6 +118,7 @@ def test_idle_pump_is_read_only_and_dispatch_checks_arguments():
     assert owned_tasks._claim("example-notebook")[0]["owner"] == other
 
 
+@pytest.mark.real_storage_init
 def test_response_retention_does_not_enable_replay():
     task = dispatch("dispatch")
     args = {"subtask_id": task}
@@ -198,13 +201,9 @@ def test_task_card_keeps_only_forge_workspace_coordinates(tmp_path):
     (Path(binding["path"]) / "private.txt").write_text("任务材料")
     subtasks.finish(tid, 1, "done", "完成", workspace_snapshot=subtask_workspaces.capture(binding))
     card, = owned_tasks.list_tasks(A)
-    # The test checkout may itself live under /Users or /home.
-    from backend.runtime.step_summary import redact_sensitive
-
+    # Pytest's temp root can itself be inside a redacted user directory.
     assert card["workspace"] == {
-        "repo": redact_sensitive(binding["repo"]),
-        "path": redact_sensitive(binding["path"]),
-        "branch": binding["branch"],
+        k: step_summary.redact_sensitive(binding[k]) for k in ("repo", "path", "branch")
     }
     assert card["owner"] == A and binding["owner"] not in json.dumps(card)
     assert "private.txt" not in json.dumps(card)
@@ -348,6 +347,7 @@ def test_context_missing_snapshot_and_mutual_authorization():
     assert not outbox()
 
 
+@pytest.mark.real_storage_init
 def test_wait_combines_concurrent_results_once_and_survives_restart():
     a, b = dispatch("第一项"), dispatch("第二项")
     assert wait_for(b, a, a) == wait_for(b, a, a)
@@ -385,6 +385,7 @@ def test_rollback_if_outbox_write_fails():
     assert_no_chat()
 
 
+@pytest.mark.real_storage_init
 def test_expired_lease_replay_ack_fencing_and_archival():
     tid = dispatch("重投")
     subtasks.claim()

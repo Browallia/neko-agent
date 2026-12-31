@@ -33,6 +33,21 @@ export function livePipelines(tasks: Subtask[]) {
   return anchors;
 }
 
+// A running pipeline uses the same cards as same-message dependencies. Mount each
+// member only at its pipeline anchor, while keeping unrelated rows at their own anchor.
+export function livePipelineCards(tasks: Subtask[]) {
+  const groups = livePipelines(tasks);
+  const anchors = new Map<number, number>();
+  for (const [anchor, pipelines] of groups) {
+    for (const task of pipelines.flat()) anchors.set(task.id, anchor);
+  }
+  return (id: number, rows: Subtask[]) => {
+    const cards = new Map(rows.filter(task => (anchors.get(task.id) ?? id) === id).map(task => [task.id, task]));
+    for (const task of groups.get(id)?.flat() ?? []) cards.set(task.id, task);
+    return [...cards.values()];
+  };
+}
+
 // Suppress only callbacks covered by a later receipt. A pending user gate or
 // attached media must remain accessible even when the chain has moved on.
 export function aggregatePlans(turns: Turn[]) {

@@ -16,7 +16,6 @@ from backend.plugins.sdk import (
     ActionResult,
     DeliveryResult,
     PluginBase,
-    _invocation,
 )
 
 logger = logging.getLogger(__name__)
@@ -125,6 +124,8 @@ class ToolBridge:
         if not Draft202012Validator(tool["parameters"]).is_valid(args):
             raise PluginError("插件工具参数无效")
         args = secrets.redact_data(args)
+        from backend.plugins.sdk import _invocation
+
         entry = [getattr(package, "generation", None), tool, dict(args)]
         token = _invocation.set(entry)
         try:

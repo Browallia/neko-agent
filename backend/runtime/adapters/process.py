@@ -131,33 +131,6 @@ async def wait_or_cancel(operation: Awaitable[T], cancel_event: asyncio.Event | 
         await asyncio.gather(pending, cancelled, return_exceptions=True)
 
 
-_reapers = set()
-EXIT_TIMEOUT = 2.0
-
-
-def _reaper(coro):
-    from backend.runtime.live_runner import track_process
-
-    task = track_process(asyncio.create_task(coro))
-    _reapers.add(task)
-
-    def finished(handle):
-        _reapers.discard(handle)
-        if not handle.cancelled():
-            handle.exception()
-
-    task.add_done_callback(finished)
-    return task
-
-
-async def bounded_cleanup(coro, seconds):
-    """Stop waiting even if a transport ignores cancellation. Retain the handle."""
-    task = _reaper(coro)
-    _, remaining = await asyncio.wait({task}, timeout=seconds)
-    if remaining:
-        task.cancel()
-
-
 async def terminate_process_group(
     proc: asyncio.subprocess.Process, *, grace: float = 0.8
 ) -> None:
@@ -188,44 +161,28 @@ async def terminate_process_group(
             # Even cancellation or a failed wait must release captured pipes.
             proc._transport.close()
         return
-
-    def send(sig):
+    if proc.returncode is None:
         try:
-            os.killpg(proc.pid, sig)
+            os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         except PermissionError:
-            if proc.returncode is None:
-                with suppress(ProcessLookupError, PermissionError):
-                    (proc.terminate if sig == signal.SIGTERM else proc.kill)()
-
-    async def drain(pipe):
-        with suppress(OSError, RuntimeError):
-            while await pipe.read(65536):
+            with suppress(ProcessLookupError):
+                proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=grace)
+        except TimeoutError:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
                 pass
-
-    deadline = asyncio.get_running_loop().time() + EXIT_TIMEOUT
-    waiter = _reaper(proc.wait())
-    pipes = [pipe for pipe in (proc.stdout, None if hasattr(proc, "stderr_tail") else proc.stderr)
-             if pipe is not None]
-    readers = [_reaper(drain(pipe)) for pipe in pipes]
-    try:
-        if proc.returncode is None:
-            send(signal.SIGTERM)
-            await asyncio.wait({waiter}, timeout=min(grace, EXIT_TIMEOUT / 2))
-    finally:
-        # A descendant may ignore TERM even after its leader exits.
-        send(signal.SIGKILL)
-    _, pending = await asyncio.wait([waiter, *readers], timeout=max(0, deadline - asyncio.get_running_loop().time()))
-    if pending:
-        for pipe in pipes:
-            transport = getattr(pipe, "_transport", None)
-            if transport:
-                transport.close()
-        for reader in readers:
-            reader.cancel()
-        # Keep the real wait handle registered. An unconfirmed process
-        # exit must still isolate the owner after its caller returns.
+            except PermissionError:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+    # The leader may exit on TERM while a descendant ignores it.
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    await _drain_process(proc)
 
 
 async def _drain_process(proc: asyncio.subprocess.Process) -> None:
@@ -268,10 +225,7 @@ async def managed_process(
         proc = await asyncio.shield(spawn)
     except asyncio.CancelledError:
         # The OS may already have spawned the leader before asyncio returns its handle.
-        async def late_exit():
-            await terminate_process_group(await spawn)
-
-        await asyncio.wait({_reaper(late_exit())}, timeout=EXIT_TIMEOUT)
+        await terminate_process_group(await spawn)
         raise
     stderr_task = None
     try:
@@ -289,7 +243,7 @@ async def managed_process(
             stderr_task = asyncio.create_task(drain_stderr(), context=Context())
         yield proc
     finally:
-        reap = _reaper(terminate_process_group(proc))
+        reap = asyncio.create_task(terminate_process_group(proc))
         try:
             await asyncio.shield(reap)
         finally:

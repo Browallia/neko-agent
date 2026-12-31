@@ -28,6 +28,7 @@ CTL = [sys.executable, "-m", "backend.ops.server_ctl"]
 TOKEN = "restart-test-token"
 SUBTASK_RUNNER = """
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -49,22 +50,27 @@ async def run(task, *args, **kwargs):
     ))
     # Simulate a native CLI shell in the real managed process group.
     env = cli_env({**subtask_env(task["id"]), "PYTHONPATH": os.environ["PYTHONPATH"]})
-    async with managed_process(
-        [sys.executable, "-m", "backend.ops.server_ctl", "restart", "--wait-idle", "8"],
-        os.getcwd(), env, stderr=asyncio.subprocess.PIPE,
-    ) as process:
-        assert await process.wait() != 0
-        assert b"requires user approval" in await process.stderr.read()
-        Path("worker-denied").touch()
-        decision = get_policy_engine().evaluate("run_command", {"command": "rm -rf ./test-directory"})
-        grant = await get_approval_broker().request_and_wait("run_command", decision, ttl_override=12)
-        assert grant.approved
-        async with asyncio.timeout(30 if sys.platform == "win32" else 6):
-            while not Path("subtask-may-finish").exists():
-                await asyncio.sleep(0.04)
+    for flags, exit_code in [(["--delay", "5", "--detach"], 1), ([], 0)]:
+        async with managed_process(
+            [sys.executable, "-m", "backend.ops.server_ctl", "restart", *flags],
+            os.getcwd(), env, stdout=asyncio.subprocess.PIPE,
+        ) as process:
+            assert await process.wait() == exit_code
+            suggested = json.loads(await process.stdout.read())
+            assert suggested["status"] == "restart_suggested"
+            assert "No restart was scheduled" in suggested["message"]
+            assert ("cannot use --delay" in suggested["message"]) == bool(flags)
+    Path("worker-denied").touch()
+    decision = get_policy_engine().evaluate("run_command", {"command": "rm -rf ./test-directory"})
+    grant = await get_approval_broker().request_and_wait("run_command", decision, ttl_override=12)
+    assert grant.approved
+    async with asyncio.timeout(30):
+        while not Path("subtask-may-finish").exists():
+            await asyncio.sleep(0.04)
     return runners.RunnerResult(text=(
-        "Restart suggested by test subtask.\\n<closeout>\\nstatus: partial\\nblocker_kind: none\\n"
-        "answer: Restart suggested by test subtask.\\nrisk: New instance health check is pending.\\n</closeout>"
+        "Restart suggested by test subtask.\\n<closeout>\\nstatus: partial\\nblocker_kind: human_gate\\n"
+        "activation: restart_suggested\\nanswer: Restart suggested by test subtask.\\n"
+        "verified: pytest 12 passed\\n</closeout>"
     ))
 
 original_startup = Server.startup
@@ -98,6 +104,42 @@ def until(check, timeout=30 if process_control.IS_WINDOWS else 10):
             return result
         time.sleep(0.04)
     pytest.fail("condition did not become true before timeout")
+
+
+def test_worker_restart_suggestion_uses_authenticated_control_without_scheduling(tmp_path, monkeypatch):
+    runtime.write_json(tmp_path / "server.json", {"pid": os.getpid(), "started_at": "test"})
+    monkeypatch.setattr(server_ctl, "schedule", lambda *_, **__: pytest.fail("unexpected restart schedule"))
+
+    async def send(secret):
+        payload = {
+            "action": "restart", "started_at": "test", "control_secret": secret,
+            "triggered_by_subtask_id": 42, "wait_idle": 0, "delay": 5, "timeout": 30,
+            "force": False, "force_kill": False,
+        }
+        reader = asyncio.StreamReader()
+        reader.feed_data(json.dumps(payload).encode() + b"\n")
+        replies = []
+
+        async def drain():
+            pass
+
+        writer = SimpleNamespace(write=replies.append, drain=drain, close=lambda: None)
+        await server_ctl.handle_control(tmp_path, ("standalone", []), reader, writer, control_secret=TOKEN)
+        return json.loads(replies[0])
+
+    async def run():
+        subscription = events.subscribe()
+        try:
+            assert await send("unauthorized") == {"error": "unauthorized control request"}
+            assert subscription[1].empty()
+            reply = await send(TOKEN)
+            assert reply["status"] == "restart_suggested" and "cannot use --delay" in reply["message"]
+            assert await asyncio.wait_for(subscription[1].get(), 1) == {"type": "restart_suggested", "id": 42}
+        finally:
+            events.unsubscribe(subscription)
+
+    asyncio.run(run())
+    assert not server_ctl.restart_status(tmp_path)
 
 
 def test_runner_cli_port_reaches_mcp_callbacks(monkeypatch, tmp_path):
@@ -364,8 +406,15 @@ class Backend:
             return runtime.read_json(self.runtime / "restart_status.json")
         return {}
 
-    def phase(self, *statuses):
-        return until(lambda: self.status() if self.status().get("status") in statuses else None)
+    def phase(self, *statuses, **wait_options):
+        def reached():
+            state = self.status()
+            return state if state.get("status") in statuses else None
+
+        try:
+            return until(reached, **wait_options)
+        except pytest.fail.Exception:
+            pytest.fail(f"did not reach {statuses}; last restart state: {self.status()}")
 
     def detached_groups(self):
         # Do not rely on the HTTP endpoint still being up. Both records live
@@ -390,7 +439,6 @@ class Backend:
 
     def close(self):
         groups = {self.old.pid} if self.old else set()
-        killed = set()
         try:
             if process_control.IS_WINDOWS:
                 if self.old:
@@ -400,24 +448,18 @@ class Backend:
                 # Always reap known groups, even if a helper disappears while
                 # inspecting it. Recheck after TERM for a late replacement.
                 try:
-                    # Reap an exited direct child before signalling its group.
-                    # Darwin returns EPERM for a group containing only a zombie.
-                    if self.old:
-                        self.old.poll()
                     groups.update(self.detached_groups())
                 finally:
                     for group in groups:
                         with suppress(ProcessLookupError, PermissionError):
                             os.killpg(group, sig)
-                            if sig == signal.SIGKILL:
-                                killed.add(group)
                 if sig == signal.SIGTERM:
                     time.sleep(0.35)
         finally:
             self.job.close()
             self.http.close()
             if self.old:
-                if not process_control.IS_WINDOWS and self.old.pid not in killed and self.old.poll() is None:
+                if not process_control.IS_WINDOWS and self.old.poll() is None:
                     with suppress(ProcessLookupError, PermissionError):
                         os.killpg(self.old.pid, signal.SIGKILL)
                 self.old.wait(timeout=3)
@@ -501,6 +543,7 @@ def test_idle_control_connection_does_not_block_other_clients(backend):
         assert json.loads(idle.recv(4096)) == {"error": "unknown control action"}
 
 
+@pytest.mark.slow
 def test_busy_restart_records_deferral_and_returns_failure(backend):
     old = backend.start([sys.executable, "-c", """
 from backend.ops.server_runner import main
@@ -554,6 +597,7 @@ def test_expired_drain_wakes_chat_and_allows_admission(monkeypatch):
     asyncio.run(check())
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("end", ["cancel", "crash", "chat"])
 def test_restart_api_cancels_or_recovers_from_helper_crash(backend, end):
     backend.start([sys.executable, "-c", """
@@ -663,6 +707,7 @@ def test_restart_build_drift_and_status_are_broadcast(monkeypatch, tmp_path):
     asyncio.run(check())
 
 
+@pytest.mark.slow
 def test_force_kill_replaces_a_server_that_ignores_sigterm(backend):
     pidfd = server_ctl.open_pidfd(os.getpid())
     if pidfd is not None:
@@ -702,6 +747,7 @@ def test_force_kill_without_pidfd_never_requests_stop(tmp_path, monkeypatch):
         server_ctl.run_restart(None, tmp_path, record, {}, options, ("standalone", []))
 
 
+@pytest.mark.slow
 def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     old = backend.start([sys.executable, "-c", SUBTASK_RUNNER])
     response = backend.http.post(
@@ -712,6 +758,20 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     task_id = response.json()["id"]
     until(lambda: (backend.cwd / "worker-denied").exists())
     assert not backend.status() and not backend.health()["draining_for_restart"]
+    assert backend.health()["pid"] == old["pid"]
+    # A proposal ID cannot authorize a delayed worker restart, and a forged
+    # proposal never starts the helper even without --delay.
+    record = runtime.read_json(backend.runtime / "server.json")
+    payload = {
+        "action": "restart", "wait_idle": 0, "delay": 5, "timeout": 30,
+        "force": False, "force_kill": False, "triggered_by_subtask_id": task_id,
+        "proposal_id": "not-approved",
+    }
+    with pytest.raises(server_ctl.RestartError, match="immediate graceful restart"):
+        server_ctl.request(record, payload)
+    with pytest.raises(server_ctl.RestartError, match="worker approval missing"):
+        server_ctl.request(record, {**payload, "delay": 0})
+    assert not backend.status()
 
     def approvals():
         response = backend.http.get("/api/approvals", headers=backend.auth, params={"status": "pending"})
@@ -731,7 +791,9 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
                                  json={"decision": "once"})
     assert resolved.status_code == 200, resolved.text
     until(lambda: backend.health()["active_subtasks"] == 1)
-    assert backend.ctl("restart", "--detach").returncode == 0
+    idle_timeout, phase_timeout = 20, 20
+    restart = backend.ctl("restart", "--detach", "--wait-idle", str(idle_timeout), "--timeout", str(phase_timeout))
+    assert restart.returncode == 0, restart.stdout + restart.stderr
     pending = backend.phase("restart_pending")
     if process_control.IS_WINDOWS:
         assert pending["helper_pid"] != old["pid"] and pending["helper_pid"] in backend.job.process_ids()
@@ -739,7 +801,9 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
         assert os.getsid(pending["helper_pid"]) == pending["helper_pid"]
         assert os.getpgid(pending["helper_pid"]) != os.getpgid(old["pid"])
     (backend.cwd / "subtask-may-finish").touch()
-    status = backend.phase("verified", "failed")
+    # The helper has separate deadlines for idleness, shutdown and replacement.
+    # Observe every terminal outcome rather than masking a deferral as a timeout.
+    status = backend.phase(*runtime.TERMINAL, timeout=idle_timeout + 2 * phase_timeout + 5)
     assert status["status"] == "verified", status
     assert status["mode"] == "standalone"
     assert status["new_pid"] != old["pid"]
@@ -748,10 +812,12 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     task = backend.http.get(f"/api/subtasks/{task_id}", headers=backend.auth).json()
     assert (task["status"], task["attempt"]) == ("done", 1)
     execution = backend.http.get(f"/api/subtasks/{task_id}/execution", headers=backend.auth)
-    assert execution.status_code == 200 and execution.json()["delivery_status"] == "partial"
+    assert execution.status_code == 200 and execution.json()["delivery_status"] == "done"
+    assert execution.json()["blocker_kind"] == "none"
     messages = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
     message = next(turn for turn in messages if turn["id"] == task["message_id"])
     assert "Restart suggested by test subtask." in message["reply"]
+    assert message["decision"] is None
 
     def continued():
         turns = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
@@ -780,6 +846,7 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
         assert variables["PERSONAL_AGENT_TOKEN"] == TOKEN
 
 
+@pytest.mark.slow
 def test_hook_runs_detached_and_can_replace_server(backend):
     hook = backend.cwd / "hook with spaces.py"
     hook.write_text("""
@@ -831,6 +898,7 @@ def test_hook_failure_records_exit_and_leaves_old_server(backend):
     assert backend.health()["pid"] == old["pid"]
 
 
+@pytest.mark.slow
 def test_failed_replacement_preserves_log_and_can_roll_back(backend):
     config = backend.home / "server.env"
     content = 'NEKO_TEST_CONFIG="test from server.env"\n'

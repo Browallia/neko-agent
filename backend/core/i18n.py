@@ -116,6 +116,9 @@ MESSAGES = {
         "\n\n> ⚠️ **系统核验提示**：部分写入操作未能确认成功，请核实状态。",
         "\n\n> **Verification:** Some changes could not be verified.",
     ),
+    "write.preference_saved": ("已保存为长期偏好。", "Saved as a long-term preference."),
+    "write.preference_unchanged": ("这条长期偏好已是最新内容，不用再改。", "This preference is already up to date."),
+    "write.preference_skipped": ("已保留原来的长期偏好。", "Your long-term preferences were left unchanged."),
     "write.preference_failed": ("偏好写入未成功", "Could not save the preference"),
     "write.failures": (
         "\n偏好操作中出现失败：{details}",
@@ -163,22 +166,6 @@ MESSAGES = {
     "chat.timeout": (
         "模型调用超时，本轮已结束。可点击重试。",
         "The model request timed out. Please retry.",
-    ),
-    "chat.quota_exhausted": (
-        "{provider} 当前模型的额度已用完。请切换模型，或等额度恢复后重试。",
-        "The current model on {provider} is out of quota. Switch models or retry after the quota resets.",
-    ),
-    "chat.login_required": (
-        "{provider} 登录已失效，请重新登录后重试。",
-        "Sign in to {provider} again before retrying.",
-    ),
-    "chat.model_unavailable": (
-        "{provider} 当前模型不可用，请检查模型权限或切换模型。",
-        "This model on {provider} is unavailable. Check access or switch models.",
-    ),
-    "chat.temporary": (
-        "{provider} 暂时无法连接或请求过于频繁，请稍后重试。",
-        "{provider} is temporarily unreachable or rate-limited. Please retry later.",
     ),
     "chat.provider_error": (
         "{provider} 调用失败，请检查登录、模型权限或网络。",
@@ -384,6 +371,13 @@ MESSAGES = {
     "dream.accepted": ("已接受", "Accepted"),
     "dream.rejected": ("已忽略", "Dismissed"),
     "dream.unavailable": ("状态未知", "Status unknown"),
+    "memory.conflict_behavior": ("请核对相冲突的回复偏好。", "Review conflicting reply preferences."),
+    "memory.conflict_profile": ("点击查看并核对相冲突的个人记录", "Review conflicting personal notes"),
+    "memory.conflict_pair": ("「{a}」与「{b}」存在冲突", '“{a}” and “{b}” conflict'),
+    "memory.conflict_shared": ("「{a}」与另外 {n} 条规则存在冲突", '“{a}” conflicts with {n} other rules'),
+    "memory.conflict_groups": ("涉及「{a}」「{b}」等 {n} 组规则", '{n} pairs, including “{a}” and “{b}”'),
+    "memory.conflict_review": ("有几条偏好可能互相矛盾，请核对", "Check preferences that may contradict each other"),
+    "memory.conflict_changed": ("偏好已有变更，请刷新后再核对。", "Preferences changed. Refresh before reviewing again."),
     "dream.conflicts": ("记忆冲突待核对：", "Memory conflicts to check: "),
     "dream.overview": ("整理概览", "Overview"),
     "dream.summary": (

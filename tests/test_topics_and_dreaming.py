@@ -34,6 +34,7 @@ def add_subtask(db, now, source, anchor, callback, result):
     ).lastrowid
 
 
+@pytest.mark.real_storage_init
 def test_topic_migration_is_idempotent_and_filters_callback(env_home):  # noqa: F811
     now = datetime.now().astimezone()
     with storage.database() as db:
@@ -191,7 +192,7 @@ def test_dream_reclassifies_before_reporting_and_refreshes_manual_briefing(
 
 
 def test_fallback_grouping_and_topic_api(client, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     now = datetime.now().astimezone()
     with storage.database() as db:
         mid = add_turn(
@@ -352,7 +353,7 @@ def test_model_clustering_accepts_only_eligible_unlocked_same_space_turns(
             ]
         }
 
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     stats = topics.cluster_space_topics(
         "daily", now=now, adapter=MockRuntimeAdapter(respond)
     )
@@ -372,7 +373,7 @@ def test_model_clustering_accepts_only_eligible_unlocked_same_space_turns(
 
 
 def test_dream_report_filters_current_and_historical_topics(client, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     now = datetime.now().astimezone()
     cutoff = now - timedelta(hours=24)
     with storage.database() as db:
@@ -523,7 +524,7 @@ def test_dream_report_reconciles_tasks_without_rewriting_snapshot(client):  # no
 def test_dream_clustering_does_not_reopen_done_topics_with_only_old_evidence(
     env_home, monkeypatch
 ):
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     now = datetime.now().astimezone()
     with storage.database() as db:
         old = now - timedelta(hours=49)
@@ -559,7 +560,7 @@ def test_dream_clustering_does_not_reopen_done_topics_with_only_old_evidence(
 def test_dream_clustering_leaves_state_transitions_to_reconciliation_and_decay(
     env_home, monkeypatch, suggested, stored
 ):
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     now = datetime.now().astimezone()
     old = now - timedelta(hours=49)
     with storage.database() as db:
@@ -596,7 +597,7 @@ def test_dream_clustering_leaves_state_transitions_to_reconciliation_and_decay(
 def test_dream_clustering_reopens_topic_with_recent_running_subtask(
     env_home, monkeypatch, use_last_activity
 ):
-    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(aux_llm, "routes", lambda **kwargs: [])
     now = datetime(2026, 12, 19, 4, tzinfo=UTC)
     recent = now - timedelta(minutes=5)
     old = now - timedelta(days=15)

@@ -10,11 +10,11 @@ from backend.runtime import aux_llm, closeout, subtask_review, subtasks
 
 
 @pytest.fixture
-def task_env(monkeypatch, tmp_path):
+def task_env(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         mid = db.execute(
             """INSERT INTO messages(domain,content,reply,created_at,archived)
@@ -404,7 +404,8 @@ def test_merge_done_resets_stale_blocker_but_retains_findings_and_new_blockers(l
     assert merged["status"] == "done"
     assert merged["blocker_kind"] == latest_blocker.get("blocker_kind", "none")
     assert (merged["risk"], merged["verified"], merged["artifacts"]) == ("发现 2 项 P1", "pytest failed", "检查清单")
-    assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == "partial"
+    expected = "partial" if latest_blocker.get("blocker_kind") == "env_sandbox" else "done"
+    assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == expected
 
 
 @pytest.mark.parametrize(("verified", "summary"), [

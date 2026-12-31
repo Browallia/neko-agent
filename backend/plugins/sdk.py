@@ -27,8 +27,6 @@ if TYPE_CHECKING:
     from fastapi import APIRouter
 
     from backend.core.attention import AttentionInbox
-    from backend.runtime.live_input import LiveSession
-    from backend.runtime.live_operations import Operation
 
 
 SDK_API_VERSION = "1.5"
@@ -379,7 +377,6 @@ class RuntimeExecutionPort:
     # Legacy clients switch refs before receiving a durable confirmation.
     supports_session_followup = False
     supports_followup_confirmation = True
-    live_input_version = 1
     executor: Callable | None = None
     _owners: Any = field(default=None, repr=False, kw_only=True)
     _authorized: Callable[[str], bool] | None = field(default=None, repr=False, kw_only=True)
@@ -395,9 +392,10 @@ class RuntimeExecutionPort:
         generation = self._owners.generation
         if current and current[0] is generation:
             _, tool, args = current
+            owner_key = tool.get("owner_binding", {}).get("id")
             expected = {"none": "read", "write": "link"}.get(tool.get("side_effect", "none"))
             if (expected == operation and args.get("session_id") == session_id and isinstance(session_id, str)
-                    and args.get("project_id") == project_id and tool.get("owner_binding", {}).get("id") == "project_id"):
+                    and owner_key and args.get(owner_key) == project_id):
                 if self._owners.caller_owner():
                     epoch = self._owners.references().get(session_id)
                     if epoch and generation.codex_epochs.current(project_id, session_id) == epoch:
@@ -412,6 +410,21 @@ class RuntimeExecutionPort:
             raise PermissionError("未授权查阅本机 Codex 会话")
         self._owners.owner(project_id)
         self._owners.generation.codex_epochs.invalidate(project_id, session_id.lower())
+
+    supports_readonly_followup = True
+
+    def codex_session_choices(self, *, query="", workdirs=(), offset=0, preview=None):
+        """Metadata for an interactive picker. Never available to model tools or events."""
+        from backend.runtime import session_input
+        from backend.runtime.codex_sessions import choices
+
+        if not self._owners or not self._owners.active() or not session_input.picker(self._owners.generation.package):
+            raise PermissionError("请在工作台中选择会话")
+        home = self.codex_history_home()
+        result = choices(home, query, workdirs, offset, preview)
+        if home != self.codex_history_home() or not self._owners.active():
+            raise PermissionError("会话访问权限已变化")
+        return result
 
     def codex_history_home(self) -> Path:
         """Resolve the history directory only for a currently authorized reader."""
@@ -430,57 +443,19 @@ class RuntimeExecutionPort:
         return redact_secret_fields(inspect_repository(path, branches=branches, source=source))
 
     async def run_turn(self, task, context_messages, on_progress, cancel_event, *args, **kwargs):
-        """For live sessions pass owner_id, request_id and execution_id from start().
-
-        Cancellation raises CancelledError. Treat meta.provisional as progress
-        only. Persist a final reply inside LiveSession.finish(), including the
-        plugin's execution receipt. Never bind a thread from a progress event.
-        """
         from backend.runtime import runners
 
         task = dict(task)
         if {"owner", "_lead", "_plugin_mcp"}.intersection(task):
             raise PermissionError("运行身份和工具由宿主指定")
+        executor = self.executor or runners.run_subtask
         if "owner_id" in task:
             if self._owners is None:
                 raise PermissionError("插件没有独立会话权限")
             return await self._owners.run(
-                self.executor, task, context_messages, on_progress, cancel_event, *args, **kwargs
+                executor, task, context_messages, on_progress, cancel_event, *args, **kwargs
             )
-        return await (self.executor or runners.run_subtask)(task, context_messages, on_progress, cancel_event, *args, **kwargs)
-
-    @property
-    def supports_live_input(self) -> bool:
-        """Current owner protocol. bind_session_input remains for older clients."""
-        return self._owners is not None
-
-    async def wait_owner_ready(self):
-        """Called by the plugin worker, never from inside the load hook itself."""
-        if self._owners and self._owners.generation.loading:
-            await self._owners.generation.owner_ready.wait()
-        if not self._owners or not self._owners.active():
-            raise PermissionError("项目插件未启用")
-
-    def live_session(self, owner_id: str) -> LiveSession:
-        """Owner session protocol v1.
-
-        prepare -> commit plugin message -> confirm -> next_batch/start ->
-        run_turn -> finish. Methods on the returned handle are synchronous.
-        Keep plugin transactions short and never acquire a host guard inside
-        one. See LiveSession for retry, stop and recovery semantics.
-        """
-        from backend.runtime.live_input import LiveSession
-
-        if not self.supports_live_input:
-            raise PermissionError("项目即时输入未启用")
-        return LiveSession(self._owners, owner_id)
-
-    def live_operation(self) -> Operation | None:
-        """Only available inside a live, authorized, side-effecting owner tool."""
-        from backend.runtime.live_operations import current
-
-        op = current.get()
-        return op if op and op.owner == self.caller_owner() else None
+        return await executor(task, context_messages, on_progress, cancel_event, *args, **kwargs)
 
     def followup_request_id(self) -> str | None:
         """Stable 32-hex ID during an approved continue_work tool invocation only.
@@ -502,16 +477,7 @@ class RuntimeExecutionPort:
         """Idempotently revoke active or pending refs on cancellation."""
         from backend.runtime import session_input
 
-        if not self._owners:
-            return False
-        owner = self._owners.owner(owner_id)
-        operation = self.live_operation()
-        if self.caller_owner() and operation is None:
-            from backend.runtime.live_input import migrated
-
-            if migrated(owner):
-                raise PermissionError("当前工具没有修改关注的权限")
-        return session_input.revoke_followup(owner, followup_id, operation=operation)
+        return bool(self._owners and session_input.revoke_followup(self._owners.owner(owner_id), followup_id))
 
     def bind_session_input(self, owner_id: str, request_id: str, text: str) -> bool:
         """Match one queued message to the current host request. No ambient grant."""
@@ -581,6 +547,25 @@ class RuntimeExecutionPort:
         from backend.runtime import runners
 
         return runners.available_routes()
+
+    supports_input_batch = True
+
+    @property
+    def owner_tools_enabled(self) -> bool:
+        """Whether the user permits explicit local-tool requests for this plugin."""
+        return bool(self._owners and self._owners.tools_enabled())
+
+    def supports_owner_resume(self, provider: str) -> bool:
+        """Whether independent turns can bind and resume a native thread."""
+        from backend.runtime.runners import supports_owner_resume
+
+        return supports_owner_resume(provider)
+
+    def available_owner_routes(self) -> dict[str, list[str]]:
+        """Return runnable independent-session routes, without granting execution."""
+        from backend.runtime import runners
+
+        return {key: models for key, models in self.available_routes().items() if runners.supports_owner(key)}
 
     def supported_efforts(
         self, routes: Mapping[str, Sequence[str]]

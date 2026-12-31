@@ -51,7 +51,7 @@ class MockRuntimeAdapter:
 
 
 @pytest.fixture
-def env_home(monkeypatch, tmp_path):
+def env_home(monkeypatch, tmp_path, init_test_db):
     root = tmp_path / "pa_semantic"
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
@@ -61,7 +61,7 @@ def env_home(monkeypatch, tmp_path):
     monkeypatch.setattr(web, "LAN", None)
     monkeypatch.setattr(preferences, "read", lambda: "")
     monkeypatch.setattr(organizer, "submit", lambda turn: None)
-    storage.init()
+    init_test_db()
     return root
 
 

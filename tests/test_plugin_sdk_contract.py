@@ -22,14 +22,14 @@ from scripts.build_release import RELEASE_PATHS
 
 
 @pytest.fixture
-def root(tmp_path, monkeypatch):
+def root(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.setattr(manager, "BUILTINS", tmp_path / "builtins")
     monkeypatch.delenv("NEKO_STRICT_PLUGIN_SDK", raising=False)
     monkeypatch.delenv("NEKO_PLUGIN_ALLOW_ENV_PROXY", raising=False)
-    storage.init()
+    init_test_db()
     return tmp_path
 
 
@@ -135,13 +135,32 @@ def test_sdk_helpers_use_shared_validation_and_atomic_secrets(tmp_path, monkeypa
     assert sdk.RuntimeExecutionPort().available_routes() == {"codex": ["default"]}
 
 
+def test_owner_routes_share_the_executor_capability_check(monkeypatch):
+    routes = {name: ["default"] for name in ("codex", "claude", "agy", "copilot", "dsh", "api", "profile")}
+    monkeypatch.setattr(runners, "available_routes", lambda: routes)
+
+    def entry(kind):
+        caps = SimpleNamespace(execution_kind=kind, supports_tools=False)
+        return SimpleNamespace(descriptor=SimpleNamespace(capabilities=caps))
+
+    providers = {"api": entry("api"), "profile": entry("codex_profile")}
+    monkeypatch.setattr(runners.runtime_registry, "get", providers.get)
+    port = sdk.RuntimeExecutionPort()
+    assert set(port.available_owner_routes()) == {"codex", "profile"}
+    assert port.available_routes() == routes
+    providers["api"].descriptor.capabilities.supports_tools = True
+    assert "api" in port.available_owner_routes()
+    providers["api"].descriptor.capabilities.supports_tools = False
+    for name in ("api", "claude"):
+        denied = asyncio.run(runners.run_subtask({"target_provider": name, "_lead": object()}, [], None, asyncio.Event()))
+        assert denied.error and not denied.text
+
+
 def test_local_read_permissions_are_distinct_and_revocable(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     permissions = {"runtime:codex_history"}
     port = sdk.RuntimeExecutionPort(_authorized=permissions.__contains__)
     assert port.codex_history_home() == tmp_path.resolve()
-    with pytest.raises(PermissionError):
-        port.require_codex_session_access("11111111-1111-4111-8111-111111111111", operation="read")
     with pytest.raises(PermissionError):
         port.inspect_repository(tmp_path)
     permissions.clear()

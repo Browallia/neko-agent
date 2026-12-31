@@ -1,7 +1,7 @@
 """Provider-agnostic local tools, security guardrails, and extensible ToolRegistry.
 
 Designed for OpenAI-compatible API subtask loops and future thin MCP client adapters.
-Commands run inside a workspace sandbox.
+POSIX commands use a workspace sandbox; native Windows uses approval and process guardrails.
 """
 
 import asyncio
@@ -17,13 +17,15 @@ import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from backend.core import config, fs_security, process_control
 from backend.core.i18n import t
+from backend.runtime import _windows_command
+from backend.runtime.adapters.process import terminate_process_group
 from backend.runtime.development import TOOL_ROOTS, environment
 from backend.runtime.tool_output import (
     ARTIFACT_TTL,
@@ -37,10 +39,11 @@ from backend.runtime.tool_output import (
     format_tool_output,
     redact_output,
 )
+from backend.safety import policy as safety_policy
 from backend.safety.secret_detector import SECRET, redact_secrets
 
 TOOL_ERROR_PREFIX = "工具错误"
-TOOL_ERROR_PREFIXES = (TOOL_ERROR_PREFIX, "命令执行失败", "Tool error:", "Command failed:")
+TOOL_ERROR_PREFIXES = (TOOL_ERROR_PREFIX, "安全策略禁止执行：", "用户拒绝执行该操作：", "命令执行失败", "Tool error:", "Command failed:")
 COMMAND_OUTPUT_BYTES = 256 * 1024
 ENV_LIMIT = 65536
 DEFAULT_COMMAND_TIMEOUT = 30.0
@@ -61,7 +64,8 @@ _SECRET_ENV_KEY = re.compile(
 )
 _ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$")
 _ENV_CMD_REF = re.compile(
-    r"(?:^|[\s=<>:;,(\[\{])([^\s;&|),:\]\}']*?/)?(\.env(?:\.[A-Za-z0-9_-]+)?)(?=$|[\s;&|),:\]\}'])"
+    r"(?:^|[\s=<>:;,(\[\{])([^\s;&|),\]\}']*?[/\\])?(\.env(?:rc|\.[A-Za-z0-9_-]+)?)(?=$|[\s;&|),:\]\}'])",
+    re.IGNORECASE,
 )
 _STRIPPED_ENV_KEYS = {
     "AGENT_TOKEN",
@@ -183,6 +187,7 @@ class ToolRegistry:
         self._sanitizers: list[Callable[[str], str]] = []
         self._workdir = str(Path(workdir).expanduser().resolve()) if workdir else None
         self._safety_enabled = safety_enabled
+        self._local_sandbox: str | None = None
         self.context_window = context_window
         if sanitizer is not None:
             self._sanitizers.append(sanitizer)
@@ -224,6 +229,7 @@ class ToolRegistry:
         call: dict[str, Any],
         on_progress: ProgressCallback | None = None,
         cancel_event: asyncio.Event | None = None,
+        *, before_call=None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
@@ -249,7 +255,8 @@ class ToolRegistry:
             ctx = get_safety_context()
             if self.get("read_file") and ctx.subtask_id:
                 scope = f"subtask:{ctx.subtask_id}"
-            if self._safety_enabled:
+            windows_command = process_control.IS_WINDOWS and name == "run_command" and spec.source == "local"
+            if self._safety_enabled or windows_command:
                 from backend.safety.broker import get_approval_broker
                 from backend.safety.policy import (
                     SafetyContext,
@@ -259,6 +266,10 @@ class ToolRegistry:
                 eff_cwd = self._workdir or ctx.workdir
                 eff_adapter = "mcp" if spec.source == "mcp" else (ctx.adapter or "local")
                 policy = get_policy_engine()
+                sandbox = self._local_sandbox if spec.source == "local" else None
+                if name == "run_command" and sandbox == "danger-full-access":
+                    # File-tool permissions never expand the API shell's workspace policy.
+                    sandbox = "workspace-write"
                 decision = policy.evaluate(
                     name,
                     args,
@@ -266,8 +277,18 @@ class ToolRegistry:
                     session_key=ctx.session_key,
                     adapter=eff_adapter,
                     source=spec.source,
+                    sandbox=sandbox,
                     risk_hint=spec.risk_hint,  # type: ignore[arg-type]
                 )
+                if windows_command and decision.level in ("L0", "L1"):
+                    from backend.core.storage import web_search_settings
+
+                    if not web_search_settings().full_access:
+                        if decision.level == "L0":
+                            decision = replace(decision, level="L1", rule_id="windows.unsandboxed_command",
+                                               summary=t("subtask.command_permission"), suggested_rule=None)
+                        elif decision.suggested_rule is not None:
+                            decision = replace(decision, suggested_rule=None)
                 if decision.level == "L3":
                     broker = get_approval_broker()
                     broker.record_audit(
@@ -289,6 +310,8 @@ class ToolRegistry:
                     )
                     return self.sanitize(f"安全策略禁止执行：{decision.summary}")
                 if decision.level in ("L1", "L2"):
+                    if windows_command and self.sanitize(decision.preview) != args.get("command"):
+                        raise PermissionError("无法完整显示待确认的命令，请缩短命令并移除敏感内容")
                     broker = get_approval_broker()
                     eff_ctx = SafetyContext(
                         scope_type=ctx.scope_type,
@@ -315,13 +338,16 @@ class ToolRegistry:
                             f"用户拒绝执行该操作：{grant.reason or '未获批准'}"
                         )
                     current = policy.evaluate(name, args, cwd=eff_cwd, session_key=ctx.session_key,
-                                              adapter=eff_adapter, source=spec.source, risk_hint=spec.risk_hint)
+                                              adapter=eff_adapter, source=spec.source, risk_hint=spec.risk_hint,
+                                              sandbox=sandbox)
                     if current.level == "L3" or not broker.verify_and_consume_token(
                         grant.token, current.fingerprint, action=name, payload=args, attempt=ctx.subtask_attempt,
                         resource=current.canonical_resource,
                     ):
                         return self.sanitize(f"{TOOL_ERROR_PREFIX}：审批一次性令牌无效或已过期")
 
+            if before_call is not None:
+                await before_call()
             if on_progress is not None:
                 label = (
                     spec.progress(args)
@@ -455,10 +481,17 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
 class LocalTools:
     """High-leverage local primitives with secret-file and dangerous-command guardrails."""
 
-    def __init__(self, workdir: str | Path, env: dict[str, str] | None = None, *, development=False, git_dir=None):
+    def __init__(
+        self, workdir: str | Path, env: dict[str, str] | None = None, *,
+        development=False, git_dir=None, sandbox="workspace-write",
+    ):
+        self.sandbox = safety_policy.effective_local_sandbox(sandbox)
         self.git_dir = Path(git_dir) if git_dir else None
         self.development = development
-        self.base = Path(workdir).expanduser().resolve()
+        base = Path(workdir).expanduser().absolute()
+        if process_control.IS_WINDOWS:
+            _windows_command.reject_reparse(base)
+        self.base = base.resolve()
         home = Path.home()
         raw_env = dict(os.environ if env is None else env)
         self.secret_paths = {
@@ -500,6 +533,9 @@ class LocalTools:
                 home / ".personal-agent/audit",
             }
         )
+        if process_control.IS_WINDOWS:
+            self.sensitive_paths.update(config.ROOT / name for name in ("native", "runtime", "server.env"))
+            self.sensitive_paths.update(home / name for name in (".copilot", ".azure", ".docker"))
         if self.git_dir:
             # A linked worktree shares this file with its source checkout. It
             # may contain credential-bearing remote URLs or Git helpers.
@@ -512,7 +548,7 @@ class LocalTools:
                         self.sensitive_paths.add(
                             path if path.is_absolute() else self.base / path
                         )
-        if self.base == Path("/") or self._is_sensitive(self.base, self.base):
+        if self.base == Path(self.base.anchor) or self._is_sensitive(self.base, self.base):
             raise PermissionError("禁止使用该工作目录")
         keys: set[str] = set()
         if config.DEEPSEEK_API_KEY:
@@ -566,7 +602,9 @@ class LocalTools:
             except OSError:
                 continue
             for entry in entries:
-                if _is_env_filename(entry.name) and entry.is_file():
+                if (_is_env_filename(entry.name)
+                        and not (process_control.IS_WINDOWS and fs_security.is_symlink_or_reparse(entry))
+                        and entry.is_file()):
                     try:
                         resolved = entry.resolve()
                     except OSError:
@@ -601,17 +639,31 @@ class LocalTools:
         return False
 
     def path(
-        self, name: str, *, writing: bool = False, content: str | None = None
+        self, name: str, *, writing: bool = False, content: str | None = None, command_cwd: bool = False
     ) -> Path:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("路径不能为空")
         raw = Path(name).expanduser()
         candidate = raw if raw.is_absolute() else (self.base / raw)
+        if command_cwd and process_control.IS_WINDOWS:
+            if ".." in candidate.parts or not candidate.is_relative_to(self.base):
+                raise PermissionError("路径超出工作目录")
+            _windows_command.reject_reparse(candidate)
         resolved = candidate.resolve()
         if writing and self.git_dir and resolved == self.base / ".git":
             raise PermissionError("禁止修改任务工作树的 Git 注册文件")
         if not resolved.is_relative_to(self.base):
-            raise PermissionError("路径超出工作目录")
+            ctx = safety_policy.bound_safety_context()
+            full_access = ctx and ctx.adapter != "project" and self.sandbox == "danger-full-access"
+            temp_path = (safety_policy.allows_worker_temp(ctx, self.sandbox) and ctx.adapter != "project"
+                         and safety_policy.is_system_temp_path(name, resolved))
+            # Shell execution retains its physical credential isolation. Its
+            # private scratch filesystem is not the host's temporary directory.
+            if command_cwd or not (full_access or temp_path):
+                raise PermissionError("路径超出工作目录")
+            if (safety_policy._secret_l3_reason(resolved) or safety_policy._is_credential_config_path(resolved)
+                    or safety_policy._is_env_secret_file(candidate)):
+                raise PermissionError("禁止访问凭证文件")
         if self._is_sensitive(candidate, resolved):
             raise PermissionError("禁止访问凭证文件")
         env_file = _is_env_filename(candidate.name) or _is_env_filename(resolved.name)
@@ -626,9 +678,10 @@ class LocalTools:
 
     @contextmanager
     def _open_workspace_file(self, target: Path, *, writing: bool = False):
-        relative = target.relative_to(self.base)
+        outside = not target.is_relative_to(self.base)
+        root = Path(target.anchor) if outside else self.base
         with fs_security.open_confined_regular(
-            self.base, relative, writing=writing, create_parents=writing, mode=0o666
+            root, target.relative_to(root), writing=writing, create_parents=writing, mode=0o666, single_link=outside
         ) as stream:
             yield stream
 
@@ -713,17 +766,22 @@ class LocalTools:
     def _validate_command(self, command: str, directory: Path) -> None:
         if not isinstance(command, str) or not command.strip():
             raise ValueError("命令不能为空")
-        normalized = re.sub(r"""['"\\]""", "", command)
-        if "secrets.json" in normalized or _DANGER.search(normalized):
-            raise PermissionError("禁止访问凭证或执行危险命令")
-        for match in _ENV_CMD_REF.finditer(normalized):
-            prefix, token = match.group(1) or "", match.group(2)
-            if _is_env_filename(token):
-                raw_path = Path(prefix + token).expanduser()
-                candidate = (
-                    raw_path if raw_path.is_absolute() else (directory / raw_path)
-                ).resolve()
-                if _file_has_env_secrets(candidate):
+        if process_control.IS_WINDOWS:
+            normalized = _windows_command.validate_windows_command(command, self.sensitive_paths, config.ROOT)
+        else:
+            normalized = re.sub(r"""['"\\]""", "", command)
+            if "secrets.json" in normalized or _DANGER.search(normalized):
+                raise PermissionError("禁止访问凭证或执行危险命令")
+        references = ["".join(group or "" for group in match.groups()) for match in _ENV_CMD_REF.finditer(normalized)]
+        if process_control.IS_WINDOWS:
+            references.extend(_windows_command.quoted_paths(command))
+        for reference in references:
+            raw_path = Path(reference).expanduser()
+            if _is_env_filename(raw_path.name):
+                candidate = directory / raw_path
+                if process_control.IS_WINDOWS:
+                    _windows_command.reject_reparse(candidate)
+                if _file_has_env_secrets(candidate.resolve()):
                     raise PermissionError("禁止访问含密钥的环境文件")
 
     def _command_sandbox(self) -> list[str]:
@@ -794,8 +852,6 @@ class LocalTools:
     ) -> tuple[int | None, str]:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
-        if process_control.IS_WINDOWS:
-            raise PermissionError(t("subtask.windows_no_sandbox"))
         if timeout_sec is None:
             timeout_sec = DEFAULT_COMMAND_TIMEOUT
         if isinstance(timeout_sec, bool):
@@ -805,10 +861,12 @@ class LocalTools:
             raise ValueError("timeout_sec 必须为有限数字")
         timeout = min(MAX_COMMAND_TIMEOUT, max(MIN_COMMAND_TIMEOUT, timeout_val))
 
-        directory = self.path(cwd or ".", writing=False)
+        directory = self.path(cwd or ".", command_cwd=True)
         if not directory.is_dir():
             raise ValueError("工作目录不存在")
         self._validate_command(command, directory)
+        if process_control.IS_WINDOWS:
+            return await self._run_windows_command(command, directory, timeout, cancel_event)
         shell = ["/bin/bash", "--noprofile", "--norc", "-c", command]
         if self.development and self.git_dir:
             from backend.runtime.worktree_git import GitView
@@ -843,6 +901,24 @@ class LocalTools:
         argv = await asyncio.to_thread(self._command_sandbox)
         return await self._spawn([*argv, "--chdir", str(directory), "--", *shell],
                                  directory, self.env, timeout, cancel_event)
+
+    async def _run_windows_command(self, command, directory, limit, cancel_event):
+        shell = _windows_command.resolve_powershell(self.base, self.env.get("PATH", ""))
+        argv = _windows_command.build_powershell_argv(shell, command)
+        with _windows_command.private_scratch() as scratch:
+            view = None
+            if self.development and self.git_dir:
+                from backend.runtime.worktree_git import GitView
+
+                view = await asyncio.to_thread(GitView, self.base, self.git_dir, scratch)
+            env = _windows_command.build_windows_env(
+                self.env, scratch, development=self.development, git_env=view.env if view else None,
+            )
+            _windows_command.reject_reparse(directory)
+            result = await self._spawn(argv, directory, env, limit, cancel_event)
+            if view and result[0] == 0:
+                await asyncio.to_thread(view.publish)
+            return result
 
     def _mac_sandbox(self, scratch, directory):
         # Never interpolate paths into Scheme. No fallback to an unrestricted shell.
@@ -897,26 +973,22 @@ class LocalTools:
                 exceptions.append(f'(require-not (literal (param "{key}")))')
         profile += r'(deny file-read* (require-all (regex #"/\.env[^/]*(/|$)") ' + " ".join(exceptions) + '))\n'
         profile += r'(deny file-write* (regex #"/\.env[^/]*(/|$)"))' + '\n'
-        shared_config = self.git_dir.parent.parent / "config" if self.git_dir else None
         for n, path in enumerate(sorted(self.sensitive_paths)):
             target = path.resolve()
             if (
                 target.is_relative_to(self.base)
-                or path == shared_config
+                or (self.git_dir and path == self.git_dir.parent.parent / "config")
                 or any(target.is_relative_to(root) for root in roots)
             ):
                 argv.extend(["-D", f"PRIVATE{n}={target}"])
-                # Git tolerates an absent config, but aborts even status on EPERM.
-                error = " (with errno ENOENT)" if path == shared_config else ""
-                profile += f'(deny file-read* file-write*{error} (subpath (param "PRIVATE{n}")))\n'
+                profile += f'(deny file-read* file-write* (subpath (param "PRIVATE{n}")))\n'
         return [*argv, "-p", profile]
 
     async def _spawn(self, argv, directory, env, limit, cancel_event):
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
 
-        if process_control.IS_WINDOWS:
-            raise PermissionError(t("subtask.windows_no_sandbox"))
+        windows = process_control.IS_WINDOWS
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=directory,
@@ -924,7 +996,7 @@ class LocalTools:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            **process_control.subprocess_isolation_kwargs(),
+            **process_control.subprocess_isolation_kwargs(suspended=windows),
         )
         data = bytearray()
 
@@ -942,14 +1014,14 @@ class LocalTools:
                         data.extend(chunk)
             return await proc.wait()
 
-        drain_task = asyncio.create_task(_drain())
-        cancel_task = (
-            asyncio.create_task(cancel_event.wait())
-            if cancel_event is not None
-            else None
-        )
+        drain_task = cancel_task = None
         code = None
         try:
+            if windows:
+                proc._neko_job = process_control.ProcessJob(memory_limit_bytes=512 << 20, active_process_limit=32)
+                proc._neko_job.start_suspended(proc.pid)
+            drain_task = asyncio.create_task(_drain())
+            cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
             wait_tasks: list[asyncio.Task[Any]] = [drain_task]
             if cancel_task is not None:
                 wait_tasks.append(cancel_task)
@@ -966,20 +1038,26 @@ class LocalTools:
             if drain_task in done:
                 code = drain_task.result()
         finally:
-            if proc.returncode is None:
+            if not windows and proc.returncode is None:
                 process_control.terminate_process_tree(proc.pid, force=True)
-            for task in (drain_task, cancel_task):
-                if task is not None and not task.done():
-                    task.cancel()
-            await asyncio.gather(
-                *(t for t in (drain_task, cancel_task) if t is not None),
-                return_exceptions=True,
-            )
-            await _kill_process_group(proc)
+            tasks = [task for task in (drain_task, cancel_task) if task is not None]
+            for task in tasks:
+                task.cancel()
+            drained = asyncio.gather(*tasks, return_exceptions=True)
+            if windows:
+                try:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(drained, 0.25)
+                finally:
+                    await terminate_process_group(proc, grace=0.3 if code is not None else 0)
+            else:
+                await drained
+                await _kill_process_group(proc)
 
-        if overflow:
+        output = redact_secrets(self.clean(data.decode("utf8", "replace")))
+        if overflow or len(output.encode("utf8")) > COMMAND_OUTPUT_BYTES:
             return code, "输出超过 256 KB。请缩小命令输出范围后重试。"
-        return code, data.decode("utf8", "replace")
+        return code, output
 
     def specs(self) -> list[ToolSpec]:
         bindings = {
@@ -1023,6 +1101,7 @@ class LocalTools:
     def register_into(self, registry: ToolRegistry) -> ToolRegistry:
         if registry._workdir is None:
             registry._workdir = str(self.base)
+        registry._local_sandbox = self.sandbox
         registry.add_sanitizer(self.clean)
         registry.register_many(self.specs())
         return registry
@@ -1040,17 +1119,19 @@ class LocalTools:
 
 
 def create_local_tool_registry(
-    workdir: str | Path, env: dict[str, str] | None = None, *, development=False, git_dir=None
+    workdir: str | Path, env: dict[str, str] | None = None, *,
+    development=False, git_dir=None, sandbox="workspace-write",
 ) -> ToolRegistry:
     """Create a ToolRegistry preloaded with the default local primitives."""
-    local = LocalTools(workdir, env, development=development, git_dir=git_dir)
+    local = LocalTools(workdir, env, development=development, git_dir=git_dir, sandbox=sandbox)
     return local.register_into(ToolRegistry())
 
 
 _LOCAL_TOOL_METADATA = (
     (
         "run_command",
-        "执行本机 Bash 命令，默认超时 30 秒，最长 120 秒。",
+        "以 PowerShell 在工作目录中启动命令（不是文件系统沙箱），默认超时 30 秒，最长 120 秒。"
+        if process_control.IS_WINDOWS else "执行本机 Bash 命令，默认超时 30 秒，最长 120 秒。",
         _simple_schema(
             ["command"],
             command="string",
@@ -1088,10 +1169,6 @@ _LOCAL_TOOL_METADATA = (
         ),
     ),
 )
-
-if process_control.IS_WINDOWS:
-    # A Job Object limits lifetime, not filesystem or credential access.
-    _LOCAL_TOOL_METADATA = tuple(item for item in _LOCAL_TOOL_METADATA if item[0] != "run_command")
 
 TOOLS = [
     {

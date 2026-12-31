@@ -66,7 +66,7 @@ def ancestors(db, task):
         SELECT s.id,s.task_mode,s.target_provider,s.target_model,s.native_session_id,
                CASE WHEN json_valid(s.runner_meta) THEN coalesce(json_extract(s.runner_meta,'$.resolved_model'),
                    json_extract(s.runner_meta,'$.model')) END AS resolved_model,
-               s.resource_key,s.workdir,s.workspace_owner_id,w.repo,w.base_ref,w.base_sha,w.binding
+               s.workdir,s.workspace_owner_id,w.repo,w.base_ref,w.base_sha,w.binding
         FROM chain c JOIN subtasks s ON c.id=s.id
         LEFT JOIN subtask_workspaces w ON w.subtask_id=s.id
         WHERE s.id<>c.root AND s.owner='main' AND s.local_analysis=0 AND s.status='done'
@@ -149,9 +149,13 @@ def checkout(db, task, history):
     workdir = _canonical(task["workdir"])
     matches = {}
     for row in history:
-        if not row["binding"] or not row["resource_key"]:
+        if not row["binding"]:
             continue
         if workdir not in (None, row["repo"], row["workdir"]):
+            continue
+        if task["task_mode"] == "execute" and not spec and task["resource_key"] and workdir == row["repo"]:
+            # An explicit shared-checkout write must not be redirected to a
+            # dependency's private checkout.
             continue
         if (
             spec
@@ -179,11 +183,10 @@ def inherit(db, task, source):
         ),
     )
     return db.execute(
-        """UPDATE subtasks SET workspace_owner_id=?,resource_key=?,base_sha=?,workdir=?
+        """UPDATE subtasks SET workspace_owner_id=?,resource_key=NULL,base_sha=?,workdir=?
                          WHERE id=? RETURNING *""",
         (
             source["workspace_owner_id"] or source["id"],
-            source["resource_key"],
             source["base_sha"],
             source["workdir"],
             task["id"],

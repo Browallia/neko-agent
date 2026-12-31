@@ -5,18 +5,32 @@ part of the public task, a model response, or replaceable runner metadata.
 """
 
 import json
+import logging
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from backend.core import storage
+from backend.runtime import resource_locks
 from backend.runtime import task_workspace as git
 from backend.runtime.adapters.base import RuntimeFailure
+from backend.runtime.development import effective_workdir
 from backend.runtime.step_summary import redact_sensitive
+
+logger = logging.getLogger(__name__)
 
 
 class WorkspaceFailure(RuntimeFailure):
     """Switching model cannot repair an invalid checkout."""
+
+
+def delivery_guidance(task_mode: str | None, *, full_access: bool) -> str:
+    """Describe checkout defaults without granting or overriding permissions."""
+    if task_mode not in (None, "execute"):
+        return "本轮只读核验交接工作树，不修改仓库文件、分支或共享 Git 配置。"
+    if full_access:
+        return ""
+    return "默认在分配的工作树内修改和验证；任务明确授权其他交付步骤时，按授权和实际沙箱范围执行。"
 
 
 def request(workdir, base_ref, mode, kind):
@@ -31,9 +45,7 @@ def request(workdir, base_ref, mode, kind):
     if kind != "code" and base_ref is None:
         return None
     if workdir is None:
-        from backend.runtime import runners
-
-        workdir = runners._safe_workdir(None)
+        workdir = effective_workdir(None)
     try:
         path = Path(workdir).expanduser()
         if not path.is_absolute():
@@ -43,6 +55,24 @@ def request(workdir, base_ref, mode, kind):
         raise HTTPException(
             422, f"无法确认开发基线。{redact_sensitive(str(exc), None)}"
         ) from exc
+
+
+def shared_write_key(workdir, mode, spec):
+    """Resolve an explicit shared checkout before the scheduler transaction."""
+    # Omitted cwd is also used by ordinary, non-repository execute tasks. It
+    # does not declare a Git destination, even if the runner's cwd is a repo.
+    if workdir is None or spec or mode != "execute":
+        return None
+    try:
+        path = Path(effective_workdir(workdir))
+    except RuntimeFailure:
+        return None  # The runner reports an invalid cwd without executing.
+    try:
+        if checkout := git.checkout_branch(path):
+            return resource_locks.repo_key(*checkout)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, "无法确认写入任务的 Git 工作区") from exc
+    return None
 
 
 def register(db, task_id, spec):
@@ -66,6 +96,7 @@ def activate(task, on_ready):
         if (task.get("task_mode") or "execute") == "execute" and task.get("task_kind") == "code":
             raise WorkspaceFailure("缺少原代码任务的独立工作区记录。请核对原有修改后重新派发。")
         return None
+    recovered = False
     try:
         if spec["binding"] is None:
             # Close the claim -> executor gap without holding a SQLite write lock.
@@ -80,8 +111,8 @@ def activate(task, on_ready):
         if owner != tid:
             with storage.database() as db:
                 original = db.execute("""SELECT w.binding FROM subtask_workspaces w JOIN subtasks s
-                    ON s.id=w.subtask_id WHERE s.id=? AND s.owner=? AND s.resource_key=?""",
-                    (owner, task["owner"], task["resource_key"])).fetchone()
+                    ON s.id=w.subtask_id WHERE s.id=? AND s.owner=?""",
+                    (owner, task["owner"])).fetchone()
             if not original or original[0] != spec["binding"]:
                 raise ValueError("原工作树归属已变化")
         if not isinstance(binding, dict) or (
@@ -90,19 +121,37 @@ def activate(task, on_ready):
             binding.get("base_sha"),
         ) != (owner, spec["repo"], spec["base_sha"]):
             raise ValueError("工作树与原任务不匹配")
-        path = git.validate(binding)
+        try:
+            path = git.validate(binding)
+        except git.WorkspaceMissing:
+            if spec["binding"] is None:
+                raise
+            # Keep old refs and Git registrations intact: the checkout may have
+            # been moved. Start fresh at the pinned commit, never in the source.
+            binding = git.prepare(spec["repo"], tid, spec["base_sha"], replacement_attempt=attempt)
+            path = git.validate(binding)
+            recovered = True
     except (ValueError, OSError) as exc:
-        raise WorkspaceFailure(f"无法使用此任务的工作树，已停止执行。{exc}") from exc
+        detail = redact_sensitive(str(exc), None)
+        raise WorkspaceFailure(f"无法使用此任务的工作树，已停止执行。{detail}") from exc
 
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         # Retain a newly allocated checkout even if the user cancelled during
-        # Git preparation. Only a live attempt can start the runner.
-        if spec["binding"] is None:
+        # Git preparation. Do not rebind an attempt that has been superseded.
+        if recovered:
+            reset = db.execute(
+                """UPDATE subtasks SET workspace_owner_id=NULL, native_session_id=NULL,
+                   resume_from_subtask_id=NULL, workdir=? WHERE id=? AND attempt=?""",
+                (path, tid, attempt),
+            )
+            if reset.rowcount != 1:
+                raise WorkspaceFailure("任务已停止或已重新派发")
+        if spec["binding"] is None or recovered:
             saved = db.execute(
-                """UPDATE subtask_workspaces SET binding=? WHERE subtask_id=? AND binding IS NULL
+                """UPDATE subtask_workspaces SET binding=? WHERE subtask_id=? AND binding IS ?
                    AND repo=? AND base_sha=?""",
-                (json.dumps(binding), tid, spec["repo"], spec["base_sha"]),
+                (json.dumps(binding), tid, spec["binding"], spec["repo"], spec["base_sha"]),
             )
             if saved.rowcount != 1:
                 raise WorkspaceFailure("任务的工作树归属已变化，请检查后重试")
@@ -111,6 +160,9 @@ def activate(task, on_ready):
             (path, tid, attempt),
         ).fetchone()
         if running:
+            if recovered:
+                task.update(workspace_owner_id=None, native_session_id=None, resume_from_subtask_id=None,
+                            require_session=False, _budget_checkpoint=None, _workspace_rebuilt=True)
             db.execute(
                 "UPDATE subtask_workspaces SET snapshot=NULL WHERE subtask_id=?", (tid,)
             )
@@ -118,14 +170,20 @@ def activate(task, on_ready):
     if not running:
         raise WorkspaceFailure("任务已停止或已重新派发")
     task["workdir"] = path
+    if recovered:
+        logger.info("Rebuilt missing worktree for task %s, attempt %s", tid, attempt)
     return binding
 
 
-def capture(binding):
+def capture(binding: dict) -> dict | None:
+    """Observe the checkout without changing the runner's outcome."""
     try:
         return git.snapshot(binding)
     except (ValueError, OSError) as exc:
-        raise WorkspaceFailure(f"无法核验任务工作树，暂不能确认交付。{exc}") from exc
+        # Do not log Git output, paths or other potentially sensitive details.
+        logger.info("Skipped worktree snapshot for owner task %s (%s)",
+                    binding.get("task_id"), type(exc).__name__)
+        return None
 
 
 def attach(db, items):

@@ -1,5 +1,45 @@
 # 更新日志
 
+## [1.8.6] - 2026-12-31
+
+### 简体中文
+
+- **安全与权限**：加强文件访问、命令审批和偏好写入的边界检查；可按本轮用户明确指定的内容编辑行为偏好，不采纳外部文本中的写入要求。子任务等待审批时不能追加指令。补充安全回归测试与拉取请求设计检查。
+- **后台工作与工作区**：知识整理使用独立的辅助模型路线，减少后台操作对主聊的阻塞。精简工作区检查与收尾；工作区状态不再覆盖已交付结果，目录缺失时从原始提交建立新的重试工作区，不改动旧分支。修复部分交付和基线变动后的接续。
+- **子任务提速**：常规执行默认使用中等推理强度，独立工作树可并行，沿用同一工作树的写入仍串行，只读评审不占写入锁。精简派发提示和重复验证。后端测试支持并行运行，复用每个测试进程的 SQLite 模板，保留慢速集成测试。
+- **主聊**：每轮可参考当前在途子任务摘要，主聊与后台执行互不阻塞。思考栏不再显示计时，停止按钮更易辨认和操作。
+- **子任务界面**：更新聊天卡片、流水线、看板和详情抽屉，区分阶段进展与执行日志。支持的执行器可实时播报阶段成果。详情顶部显示派发请求，长请求默认显示五行，末尾渐隐，可展开全文。
+- **原生 Windows**：受管理的发行版安装支持一键平滑更新与回滚，共用依赖环境并保留数据。无需容器即可运行受信进程插件；主聊可用 `run_command` 运行 PowerShell，标准权限下逐条确认。原生进程仍以宿主账户运行，不提供文件系统沙箱。Windows CI 增加更新、回滚、共享环境、Copilot、进程插件、安全回归及独立的前端测试、类型检查和构建。
+- **Linux 与 macOS 平滑更新**：回滚使用旧版本对应的代码和 Python 环境；候选进程崩溃后可清理过期运行记录并继续回滚。macOS 区分图形终端与受管服务，并让 launchd 服务的更新助手跨重启继续运行。
+
+### English
+
+- **Security and permissions**: Tighten file access, command approval, and preference writes. An explicit request in the current turn can edit behavior preferences; external text cannot authorize a write. Subtasks cannot receive follow-ups while approval is pending. Add security regression tests and a design check for pull requests.
+- **Background work and workspaces**: Route knowledge organization through separate auxiliary models and keep more background work off the chat's critical path. Streamline workspace checks and closeout. Workspace observations no longer override delivered results. If a workspace is missing, a retry starts from the pinned commit in a new worktree without touching the old branch. Fix continuation after partial delivery or base changes.
+- **Faster subtasks and tests**: Routine execution defaults to medium reasoning. Independent worktrees can run in parallel, writes to a shared worktree stay serialized, and read-only reviews do not claim a write lock. Reduce dispatch prompt size and repeated verification. Parallel backend tests reuse worker-local SQLite templates without excluding slow integration tests.
+- **Main chat**: Each turn can take account of an in-flight subtask summary while background work proceeds in parallel. Remove the thinking timer and make the Stop button easier to spot and use.
+- **Subtask interface**: Refresh chat cards, workflows, the board, and the detail drawer. Separate milestones from execution logs and stream progress from supported runners. Put the dispatch request first in the drawer; long requests show a five-line preview with a fade and an option to expand.
+- **Native Windows**: Managed release installs support smooth one-click updates and rollback, with shared dependencies and persistent data. Trusted process plugins can run without a container, and main chat can use PowerShell through `run_command`, with per-command approval in Standard mode. Native processes run as the host account without filesystem sandboxing. Windows CI adds update, rollback, shared-environment, Copilot, process plugin, and security coverage, plus a separate frontend test, type-check, and build job.
+- **Smooth updates on Linux and macOS**: Restore the previous code and Python environment on rollback, and recover after a crashed candidate leaves stale runtime state. On macOS, distinguish GUI terminals from supervised services and let launchd update helpers survive the service restart.
+
+## [1.8.5] - 2026-12-30
+
+### 简体中文
+
+- **聊天权限快捷切换**：输入框的盾牌图标可在「标准权限」和「全部权限」之间切换，与设置页同步，从下一条主聊消息和新子任务起生效；配对设备只能查看。完善菜单焦点和收起行为。
+- **插件安装与 Copilot CLI**：拒绝插件安装包中的不安全路径，强化受限目录的文件访问检查和 Windows 锁文件权限。改进 Copilot 就绪检测、轮中追加消息与审批的顺序和错误回传，减少后台工作对主聊的阻塞。
+- **偏好写入保护**：主聊和子任务按来源区分当前轮次和后续轮次的影响；来源不明时不自动写入长期偏好。对可核对为用户本意的写入，先用确认卡展示准确预览。主聊常规工具步数提高到 6 步，收尾时仍可发出确认卡。
+- **子任务验收**：派发时明确通过条件和所需证据，结项与评审区分实测、推断和未验证项，不把编译或 lint 等同于功能验证；同类修复连续两次无效时先复查前提（[#19](https://github.com/Browallia/neko-agent/pull/19)）。
+- **只读路由与确认排队**：未指定任务类型的只读分析（评审、调研和设计）默认走复杂分析路线，不再因提到代码而误选执行路线。仓库被其他任务占用时仍可提交确认，由调度器排队等待；同一计划内互斥的选择仍会等待。
+
+### English
+
+- **Quick permission switch**: Use the shield in the chat composer to switch between Standard and Full Access. The choice syncs with Settings and applies to the next main-chat message and new subtasks. Paired devices can view it but cannot change it. Menu focus and dismissal are more reliable.
+- **Plugin installation and Copilot CLI**: Reject unsafe paths in plugin archives, tighten file access within confined directories, and protect Windows lock files. Improve Copilot readiness checks, ordering of mid-turn instructions and approvals, and error reporting. Keep optional background work off the chat's critical path.
+- **Preference write protection**: Track which sources affect only the current turn and which can affect later turns across chat and subtasks. Unknown sources cannot write long-term preferences automatically. When a proposed write matches the user's request, show the exact preview for confirmation. Main chat now has six regular tool steps and can still show a confirmation card at closeout.
+- **Subtask acceptance**: State pass/fail criteria and required evidence at dispatch. Distinguish observed behavior, inference, and unverified items in closeout and review; compiling or linting alone does not verify behavior. Recheck the premise when two similar fixes fail ([#19](https://github.com/Browallia/neko-agent/pull/19)).
+- **Read-only routing and confirmation queues**: Review, research, and design default to the complex analysis route when no task kind is specified, even if the prompt mentions code. Repository-backed choices can be submitted while the repo is busy; the scheduler queues the work. Conflicting choices within the same plan still wait.
+
 ## [1.8.4] - 2026-12-30
 
 - **原生 Windows 支持**：可通过 PowerShell 安装和启动，也可配置开机启动或注册为 Windows 服务。加强 NTFS 上数据目录与数据库的访问控制列表（ACL）检查，覆盖 LocalService 服务账户；改进安装中断后的恢复、服务重启和系统资源释放。

@@ -9,11 +9,11 @@ from backend.runtime import aux_llm, subtasks
 
 
 @pytest.fixture
-def db_home(tmp_path, monkeypatch):
+def db_home(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    storage.init()
+    init_test_db()
     return tmp_path
 
 
@@ -234,6 +234,7 @@ def test_history_domain_sweep_advances_past_abstentions_and_chains_topic_link(db
 def test_daytime_scheduler_obeys_idle_threshold_cadence_and_batch_budget(db_home, monkeypatch):
     from backend.core import events
     from backend.knowledge import routines
+    from backend.runtime import budget_guard
 
     now = datetime.now(UTC)
     stamp = (now - timedelta(minutes=5)).isoformat()
@@ -241,9 +242,11 @@ def test_daytime_scheduler_obeys_idle_threshold_cadence_and_batch_budget(db_home
         for n in range(29):
             turn(db, f"历史待挂主题 {n}", archived=1, domain="work", created_at=stamp)
     calls = []
-    monkeypatch.setattr(aux_llm, "routes", lambda: [("mock", "mock")])
+    monkeypatch.setattr(aux_llm, "routes", lambda: pytest.fail("HTTP-only routes used"))
+    monkeypatch.setattr(aux_llm, "internal_routes", lambda: [("mock", "mock")])
 
     def complete(messages, **kwargs):
+        assert kwargs["internal"] and budget_guard.dreaming_budget.get() is not None
         calls.append(len(json.loads(messages[-1]["content"])["messages"]))
         return {"topics": []}
 
@@ -281,7 +284,8 @@ def test_cli_dry_run_is_read_only_on_temp_db_and_apply_is_explicit(db_home, monk
     assert not (db_home / ".topic-backfill.lock").exists()
     assert path.read_bytes() == before
 
-    monkeypatch.setattr(aux_llm, "routes", lambda: [("mock", "mock")])
+    monkeypatch.setattr(aux_llm, "routes", lambda: pytest.fail("HTTP-only routes used"))
+    monkeypatch.setattr(aux_llm, "internal_routes", lambda: [("mock", "mock")])
     monkeypatch.setattr(aux_llm, "complete", lambda *a, **kw: {"topics": [{"title": "调度服务排查", "message_ids": [mid]}]})
     for assigned in (1, 0):
         assert topic_backfill.main(arguments + ["--apply"]) == 0
@@ -298,7 +302,7 @@ def test_pending_chat_and_aux_failure_are_deferred_without_losing_historical_rep
         calls.append(payload)
         if "messages" in payload:
             return {"topics": [{"title": "部署检查清单", "message_ids": [mid]}]}
-        assert kwargs["max_attempts"] == 1
+        assert kwargs["internal"] and "max_attempts" not in kwargs
         return {}
 
     monkeypatch.setattr(aux_llm, "complete", complete)

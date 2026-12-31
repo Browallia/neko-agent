@@ -378,6 +378,7 @@ def test_full_notification_queue_backpressures_and_releases(fake, monkeypatch, e
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_missing_resume_rebuild_and_lost_ack_not_replayed(fake):
     adapter, turn, log, _ = fake
 

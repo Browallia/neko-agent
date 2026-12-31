@@ -18,7 +18,7 @@ from backend.runtime import local_tools, subtasks
 
 
 @pytest.fixture
-def agent_home(monkeypatch, tmp_path):
+def agent_home(monkeypatch, tmp_path, init_test_db):
     root = tmp_path / "agent"
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
@@ -26,7 +26,7 @@ def agent_home(monkeypatch, tmp_path):
     monkeypatch.setattr(web, "MEM", storage.MEM)
     monkeypatch.setattr(preferences, "read", lambda: "")
     monkeypatch.setattr(organizer, "submit", lambda turn: None)
-    storage.init()
+    init_test_db()
     return root
 
 
@@ -411,6 +411,7 @@ def test_r6_cancel_signals_worker_event_from_thread(agent_home, monkeypatch):
     asyncio.run(verify(), debug=True)
 
 
+@pytest.mark.real_storage_init
 def test_r7_legacy_unique_migration_keeps_quota_fallback(agent_home):
     with storage.database() as db:
         mid = add_turn(db)

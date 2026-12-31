@@ -91,7 +91,7 @@ def test_p0_01_real_runner_classification_reaches_dependencies_and_plan(harness,
     with storage.database() as db:
         downstream = subtasks._active_delivery_downstream_ids(db, row, outcome)
     assert downstream == ((child,) if outcome == "done" else ())
-    assert harness.plan_row(plan)["status"] == ("triggered" if outcome == "done" else "failed")
+    assert harness.plan_row(plan)["status"] == ("triggered" if outcome in ("done", "partial") else "failed")
     claimed = subtasks.claim()
     if outcome == "done":
         assert claimed["id"] == child
@@ -100,6 +100,11 @@ def test_p0_01_real_runner_classification_reaches_dependencies_and_plan(harness,
     else:
         assert claimed is None
         assert harness.row(child)["status"] == "failed"
+        if outcome == "partial":
+            _, turn = asyncio.run(harness.step_continuation())
+            assert "交付状态（delivery_status）：partial" in harness.main.prompts[-1]
+            assert "结果摘要" in harness.main.prompts[-1]
+            assert not turn.get("_continuation_error")
     assert not subtasks.has_deferred_delivery(metadata(harness.row(parent)))
 
 
@@ -159,7 +164,7 @@ def test_p0_03_combined_continuation_gate(harness, mode):
             harness.finish(second, task["attempt"], "done", "等待用户授权", auto_fallback=False)
         else:
             harness.finish(second, task["attempt"], "done", closeout_text(outcome), auto_fallback=False)
-        expected = "triggered" if mode == "all_done" or outcome == "done" else "failed"
+        expected = "triggered" if mode == "all_done" or outcome in ("done", "partial") else "failed"
         assert harness.plan_row(plan)["status"] == expected, (mode, outcome)
         if expected == "failed":
             assert outcome in harness.plan_row(plan)["error"]

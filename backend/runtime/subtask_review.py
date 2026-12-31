@@ -24,9 +24,10 @@ _REVIEW_SYSTEM = (
     "自然表达，约 150–250 字：首句给结论，保留关键数字或变化以及必要的下一步。"
     "简单任务更短。长分析留在完整报告，文件和命令清单留在执行明细。"
     "缺漏、验证失败或异步收尾只说明一次，明确哪些已完成、哪些待确认。"
+    "严格区分已运行证实的事实与推断/未验证项。"
     "按顶层 blocker_kind 区分代码故障、人工卡点与环境沙箱限制，不把人工或沙箱卡点建议为换模型重跑。"
     "仅在确有后续动作时给 1–3 个有依据、互补的短动作，最多推荐一项。"
-    "自动收尾、等待授权、任务闭环或仅供参考时留空。不要把疑问、确认或阅读报告作为动作。"
+    "自动收尾、等待授权、任务闭环或仅供参考时留空。不要把疑问、确认、阅读报告或本可由助手自行运行的验证命令作为动作。"
     '只输出 JSON：{"reply":"...","options_prompt":"","options":'
     '[{"label":"具体短动作","description":"一句话说明收益或影响","recommended":true}]}'
 )
@@ -324,7 +325,13 @@ def _default_options(
 
 
 def _allow_options(task, data, *, meta=None, waiting_auth=False, db=None):
-    return not waiting_auth and (
+    # Activation already has a control in the restart banner; neither fallback
+    # options nor model-generated options should duplicate it.
+    restart_handoff = (
+        task.get("status") == "done" and task.get("blocker_kind") in (None, "none")
+        and closeout.has_restart_activation(data)
+    )
+    return not waiting_auth and not restart_handoff and (
         not subtasks.is_async_wrapup_delivery(task, data=data, meta=meta, db=db) or bool(_extract_actions(data))
     )
 
@@ -342,7 +349,7 @@ def callback_attention_reason(db, task, closeout_data: dict[str, Any] | None, *,
     )
     sandbox = subtasks.task_sandbox(task_dict)
     verification_failed = closeout.verification_failed(data, sandbox=sandbox, task_mode=task_dict.get("task_mode"))
-    risk = closeout.delivery_risk(data, task_status=status, sandbox=sandbox)
+    risk = closeout.delivery_risk(data, task_status=status, sandbox=sandbox, error=task_dict.get("error"))
 
     if (
         not review_enabled

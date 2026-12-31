@@ -216,6 +216,7 @@ export function PendingInboxDrawer(props: Props) {
     const card = item.kind === "decision" ? item.decision : undefined;
     const plugin = card?.attention_source;
     const label = plugin ? (props.pluginNames[plugin.plugin_id] ? tr("{0} · 插件", props.pluginNames[plugin.plugin_id]) : tr("插件提醒"))
+      : card?.preference_confirm ? tr("确认写入长期偏好")
       : card?.preference_conflict ? tr("偏好冲突") : card?.circuit_break ? tr("继续处理前确认") : tr("需要你选择");
     return (
       <InboxRow key={row.item_uid} item={item} live={Boolean(current)} receipt={receipt}

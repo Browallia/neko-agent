@@ -1,6 +1,8 @@
 import { tr } from "../i18n/index.ts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Calendar, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { BriefingMemoryConflicts } from "./briefing-memory-conflicts.tsx";
+import type { BriefingMemoryConflict } from "../lib/memory-conflicts";
 import { BriefingLooseEnds } from "./briefing-loose-ends";
 import type { ActOnLooseEnd, LooseEnd } from "../lib/batch-d";
 import type { SubscribeEvents } from "../hooks/use-events";
@@ -22,6 +24,7 @@ type DailyBriefingResponse = {
       open_todos?: number;
       active_topics?: number;
     };
+    memory_conflicts?: BriefingMemoryConflict[];
     loose_ends?: LooseEnd[];
     todos?: { id: number; content: string; summary?: string | null; done?: boolean }[];
     topics?: { topic_id: number; space_label: string; title: string; summary?: string }[];
@@ -91,7 +94,7 @@ export function BriefingHistoryPanel({
   fetchJson,
   postJson,
   onAskPrompt,
-  onOpenDetail, actOnLooseEnd, locateLooseEnd, subscribeEvents,
+  onOpenDetail, openMemoryConflicts, reviewingDay, actOnLooseEnd, locateLooseEnd, subscribeEvents,
   canOpenWorkbench, onOpenWorkbench,
 }: {
   actOnLooseEnd?: ActOnLooseEnd;
@@ -101,6 +104,8 @@ export function BriefingHistoryPanel({
   initial?: { date: string; week?: string };
   fetchJson: (path: string, signal?: AbortSignal) => Promise<any>;
   postJson: (path: string, body: Record<string, unknown>) => Promise<any>;
+  openMemoryConflicts?: (day: string, briefingDate: string) => void;
+  reviewingDay?: string;
   onAskPrompt?: (prompt: string) => void;
   canOpenWorkbench?: (section: BriefingPluginSection) => boolean;
   onOpenWorkbench?: (section: BriefingPluginSection) => void;
@@ -218,6 +223,7 @@ export function BriefingHistoryPanel({
     }
   }
 
+  const conflicts = dailyData?.date === selectedDate ? dailyData.morning_briefing?.memory_conflicts ?? [] : [];
   const dailySections = dailyData?.plugin_sections ?? dailyData?.morning_briefing?.plugin_sections ?? [];
   const weeklySections = weeklyData?.plugin_sections ?? weeklyData?.briefing?.plugin_sections ?? [];
   const showingRefresh = refreshing || (loading && Boolean(mode === "daily" ? dailyData : weeklyData));
@@ -338,6 +344,8 @@ export function BriefingHistoryPanel({
                 <strong>{dailyData.morning_briefing?.title || tr("{0} 简报", dailyData.date)}</strong>
                 <p>{dailyData.morning_briefing?.headline || tr("当日暂无宿主摘要")}</p>
               </div>
+              {conflicts.length > 0 && conflicts[0].day !== reviewingDay && openMemoryConflicts && <BriefingMemoryConflicts
+                items={conflicts} open={day => openMemoryConflicts(day, selectedDate)} />}
               {dailyData.date === selectedDate && <BriefingLooseEnds items={dailyData.morning_briefing?.loose_ends ?? []}
                 date={dailyData.date} act={actOnLooseEnd} locate={locateLooseEnd} />}
               {dailySections.length > 0 ? (

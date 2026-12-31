@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from pydantic import ValidationError
 
 from backend.agent import agent
 from backend.core import config, storage
-from backend.runtime import subtask_review, subtasks
+from backend.runtime import resource_locks, subtask_review, subtask_workspaces, subtasks
 
 
 def git(path, *args):
@@ -32,12 +33,12 @@ def git(path, *args):
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch):
+def project(tmp_path, monkeypatch, init_test_db):
     root = tmp_path.resolve() / "agent"
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
     monkeypatch.setattr(storage, "MEM", root / "memory")
-    storage.init()
+    init_test_db()
     monkeypatch.setattr(
         subtasks, "resolve_route", lambda *a, **kw: ("codex", "default", None)
     )
@@ -113,6 +114,85 @@ def test_pin_parallel_tasks_and_report_workspace(project):
     assert len({path for path, _ in calls}) == 2
     assert all(old == "base" and path != repo for path, old in calls)
     assert (repo / "app").read_text() == "user"
+
+
+@pytest.mark.parametrize("change", ["remove", "switch", "rebase"])
+def test_workspace_drift_does_not_override_success(project, monkeypatch, caplog, change):
+    repo, _ = project
+    if change == "rebase":
+        git(repo, "branch", "before-base")
+        git(repo, "commit", "--allow-empty", "-m", "pinned base")
+
+    async def run(task, *args, **kwargs):
+        path = Path(task["workdir"])
+        if change == "remove":
+            git(repo, "worktree", "remove", str(path))
+        elif change == "switch":
+            git(path, "switch", "-c", "delivery")
+        else:
+            (path / "delivered").write_text("result")
+            git(path, "add", "delivered")
+            git(path, "commit", "-m", "deliver")
+            git(path, "rebase", "--onto", "before-base", "main")
+            assert git(path, "log", "-2", "--format=%s") == "deliver\ninitial"
+        return subtasks.runners.RunnerResult(
+            text="改动已交付。\n<closeout>\nstatus: done\n</closeout>", meta={"exit_code": 0},
+        )
+
+    monkeypatch.setattr(subtasks.runners, "run_subtask", run)
+    caplog.set_level("INFO", logger="backend.runtime.subtask_workspaces")
+    tid = subtasks.enqueue(subtasks.Dispatch(prompt="交付改动", workdir=str(repo), task_kind="code"))["id"]
+    task = execute(tid)
+    assert task["status"] == subtasks.delivery_status(task) == "done"
+    assert not task["error"] and task["result"] == "改动已交付。"
+    assert "head_sha" not in task["workspace"]
+    assert "Skipped worktree snapshot" in caplog.text
+    assert git(repo, "branch", "--show-current") == "main"
+
+
+@pytest.mark.parametrize("inherit", [False, True], ids=["retry", "inherit"])
+def test_missing_checkout_is_rebuilt_in_isolation(project, monkeypatch, inherit):
+    repo, calls = project
+    parent = subtasks.enqueue(subtasks.Dispatch(prompt="A", workdir=str(repo), task_kind="code"))
+    tid = parent["id"]
+    original = execute(tid)["workspace"]
+    # Leave the original Git registration and branch behind (no global prune).
+    shutil.rmtree(original["path"])
+    (repo / "app").write_text("user edit")
+    if inherit:
+        next_id = subtasks.enqueue_for_message(
+            parent["message_id"], "daily", "B", workdir=str(repo), task_kind="code",
+            depends_on=[tid], dependency_mode="pipeline",
+        )["id"]
+    else:
+        next_id = tid
+        subtasks.send_message(tid, "继续")
+    claim = subtasks.claim()
+    assert claim["id"] == next_id
+    if inherit:
+        assert claim["workspace_owner_id"] == tid
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET native_session_id='old-session' WHERE id=?", (next_id,))
+    claim["native_session_id"] = "old-session"
+    base_run = subtasks.runners.run_subtask
+
+    async def run(task, *args, **kwargs):
+        assert task["native_session_id"] is None and task["resume_from_subtask_id"] is None
+        assert task["_isolated_checkout"]
+        assert "不含旧工作树上的改动" in subtasks.runners.workspace_guidance(task)
+        return await base_run(task, *args, **kwargs)
+
+    monkeypatch.setattr(subtasks.runners, "run_subtask", run)
+    asyncio.run(subtasks.execute(claim))
+    rebuilt = subtasks.detail(next_id)
+    assert rebuilt["status"] == "done", rebuilt.get("error")
+    assert rebuilt["workspace"]["base_sha"] == original["base_sha"]
+    assert rebuilt["workspace"]["path"] not in (original["path"], str(repo))
+    assert calls[-1] == (Path(rebuilt["workspace"]["path"]), "base")
+    assert git(repo, "rev-parse", original["branch"]) == original["base_sha"]
+    assert (repo / "app").read_text() == "user edit"
+    if inherit:
+        assert subtasks.detail(tid)["workspace"] == original
 
 
 def test_resume_does_not_switch_or_recreate_checkout(project):
@@ -198,18 +278,70 @@ def test_changed_requested_branch_blocks_runner_and_delivers_replan(project):
         assert card['intent'] == 'replan' and '基线变化' in card['questions'][0]['prompt']
 
 
-def test_same_main_serializes_while_different_repositories_run(project):
+def test_shared_checkout_writes_serialize_but_private_worktrees_run(project):
     repo, _ = project
-    other = repo.parent / 'other'
-    git(repo, 'clone', str(repo), str(other))
-    a,b,c = [subtasks.enqueue(subtasks.Dispatch(prompt='test',workdir=str(path),task_kind='code'))
-             for path in (repo,repo,other)]
+    upstream = subtasks.enqueue(subtasks.Dispatch(prompt="Develop", workdir=str(repo), task_kind="code"))
+    delivered = execute(upstream["id"])
+    assert delivered["status"] == "done"
+    subdir = repo / "src"
+    subdir.mkdir()
+    shared_key = resource_locks.repo_key(str(repo), "main")
+    merge = subtasks.enqueue_for_message(
+        upstream["message_id"], "work", "Fast-forward", workdir=str(repo), depends_on=[upstream["id"]],
+    )
+    push = subtasks.enqueue(subtasks.Dispatch(prompt="Push", workdir=str(subdir)))
+    private = [
+        subtasks.enqueue(subtasks.Dispatch(prompt="Develop independently", workdir=str(repo), task_kind="code"))
+        for _ in range(2)
+    ]
     first = subtasks.claim()
-    assert first['id'] == a['id']
-    assert subtasks.claim()['id'] == c['id']
+    assert first["id"] == merge["id"]
+    assert first["workdir"] == str(repo) and first["workspace_owner_id"] is None
+    assert first["resource_key"] == push["resource_key"] == shared_key
+    for task in private:
+        claim = subtasks.claim()
+        assert claim["id"] == task["id"]
+        assert claim["resource_key"] is None
     assert subtasks.claim() is None
     asyncio.run(subtasks.execute(first))
-    assert subtasks.claim()['id'] == b['id']
+    assert subtasks.claim()["id"] == push["id"]
+
+
+def test_read_only_handoffs_do_not_lock_inherited_checkout(project):
+    repo, _ = project
+    parent = subtasks.enqueue(subtasks.Dispatch(prompt="Develop", workdir=str(repo), task_kind="code"))
+    assert parent["resource_key"] is None
+    path = execute(parent["id"])["workspace"]["path"]
+
+    def handoff(mode, kind=None):
+        return subtasks.enqueue_for_message(
+            parent["message_id"], "work", f"Handoff {mode}", workdir=str(repo),
+            task_kind=kind, task_mode=mode, depends_on=[parent["id"]],
+        )["id"]
+
+    writer, sibling_writer = handoff("execute", "code"), handoff("execute", "code")
+    readers = [handoff(mode) for mode in ("review", "review", "research", "design")]
+    shared_key = resource_locks.repo_key(str(repo), "main")
+    with storage.database() as db:
+        # A legacy upstream row may still carry the old shared-branch key.
+        db.execute("UPDATE subtasks SET resource_key=? WHERE id=?", (shared_key, parent["id"]))
+        assert resource_locks.acquire(db, "wake:123", shared_key) is None
+    writer_claim = subtasks.claim()
+    assert writer_claim["id"] == writer
+    for tid in readers:
+        claim = subtasks.claim()
+        assert claim["id"] == tid
+        assert claim["resource_key"] is None
+        assert claim["workspace_owner_id"] == parent["id"] and claim["workdir"] == path
+        assert subtask_workspaces.activate(claim, subtasks.event)["path"] == path
+    assert subtasks.claim() is None
+    with storage.database() as db:
+        # Only the writer owns a private checkout lock, not any of the readers.
+        assert {r["owner"] for r in db.execute("SELECT owner FROM resource_locks")} == {
+            "wake:123", f"task:{writer}",
+        }
+    asyncio.run(subtasks.execute(writer_claim))
+    assert subtasks.claim()["id"] == sibling_writer
 
 
 def test_git_view_imports_verified_repack(project, tmp_path, monkeypatch):

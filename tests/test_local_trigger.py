@@ -19,7 +19,7 @@ AUTH = {"Authorization": f"Bearer {MASTER}"}
 
 
 @pytest.fixture
-def root(tmp_path, monkeypatch):
+def root(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -35,7 +35,7 @@ def root(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(manager, "host", lambda: None)
     monkeypatch.setenv("AGENT_TOKEN", MASTER)
-    storage.init()
+    init_test_db()
     storage.set_settings({"delivery_quiet_enabled": "false"})
     events.reset_shutdown()
     return tmp_path

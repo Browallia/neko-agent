@@ -70,7 +70,7 @@ def make_theme(path, **fields):
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
+def client(tmp_path, monkeypatch, init_test_db):
     root = tmp_path / "data"
     root.mkdir()
     monkeypatch.setattr(config, "ROOT", root)
@@ -81,7 +81,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "TOKEN", token)
     monkeypatch.setattr(web, "_SYNCED_TOKEN", token)
     monkeypatch.setitem(web.app.state._state, "auth_token", TokenConfig(token, "explicit"))
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         db.execute("UPDATE schedules SET enabled=0")
     with TestClient(web.app) as app_client:

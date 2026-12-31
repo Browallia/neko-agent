@@ -23,7 +23,7 @@ PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4
 
 
 @pytest.fixture
-def house(tmp_path, monkeypatch):
+def house(tmp_path, monkeypatch, init_test_db):
     root = tmp_path / ".agent"
     root.mkdir()
     workspace = tmp_path / "project"
@@ -37,7 +37,7 @@ def house(tmp_path, monkeypatch):
     monkeypatch.setattr(subtasks.semantic_router, "classify_subtask_completion", lambda _: None)
     registry = devices.Devices()
     monkeypatch.setattr(web.app.state, "devices", registry, raising=False)
-    storage.init()
+    init_test_db()
     return root, workspace
 
 

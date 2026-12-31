@@ -502,7 +502,7 @@ def test_memory_review_runs_without_candidates_and_caches_by_digest(
 
     def complete(prompt, **options):
         calls.append(json.loads(prompt[1]["content"]))
-        assert options == {"structured": True, "timeout": 40}
+        assert options == {"structured": True, "timeout": 40, "internal": True}
         return {"conflicts": [{"lines": [1, 2]}]}
 
     monkeypatch.setattr(aux_llm, "complete", complete)

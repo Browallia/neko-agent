@@ -29,7 +29,8 @@ def pending_decisions(limit: int = Query(100, ge=1, le=100), offset: int = Query
             storage.pending_message_item(db, row["id"]) for row in db.execute(
                 f"""SELECT id FROM messages WHERE {decision_where}
                     ORDER BY CASE WHEN json_extract(decision, '$.preference_conflict') IS NOT NULL
-                        OR json_extract(decision, '$.circuit_break') IS NOT NULL THEN 0 ELSE 1 END,
+                        OR json_extract(decision, '$.preference_confirm') = 1
+                                       OR json_extract(decision, '$.circuit_break') IS NOT NULL THEN 0 ELSE 1 END,
                         id DESC LIMIT ? OFFSET ?""",
                 (limit - len(approvals), max(0, offset - approval_count)),
             )

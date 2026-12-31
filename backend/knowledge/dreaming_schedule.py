@@ -18,6 +18,7 @@ from backend.runtime.adapters.base import (
     RuntimeIdleTimeout,
     RuntimeIndeterminateTurn,
 )
+from backend.runtime.adapters.process import RuntimeTransportClosed
 from backend.runtime.aux_llm import AuxiliaryResponseError
 from backend.runtime.request_errors import RuntimeRequestRejected
 
@@ -209,6 +210,7 @@ def failure_reason(exc):
             TimeoutError,
             ConnectionError,
             RuntimeIdleTimeout,
+            RuntimeTransportClosed,
             socket.gaierror,
             httpx.TimeoutException,
             httpx.NetworkError,

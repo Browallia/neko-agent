@@ -20,12 +20,12 @@ NOW = datetime(2026, 12, 24, 23, tzinfo=UTC)
 
 
 @pytest.fixture
-def root(tmp_path, monkeypatch):
+def root(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.setattr(manager, "_host", None)
-    storage.init()
+    init_test_db()
     return tmp_path
 
 

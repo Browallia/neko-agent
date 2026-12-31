@@ -1,6 +1,6 @@
 import { spaceLabel } from "../i18n/format.ts";
 import { tr } from "../i18n/index.ts";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useState, type ReactNode } from "react";
 import {
   BellRing,
   BookMarked,
@@ -16,6 +16,7 @@ import {
 } from "../lib/briefing-ui";
 import { dreamMetrics, shortDay, spaceTone, type ProposalResolution, type ResolveProposal, type SkillProposalPreview } from "../lib/dream-types";
 import type { Turn } from "../lib/chat-types";
+import { BriefingMemoryConflicts } from "./briefing-memory-conflicts.tsx";
 import { SkillProposalCard } from "./skill-proposal-card";
 import { Markdown } from "./markdown";
 import { ModalDialog } from "./modal-dialog";
@@ -66,6 +67,7 @@ export type Destination = {
   tab: "记忆" | "复盘" | "空间";
   echo?: number;
   dreamDay?: string;
+  focus?: "conflicts";
   history?: { date: string; week?: string };
 };
 export type Request = (
@@ -90,12 +92,14 @@ export function BriefingDetails({
   resolving,
   locate,
   onNotify,
+  reviewingDay,
 }: {
   cards: Card[];
   visit: Actions["visit"];
   resolveProposal: ResolveProposal;
   resolving: ProposalResolution | null;
   locate?: (id: number) => void;
+  reviewingDay?: string;
   onNotify?: (message: string) => void;
 }) {
   if (!cards.length) return null;
@@ -150,7 +154,8 @@ export function BriefingDetails({
                       <small key={t.topic_id} className={`dream-topic-chip ${spaceTone(t.space_slug)}`}><i className="topic-dot" />{t.title}</small>
                     )}</span>}
                   </button>
-                  {c.conflicts_text && <p className="dream-next">{tr("记忆冲突待核对 ·")} {c.conflicts_text}</p>}
+                  {c.day !== reviewingDay && c.memory_conflicts && <BriefingMemoryConflicts items={c.memory_conflicts}
+                    open={(dreamDay) => visit({ tab: "记忆", dreamDay, focus: "conflicts" })} />}
                 </>
               ) : c.kind === "proposal" ? (
                 <>
@@ -657,6 +662,7 @@ export function Library({ dest, visit, request, spaces, children }: Actions & {
   children: (space: string, clearSpace: () => void) => ReactNode;
 }) {
   const [space, filter] = useState("");
+  useLayoutEffect(() => { if (dest.focus === "conflicts") filter(""); }, [dest]);
   const [echoes, setEchoes] = useState<Echo[]>([]);
   const [version, bump] = useState(0);
   const tab = dest.tab;

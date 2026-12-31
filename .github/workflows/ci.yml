@@ -26,7 +26,9 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
 
       - name: Install Linux sandbox for integration tests
         run: |
@@ -35,17 +37,19 @@ jobs:
           bwrap --version
 
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt ruff pytest
+        run: |
+          python -m pip install --upgrade 'pip>=25.1'
+          python -m pip install -r requirements.txt --group dev
       - name: Check backend guardrails
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python -m scripts.check_guardrails --base-ref "$PR_BASE_SHA"
+        # PRs run the diff-aware check in the pr-gate workflow.
+        if: github.event_name == 'push'
+        run: python -m scripts.check_guardrails
       - name: Lint
         run: ruff check backend neko_plugin_sdk tests scripts
       - name: Test
         run: |
           test_home=$(mktemp -d "$RUNNER_TEMP/neko-tests.XXXXXX")
-          PERSONAL_AGENT_HOME="$test_home" python -m pytest -q -rs
+          PERSONAL_AGENT_HOME="$test_home" python -m pytest -n auto -q -rs
 
   windows-platform:
     runs-on: windows-latest
@@ -65,7 +69,7 @@ jobs:
         run: |
           python -m venv .venv
           .\.venv\Scripts\python.exe -m pip install -r requirements.txt pytest
-      - name: Test NTFS, suspended Jobs, installer, offline updates and restart handoff
+      - name: Test NTFS, suspended Jobs, installer, smooth update and rollback, and restart handoff
         shell: pwsh
         run: |
           $env:PYTHONPATH = $PWD.Path
@@ -73,7 +77,10 @@ jobs:
           $env:PERSONAL_AGENT_HOME = $testHome
           .\.venv\Scripts\python.exe -m pytest -p no:asyncio -q -rs `
             tests\test_windows_platform.py tests\test_app_mcp_routes.py tests\test_guardrails.py `
-            tests\test_updater.py tests\test_safety_harness.py tests\test_version_release.py::test_release_contract
+            tests\test_updater.py tests\test_safety_harness.py tests\test_storage_template.py `
+            tests\test_security_invariants.py tests\test_copilot_adapter.py `
+            tests\plugins\test_process_runner.py `
+            tests\test_version_release.py::test_release_contract
       - name: Register and read back the startup task, then exercise WinSW with SCM
         shell: pwsh
         run: .\scripts\windows\smoke-service.ps1
@@ -95,6 +102,7 @@ jobs:
           python -m pip install -r requirements.txt pytest
           export PERSONAL_AGENT_HOME="$RUNNER_TEMP/neko-macos"
           python -m pytest -p no:asyncio -q -rs \
+            tests/test_storage_template.py \
             tests/test_windows_platform.py::test_file_lock_non_blocking_contention_and_release \
             tests/test_windows_platform.py::test_private_dir_and_file_fail_closed_verification \
             tests/test_windows_platform.py::test_confined_regular_read_create_and_reject_directory_link \
@@ -107,6 +115,36 @@ jobs:
     defaults:
       run:
         working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+      - name: Check frontend plugin IDs
+        run: node scripts/check-plugin-ids.mjs
+      - name: Type check
+        run: npx tsc --noEmit
+      - name: Test with Node.js
+        run: npm test
+      - name: Test with Vitest (including i18n key parity)
+        run: npx vitest run
+      - name: Build
+        run: npm run build
+
+  windows-frontend:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
         with:

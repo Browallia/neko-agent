@@ -34,8 +34,6 @@ from backend.runtime.tool_output import POLICIES, encode, format_tool_output
 
 APP_MCP_NAME = "neko_app"
 APP_MCP_ADAPTER = "app_mcp"
-# Allow for approval and the HTTP bridge timeout before Codex cancels a tool.
-APP_TOOL_TIMEOUT = 680
 PLUGIN_BRIDGE_PATH = "/internal/plugins/mcp"
 
 # Native workers never receive the host-wide hook secret. These grants only
@@ -46,7 +44,7 @@ _DISPATCH_PROCESS = uuid.uuid4().hex
 
 @contextmanager
 def scoped_grant(turn, lead=None):
-    key = ("session:" if lead else "worker:") + secrets.token_urlsafe(32)
+    key = ("owner:" if lead else "worker:") + secrets.token_urlsafe(32)
     _grants[key] = (turn, lead)
     try:
         yield key
@@ -55,10 +53,7 @@ def scoped_grant(turn, lead=None):
 
 
 def lookup_grant(key):
-    grant = _grants.get(key)
-    if grant and (lead := grant[1]) and (lead.cancel.is_set() or lead.closed.is_set()):
-        return None
-    return grant
+    return _grants.get(key)
 
 
 _INVOKE_APP_TOOL = types.Tool(
@@ -180,13 +175,6 @@ def _safety_secret() -> str:
         return ""
 
 
-def matches_session(ctx, key):
-    """A scoped bearer can only serve its explicit catalog, never personal tools."""
-    if key.startswith("session:"):
-        return isinstance(ctx.get("session_tools"), dict)
-    return ":" not in key and "session_tools" not in ctx
-
-
 def _load_context() -> dict[str, Any]:
     ctx_path = os.getenv("NEKO_APP_CONTEXT_FILE", "").strip()
     if not ctx_path:
@@ -195,11 +183,11 @@ def _load_context() -> dict[str, Any]:
         data = json.loads(Path(ctx_path).read_text(encoding="utf-8"))
         if isinstance(data, dict):
             key = _safety_secret()
-            if ":" in key and not key.startswith(("session:", "worker:")):
+            if ":" in key and not key.startswith(("owner:", "worker:")):
                 return {"unavailable": True}  # Unknown or retired scoped grant.
             if key.startswith("worker:") or os.getenv("NEKO_SUBTASK_ID"):
                 return {"plugin_only": True, "turn": data.get("turn") or {}}
-            if not matches_session(data, key):
+            if key.startswith("owner:") and "owner_tools" not in data:
                 return {"unavailable": True}
             return data
     except (OSError, json.JSONDecodeError):
@@ -445,11 +433,11 @@ def execute_mcp_call(
     args = arguments if isinstance(arguments, dict) else {}
     if ctx.get("unavailable"):
         return {"ok": False, "error": "当前工具授权不可用"}
-    if "session_tools" in ctx:
-        if request_id is None or name not in ctx["session_tools"]:
+    if "owner_tools" in ctx:
+        if request_id is None or name not in ctx["owner_tools"]:
             return {"ok": False, "error": "本会话不能使用此工具"}
         return _plugin_rpc({
-            "operation": "session_tool", "name": name, "arguments": args,
+            "operation": "owner_tool", "name": name, "arguments": args,
             "call_id": str(request_id),
         }, timeout=660) or {"ok": False, "error": "会话工具授权已失效"}
     turn = ctx.setdefault("turn", {})
@@ -533,8 +521,13 @@ def execute_mcp_call(
             },
         )
         if any(tool["name"] not in tool_schemas.BUILTIN_TOOL_NAMES for tool in found):
+            subtask_id, attempt = turn.get("subtask_id"), turn.get("attempt")
+            if plugin_only and type(subtask_id) is int and type(attempt) is int:
+                from backend.runtime.subtask_provenance import record
+
+                record({"id": subtask_id, "attempt": attempt}, "worker:catalog")
             wrapped = memory_trust.wrap_external_catalog(
-                payload, turn.get("_trust_turn_id") or turn.get("id"),
+                payload, None if plugin_only else turn.get("_trust_turn_id") or turn.get("id"),
             )
             # Keep the pre-existing discovery result shape; only its descriptions are external.
             payload = {**wrapped.pop("data"), **wrapped}
@@ -608,7 +601,10 @@ def execute_mcp_call(
         if (name == "present_options" and ok)
         else ""
     )
+    from backend.agent.preference_writes import blocked_proposal
+
     wiki_page = result_obj.get("wiki_page") if ok and name in ("read_wiki", "save_to_wiki") else None
+    proposal = blocked_proposal(name, result_obj) if not ok else None
     record = {
         "id": call_id,
         "kind": "tool",
@@ -621,6 +617,7 @@ def execute_mcp_call(
         "decision": decision_card,
         "body": body_text,
         **({"wiki_page": wiki_page} if wiki_page else {}),
+        **({"blocked_preference_write": proposal} if proposal else {}),
         **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
     }
     if name == "present_options":
@@ -636,17 +633,20 @@ def execute_mcp_call(
         result_obj = delivery.failure(str(result_obj.get("error") or "未生成有效选项卡"))
         record.update(ok=False, summary=result_obj["error"], decision=None, body="")
     try:
-        _append_event(events_file, record)
+        journaled = _append_event(events_file, record)
     except OSError:
-        pass
+        journaled = False
+    if not journaled and events_file and proposal:
+        # With no journal the parent cannot recover this denial from the stream.
+        from backend.agent.preference_confirmation import deliver
+
+        deliver(turn.get("id"), proposal, "")
     return result_obj
 
 
 def _exposed_tools(ctx):
     from backend.agent import tool_schemas
 
-    if "session_tools" in ctx:
-        return set(ctx["session_tools"])
     if ctx.get("plugin_only"):
         exposed = {"search_tools"}
     else:
@@ -658,7 +658,7 @@ def _exposed_tools(ctx):
 
 
 def advertises_list_subtasks(ctx):
-    return bool(ctx is not None and not ctx.get("unavailable")
+    return bool(ctx is not None and not ctx.get("unavailable") and "owner_tools" not in ctx
                 and "list_subtasks" in _exposed_tools(ctx))
 
 
@@ -678,10 +678,15 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
         return []
     if (ctx.get("turn") or {}).get("_plugin_event"):
         return []
+    if "owner_tools" in ctx:
+        return [
+            types.Tool(name=name, description=schema["function"]["description"],
+                       inputSchema=schema["function"]["parameters"])
+            for name, schema in ctx["owner_tools"].items()
+        ]
     exposed = _exposed_tools(ctx)
     tools: list[types.Tool] = []
-    catalog = ctx.get("session_tools")
-    for schema in catalog.values() if catalog is not None else tool_schemas.TOOLS:
+    for schema in tool_schemas.TOOLS:
         fn = schema["function"]
         name = fn["name"]
         if name in exposed:
@@ -692,8 +697,7 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
                     inputSchema=_wire_parameters(fn["parameters"]) if name == "present_options" else fn["parameters"],
                 )
             )
-    if catalog is None:
-        tools.append(_INVOKE_APP_TOOL)
+    tools.append(_INVOKE_APP_TOOL)
     return tools
 
 
@@ -722,15 +726,13 @@ class ReloadingContext:
                 secret_file = os.getenv("PA_SAFETY_SECRET_FILE")
                 key = _safety_secret()
                 if (os.getenv("NEKO_SUBTASK_ID") or (secret_file and not key)
-                        or key.startswith("worker:")):
+                        or ":" in key):
                     raise ValueError
                 if raw == self.raw:
-                    if self.state is None or not matches_session(self.state.ctx, key):
-                        raise ValueError
                     return self.state
                 ctx = json.loads(raw)
                 if (not isinstance(ctx, dict) or ctx.get("active") is not True
-                        or ctx.get("plugin_only") or not matches_session(ctx, key) or ctx.get("unavailable")):
+                        or ctx.get("plugin_only") or "owner_tools" in ctx or ctx.get("unavailable")):
                     raise ValueError
                 turn, nonce, seq = ctx["turn"], ctx["turn_nonce"], ctx["steer_seq"]
                 if (not isinstance(turn, dict) or turn.get("subtask_id") or not isinstance(nonce, str)
@@ -807,30 +809,29 @@ async def _serve_resident_http(server, reloader, fd: int | None):
         post_only = os.getenv("NEKO_APP_HTTP_POST_ONLY") == "1"
 
         async def app(scope, receive, send):
-            with reloader.borrow():
-                raw_headers = scope.get("headers", ())
-                headers = dict(raw_headers)
-                ambiguous = any(sum(key == name for key, _ in raw_headers) != 1
-                                for name in (b"host", b"authorization"))
-                active = reloader.active() if reloader else None
-                token = active.ctx.get("transport_token", "") if active else ""
-                if (ambiguous or scope.get("path") != "/mcp" or headers.get(b"host") != host
-                        or b"origin" in headers or not token or not hmac.compare_digest(
-                            headers.get(b"authorization", b""), b"Bearer " + token.encode())):
-                    await Response(status_code=403)(scope, receive, send)
-                    return
-                # MCP allows a stateless server to decline the optional SSE
-                # subscription. It must not indefinitely hold the turn fence.
-                if post_only and scope.get("method") != "POST":
-                    await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
-                    return
-                # Freeze authority at HTTP entry. A delayed MCP request admitted
-                # just before unlink must not borrow the next turn's context.
-                grant = _http_turn.set(active)
-                try:
-                    await manager.handle_request(scope, receive, send)
-                finally:
-                    _http_turn.reset(grant)
+            raw_headers = scope.get("headers", ())
+            headers = dict(raw_headers)
+            ambiguous = any(sum(key == name for key, _ in raw_headers) != 1
+                            for name in (b"host", b"authorization"))
+            active = reloader.active()
+            token = active.ctx.get("transport_token", "") if active else ""
+            if (ambiguous or scope.get("path") != "/mcp" or headers.get(b"host") != host
+                    or b"origin" in headers or not token or not hmac.compare_digest(
+                        headers.get(b"authorization", b""), b"Bearer " + token.encode())):
+                await Response(status_code=403)(scope, receive, send)
+                return
+            # MCP allows a stateless server to decline the optional SSE subscription.
+            if post_only and scope.get("method") != "POST":
+                await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
+                return
+            # Pin the grant at admission so delayed requests cannot acquire a new
+            # turn's authority. Fence actual tool execution, not HTTP response
+            # cleanup: the CLI may finish a turn as soon as it reads the response.
+            grant = _http_turn.set(active)
+            try:
+                await manager.handle_request(scope, receive, send)
+            finally:
+                _http_turn.reset(grant)
 
         server = uvicorn.Server(uvicorn.Config(
             app, lifespan="off", ws="none", log_level="warning", access_log=False,
@@ -880,7 +881,7 @@ async def main() -> None:
     web = None
     web_names = frozenset()
     if (os.getenv("NEKO_APP_WEB_TOOLS") == "1" and not ctx.get("plugin_only")
-            and not ctx.get("unavailable")):
+            and "owner_tools" not in ctx and not ctx.get("unavailable")):
         from backend.runtime import web_mcp
         from backend.runtime.web_tools import WEB_TOOLS
 
@@ -910,10 +911,10 @@ async def main() -> None:
         window = active.get("context_window", 128_000)
         if (web is not None and not active.get("memory_delivery_retry")
                 and name in web_names and name not in (active.get("blocked_tools") or ())):
-            # Stdio web calls bypass reloader.call(). Do not block the MCP loop
+            # Web calls bypass reloader.call(). Do not block the MCP loop
             # behind a writer that may itself be waiting for another web call.
             with ExitStack() as fence:
-                if reloader and listener_fd is None:
+                if reloader:
                     try:
                         fence.enter_context(reloader.borrow(blocking=False))
                     except OSError:

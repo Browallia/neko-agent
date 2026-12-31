@@ -45,12 +45,13 @@ def main(argv=None):
             db.execute("BEGIN")
             result = {"mode": "dry-run", "days": args.days, "eligible_upper_bound": topic_backfill.counts(db, days=args.days, now=now)}
     else:
-        from backend.runtime import aux_llm
+        from backend.runtime import aux_llm, budget_guard
 
-        if not aux_llm.routes():
+        if not aux_llm.internal_routes():
             parser.error("未配置可用辅助模型；请先在该数据目录配置辅助模型")
-        result = topics.backfill_topics(now, days=args.days, batch_size=args.batch_size,
-                                       max_batches=args.max_batches, lane="manual")
+        with budget_guard.dreaming_run():
+            result = topics.backfill_topics(now, days=args.days, batch_size=args.batch_size,
+                                           max_batches=args.max_batches, lane="manual")
         # No conversation snippets or model explanations need to be emitted by this CLI.
         result["reclassified"] = len(result["reclassified"])
         result["mode"] = "apply"

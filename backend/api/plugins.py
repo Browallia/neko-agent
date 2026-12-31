@@ -58,6 +58,7 @@ class HostPreferencesPatch(BaseModel):
     briefing: dict[str, Any] | None = None
     digest: dict[str, Any] | None = None
     views: dict[str, Any] | None = None
+    owner_tools: dict[str, Any] | None = None
     network: dict[str, Any] | None = None
 
 
@@ -147,7 +148,7 @@ async def workbench_input(plugin_id: str, subpath: str, request: Request):
     # Keep the workbench credential out of the plugin request.
     headers = [(k, v) for k, v in request.scope["headers"] if k != b"cookie"]
     incoming = Request(dict(request.scope, headers=headers), request.receive)
-    return await run(plugin_http.invoke, service, package, incoming, subpath, interactive=True)
+    return await run(plugin_http.invoke, service, package, incoming, subpath, interactive=request.headers.get("x-neko-interaction", ""))
 
 
 @router.get("/api/plugins")
@@ -584,7 +585,7 @@ async def internal_mcp(request: Request):
             raise HTTPException(403, "工具授权已失效")
         if lead is not None:
             if (
-                operation != "session_tool" or not isinstance(body.get("name"), str)
+                operation != "owner_tool" or not isinstance(body.get("name"), str)
                 or not isinstance(body.get("arguments"), dict)
                 or not isinstance(body.get("call_id"), str)
                 or not lead.access.active() or lead.cancel.is_set() or lead.closed.is_set()

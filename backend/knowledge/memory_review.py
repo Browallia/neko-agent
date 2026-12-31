@@ -304,6 +304,8 @@ def write(
         path, path.read_text(encoding="utf8") if path.exists() else None
     )
     storage.write(path, text)
+    if kind in ("profile", "behavior"):
+        db.notify("briefing")
     return sid, latest_id
 
 

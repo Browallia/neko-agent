@@ -26,7 +26,7 @@ from backend.runtime.adapters.process import get_current_cancel_token
 
 
 @pytest.fixture
-def source(monkeypatch, tmp_path):
+def source(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -40,7 +40,7 @@ def source(monkeypatch, tmp_path):
         subtasks.semantic_router, "classify_subtask_completion", lambda _: None
     )
     monkeypatch.setattr(subtask_review, "submit", lambda *_, **__: None)
-    storage.init()
+    init_test_db()
     return new_source()
 
 
@@ -1290,6 +1290,7 @@ def test_plan_created_during_review_blocks_the_final_write(source, monkeypatch):
     assert callbacks(tid)[0]["decision"] is None
 
 
+@pytest.mark.real_storage_init
 def test_migration_adds_plans_to_existing_database(source):
     tid = task(source, status="done")
     with storage.database() as db:
@@ -1302,6 +1303,7 @@ def test_migration_adds_plans_to_existing_database(source):
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+@pytest.mark.real_storage_init
 def test_migration_backfills_existing_branch_lineage_idempotently(source):
     tid = task(source, status="done")
     parent = schedule(source, tid)
@@ -1391,7 +1393,7 @@ def test_restart_signal_cannot_override_material_gap_blocker_or_failed_check(sou
         assert not subtasks.callback_metadata(row, meta, "partial")["pending_wrapup"]
         assert db.execute("SELECT status FROM subtasks WHERE id=?", (downstream,)).fetchone()[0] == "failed"
         stored = db.execute("SELECT * FROM continuation_plans WHERE id=?", (plan["id"],)).fetchone()
-        assert (stored["status"], stored["no_progress_streak"]) == ("failed", 1)
+        assert (stored["status"], stored["no_progress_streak"]) == ("triggered", 1)
         assert json.loads(stored["progress_snapshot"])["cause_fingerprints"]
 
 
@@ -1410,7 +1412,7 @@ def test_finish_ignores_unrelated_or_invalid_restart_state(source, tmp_path, inv
     with storage.database() as db:
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         assert "async_wrapup" not in json.loads(row["runner_meta"])
-    assert get_plan(plan["id"])["status"] == "failed"
+    assert get_plan(plan["id"])["status"] == "triggered"
 
 
 def test_dependency_abort_collapses_to_root_without_repeating_reason(source, monkeypatch):

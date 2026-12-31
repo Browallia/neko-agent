@@ -159,12 +159,12 @@ def test_medium_result_keeps_full_details_in_callback(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def delivery_root(monkeypatch, tmp_path):
+def delivery_root(monkeypatch, tmp_path, init_test_db):
     root = tmp_path / "agent"
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
     monkeypatch.setattr(storage, "MEM", root / "memory")
-    storage.init()
+    init_test_db()
     return root
 
 

@@ -12,7 +12,7 @@ from backend.runtime.adapters import RuntimeEvent, dsh_acp
 
 
 @pytest.fixture
-def agent_home(monkeypatch, tmp_path):
+def agent_home(monkeypatch, tmp_path, init_test_db):
     root = tmp_path / "agent"
     monkeypatch.setattr(config, "ROOT", root)
     monkeypatch.setattr(storage, "ROOT", root)
@@ -20,7 +20,7 @@ def agent_home(monkeypatch, tmp_path):
     monkeypatch.setattr(preferences, "read", lambda: "")
     monkeypatch.setenv("NEKO_CONTEXT_V2", "1")
     monkeypatch.setenv("NEKO_ASYNC_PRECOMPUTE", "1")
-    storage.init()
+    init_test_db()
     return root
 
 
@@ -105,7 +105,7 @@ def test_multi_turn_cli_usage_accumulates_without_done_overwrite(monkeypatch, tm
     monkeypatch.setattr(runners.storage, "web_search_settings", lambda: None)
     monkeypatch.setattr(config, "CODEX_BIN", "codex")
 
-    async def events(*args):
+    async def events(*args, **kwargs):
         yield RuntimeEvent("delta", "第一轮")
         yield RuntimeEvent("usage", 17, {"input_tokens": 10, "output_tokens": 7, "cached_input_tokens": 3})
         yield RuntimeEvent("turn_boundary", 2, {"mode": "queue"})
@@ -113,7 +113,7 @@ def test_multi_turn_cli_usage_accumulates_without_done_overwrite(monkeypatch, tm
         yield RuntimeEvent("usage", 46, {"input_tokens": 20, "output_tokens": 9, "cached_input_tokens": 5})
         yield RuntimeEvent("done", meta={"num_turns": 2, "cached_input_tokens": 5})
 
-    monkeypatch.setattr(runners, "stream_with_web", events)
+    monkeypatch.setattr(runners.subtask_provenance, "stream_with_web", events)
 
     async def ignore(_):
         pass

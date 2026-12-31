@@ -5,6 +5,7 @@ from threading import Event
 import pytest
 
 from backend.core import config, events, storage
+from backend.ops import restart_suggestion
 from backend.runtime import aux_llm, subtask_review, subtasks
 
 P0 = "新版缓存键包含租户 ID，已经修复分页数据串读。"
@@ -18,13 +19,13 @@ ARCHIVED_BODY = "缓存隔离验证通过，分页顺序正确。\n" * 110
 
 
 @pytest.fixture
-def task(monkeypatch, tmp_path):
+def task(monkeypatch, tmp_path, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
     monkeypatch.setattr("backend.knowledge.organizer.submit", lambda _: None)
     monkeypatch.setattr("backend.knowledge.organizer.submit_subtask_wiki", lambda _: None)
-    storage.init()
+    init_test_db()
     with storage.database() as db:
         parent = db.execute(
             """INSERT INTO messages(domain,content,reply,created_at,archived)
@@ -279,6 +280,54 @@ def test_async_restart_does_not_surface_review_options(task, tmp_path, monkeypat
     final = _fetch(task)
     assert final["reply"] == initial["reply"]
     assert final["decision"] is None
+
+
+@pytest.mark.parametrize("use_snapshot", [False, True])
+@pytest.mark.parametrize(("status", "fields", "condition", "blocked"), [
+    ("done", "blocker_kind: none\nverified: pytest 12 passed\n", None, False),
+    ("partial", "blocker_kind: human_gate\nverified: pytest 12 passed\n", None, False),
+    ("partial", "blocker_kind: human_gate\nverified: pytest 12 passed\nrisk: A QA account is required.\n", None, True),
+    ("partial", "blocker_kind: human_gate\nverified: pytest 2 failed\n", None, True),
+    ("partial", "blocker_kind: human_gate\n", None, True),
+    ("partial", "blocker_kind: human_gate\nverified: pytest 12 passed\n", "different_attempt", True),
+    ("partial", "blocker_kind: human_gate\nverified: pytest 12 passed\n", "approval_denied", True),
+])
+def test_restart_activation_keeps_only_real_review_options(
+    task, tmp_path, monkeypatch, use_snapshot, status, fields, condition, blocked,
+):
+    deliveries = []
+    monkeypatch.setattr(subtask_review, "submit", lambda *_, delivery: deliveries.append(delivery))
+    restart_suggestion.record(tmp_path / "runtime", task, 1)
+    with storage.database() as db:
+        if condition == "different_attempt":
+            db.execute("UPDATE subtasks SET attempt=2 WHERE id=?", (task,))
+        elif condition == "approval_denied":
+            db.execute(
+                """INSERT INTO subtask_steps(subtask_id,attempt,created_at,detail,kind,status)
+                   VALUES (?,1,'2026-01-01','Approval denied','approval','failed')""",
+                (task,),
+            )
+    subtasks.finish(task, 2 if condition == "different_attempt" else 1, "done", result=(
+        f"<closeout>\nstatus: {status}\nanswer: {P0}\nactivation: restart_suggested\n{fields}</closeout>"
+    ))
+    initial = _fetch(task)
+    assert initial["callback_meta"]["delivery_status"] == ("partial" if blocked else "done")
+    assert initial["callback_meta"]["blocker_kind"] == ("human_gate" if blocked else "none")
+    [delivery] = deliveries
+    subtask_review.review_subtask(task, initial["id"], delivery=delivery if use_snapshot else None, use_llm=False)
+    final = _fetch(task)
+    assert bool(final["decision"]) == blocked
+    if blocked:
+        assert "补充授权后继续" in _card_labels(final)
+    else:
+        monkeypatch.setattr(aux_llm, "routes", lambda: ["test"])
+        monkeypatch.setattr(aux_llm, "complete", lambda *_, **__: {
+            "reply": POLISHED,
+            "options_prompt": "现在重启吗？",
+            "options": [{"label": "重启服务"}],
+        })
+        subtask_review.review_subtask(task, final["id"], delivery=delivery if use_snapshot else None)
+        assert _fetch(task)["decision"] is None
 
 
 def _finish_in_mode(tid, mode, answer=P0, fields="", *, closeout_status="done"):

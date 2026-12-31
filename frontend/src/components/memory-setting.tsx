@@ -18,7 +18,8 @@ const placeholders = {
 const sourceNames: Record<string, string> = { get user_chat() { return tr("来自对话"); }, get user_edit() { return tr("手动编辑"); }, get dreaming() { return tr("夜间整理"); }, get legacy() { return tr("早期记录"); } };
 const actorNames: Record<string, string> = { get assistant() { return tr("对话更新"); }, get user() { return tr("你手动修改"); }, get dreaming() { return tr("夜间整理"); }, get rollback() { return tr("恢复旧版本"); }, get baseline() { return tr("原有版本"); } };
 
-export function MemorySetting({ kind, onConfigured, api, disabled, notify, openConversation, changed, onEntryUndo = changed, sessionSignal, refreshRevision = 0 }: {
+export function MemorySetting({ kind, onConfigured, api, disabled, notify, openConversation, changed, onEntryUndo = changed, sessionSignal, refreshRevision = 0, highlightHashes }: {
+  highlightHashes?: readonly string[];
   onConfigured?: (configured: boolean) => void;
   kind: MemoryKind; api: MemoryApi; disabled?: boolean; notify: (notice: MemoryNotice) => void;
   openConversation: (id: number) => void; changed: () => void; onEntryUndo?: () => void; sessionSignal?: AbortSignal; refreshRevision?: number;
@@ -172,6 +173,13 @@ export function MemorySetting({ kind, onConfigured, api, disabled, notify, openC
     }
   }
 
+  useEffect(() => {
+    if (!highlightHashes?.length) return;
+    setEditing(false);
+    setSearch("");
+    setSourceFilter("");
+  }, [highlightHashes]);
+
   function changeView(nextEditing: boolean) {
     setEditing(nextEditing);
     setEntryMode(undefined);
@@ -204,7 +212,7 @@ export function MemorySetting({ kind, onConfigured, api, disabled, notify, openC
     }}>{tr("重新读取")}</button>}
   </>;
 
-  return <section className="memory-setting" aria-label={label}>
+  return <section className="memory-setting" aria-label={label} id={`memory-setting-${kind}`} tabIndex={-1}>
     <div className="memory-setting-tools">
       <div className="memory-switch" role="group" aria-label={tr("{0}显示方式", label)}>
         <button type="button" aria-pressed={!editing} onClick={() => changeView(false)}>{tr("条目")}{view && ` ${view.entries.length}`}</button>
@@ -244,7 +252,7 @@ export function MemorySetting({ kind, onConfigured, api, disabled, notify, openC
         const updated = compactMemoryDate(entry.updated_at);
         const hasSource = Boolean(entry.source_message_id || entry.source_excerpt);
         const writeDisabled = busy || disabled || dirty || outdated || !currentMemoryEntry(view, entry.text);
-        return <li className="memory-row" key={key}>
+        return <li className={"memory-row" + (entry.entry_hash && highlightHashes?.includes(entry.entry_hash) ? " is-conflict-entry" : "")} key={key}>
           <button type="button" className="memory-row-toggle" aria-expanded={opened} disabled={busy && Boolean(entryMode)} onClick={() => {
             setExpanded(opened ? undefined : key); setEntryMode(undefined);
           }}>

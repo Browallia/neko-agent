@@ -489,7 +489,6 @@ class PluginManager:
         package.instance = instance
         package.broken = False
         package.failures = 0
-        generation.owner_ready.set()
         hook_events = {hook["event"] for hook in package.manifest.get("hooks", [])}
         if hook_events:
             package.worker = asyncio.create_task(self.consume(package))
@@ -519,11 +518,7 @@ class PluginManager:
             handler = getattr(package.instance, "on_task_delivery", None)
             if not callable(handler):
                 return refused
-            from backend.runtime import session_input
-
-            with session_input.incoming(package, payload, [owner_id], source="task",
-                                        reference=payload.get("delivery_id")):
-                receipt = await self.perform(package, package.instance, handler, owner_id, payload)
+            receipt = await self.perform(package, package.instance, handler, owner_id, payload)
             if (
                 access.active() and isinstance(receipt, dict)
                 and type(receipt.get("accepted")) is bool
@@ -788,7 +783,7 @@ class PluginManager:
             package.calls.discard(task)
             package.call_released.set()
 
-    async def perform(self, package, instance, operation, *args, read_request=False, control=False):
+    async def perform(self, package, instance, operation, *args, read_request=False):
         if package.instance is not instance:
             raise PluginError("插件已停用或重载", 409)
         limit = package.manifest["runtime"].get("max_concurrency", 4)
@@ -796,30 +791,6 @@ class PluginManager:
         # A dashboard refresh must leave room for e.g. stopping a turn.
         if owner and read_request and limit > 1:
             limit -= 1
-        if owner and control:
-            if package.control_calls >= 8:
-                raise PluginError("正在处理其他项目请求，请稍后重试", 429)
-            package.control_calls += 1
-            task = asyncio.create_task(quotas.call(operation, *args))
-            package.calls.add(task)
-
-            def release_control(done):
-                package.control_calls -= 1
-                package.calls.discard(done)
-                package.call_released.set()
-                if not done.cancelled():
-                    done.exception()
-
-            # Keep a timed-out or disconnected request accounted for until
-            # the handler actually exits. Retries must use the original ID.
-            task.add_done_callback(release_control)
-            try:
-                async with asyncio.timeout(min(2, package.timeout)):
-                    return await asyncio.shield(task)
-            except TimeoutError:
-                raise PluginError("请求结果尚未确认，请用原编号重试", 503) from None
-            except PermissionError:
-                raise PluginError("无法核实本次项目请求", 403) from None
         if len(package.calls) + len(package.active_streams) >= limit:
             if not owner or package.waiting_calls >= 32:
                 raise PluginError("插件并发调用已满", 429)

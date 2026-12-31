@@ -26,3 +26,21 @@ test("SSE parser handles split JSON, multiline payloads, heartbeats and CRLF", a
   for await (const event of readEvents(new Response(stream))) result.push(event);
   deepEqual(result, [{ delta: "截图" }, { done: true }]);
 });
+
+test("only selection quotes include quoted_text in JSON and multipart requests", async () => {
+  const { postChat } = await import("../src/lib/chat-input.ts");
+  const quote = { reply_to: 2, quoted_role: "assistant", quoted_text: "摘录" };
+  const file = new File(["attachment"], "note.txt");
+  for (const attachments of [[], [file]]) {
+    for (const is_excerpt of [undefined, true]) {
+      await postChat(async (path, { body }) => {
+        deepEqual(path, attachments.length ? "chat/upload" : "chat/send");
+        const fields = body instanceof FormData ? Object.fromEntries(body) : JSON.parse(body);
+        deepEqual(Number(fields.reply_to), quote.reply_to);
+        deepEqual(fields.quoted_role, quote.quoted_role);
+        deepEqual(fields.quoted_text, is_excerpt ? quote.quoted_text : undefined);
+        return Response.json({ turn: {} });
+      }, { text: "继续", selected: "local", attachments, reference: { ...quote, is_excerpt } });
+    }
+  }
+});

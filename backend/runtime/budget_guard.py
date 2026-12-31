@@ -301,7 +301,7 @@ def _limit_hit(db, tier, scope, key, keys, usage, limits, *, action, pipeline=No
 def task_steps(db, task):
     return db.execute(
         """SELECT count(*) FROM subtask_steps WHERE subtask_id=? AND attempt=?
-           AND kind NOT IN ('watchdog','message','model_fallback')
+           AND kind NOT IN ('watchdog','message','model_fallback','milestone')
            AND coalesce(status,'done') NOT IN ('running','pending')""",
         (task["id"], task["attempt"]),
     ).fetchone()[0]

@@ -31,7 +31,7 @@ PNG = b"\x89PNG\r\n\x1a\nsample"
 
 
 @pytest.fixture
-def home(tmp_path, monkeypatch):
+def home(tmp_path, monkeypatch, init_test_db):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
@@ -46,7 +46,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(organizer, "submit", lambda _: None)
     monkeypatch.setattr(web.app.state, "chat_scheduler", None, raising=False)
     monkeypatch.setattr(web.app.state, "chat_execution", None, raising=False)
-    storage.init()
+    init_test_db()
 
 
 def client():
@@ -427,16 +427,10 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, tmp_path, mode):
                     assert pending["turn"]["attachments"][0]["name"] == "image.png"
                 else:
                     assert any("追加要求" in item.get("text", "") for item in starts[1]["input"])
-                # The scheduler clears chat_execution before the event loop delivers chat_done.
-                frames = []
-                queue = subscriber[1]
-                async with asyncio.timeout(4):
-                    while True:
-                        frame = await queue.get()
-                        frames.append(frame)
-                        if frame["type"] == "chat_done" and frame["id"] == two["id"]:
-                            break
-                frames.extend(queue.get_nowait() for _ in range(queue.qsize()))
+                # chat_execution is cleared before publish schedules the final
+                # chat_done delivery with call_soon_threadsafe on this same loop.
+                await asyncio.sleep(0)
+                frames = [subscriber[1].get_nowait() for _ in range(subscriber[1].qsize())]
                 assert not any(frame["type"] == "chat_steered" for frame in frames)
                 assert [(frame["type"], frame["id"]) for frame in frames
                         if frame["type"] in ("chat_started", "chat_done")] == [

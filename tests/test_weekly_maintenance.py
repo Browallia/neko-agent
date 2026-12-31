@@ -104,6 +104,7 @@ def test_prune_only_old_terminal_details(memory_trust_home):
         assert db.execute("SELECT content FROM messages").fetchone()[0] == "hello"
 
 
+@pytest.mark.real_storage_init
 def test_sunday_has_four_silent_stages_and_reclaims_legacy_database(
     memory_trust_home, monkeypatch
 ):
@@ -118,7 +119,7 @@ def test_sunday_has_four_silent_stages_and_reclaims_legacy_database(
         db.execute("VACUUM")
     assert routines.run(weekly["id"], now=NOW - timedelta(minutes=1)) is None
     assert routines.run(weekly["id"], now=NOW - timedelta(days=1)) is None
-    monkeypatch.setattr(routines.aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(routines.aux_llm, "routes", lambda **kwargs: [])
     assert routines.run(weekly["id"], now=NOW)["result"] is None
     assert routines.run(weekly["id"], now=NOW + timedelta(minutes=1)) is None
     (run,) = routines.recent_runs()
@@ -288,7 +289,7 @@ def test_weekly_wake_defers_without_consuming_slot(
         )
         assert not db.execute("SELECT 1 FROM job_runs").fetchone()
         db.execute("UPDATE subtasks SET status='done'")
-    monkeypatch.setattr(routines.aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(routines.aux_llm, "routes", lambda **kwargs: [])
     assert (
         routines.run(sid, now=wake + timedelta(seconds=30))["last_scheduled_day"]
         == wake.date().isoformat()
@@ -312,7 +313,7 @@ def test_weekly_skill_uses_next_briefing_slot(
     monkeypatch.setattr(
         routines.dreaming, "discover_skills", lambda day, **kw: days.append(day)
     )
-    monkeypatch.setattr(routines.aux_llm, "routes", lambda: [])
+    monkeypatch.setattr(routines.aux_llm, "routes", lambda **kwargs: [])
     routines.run(sid, now=NOW.replace(hour=13), manual=manual)
     assert days == [(NOW.date() + timedelta(days=offset)).isoformat()]
 

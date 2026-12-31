@@ -28,6 +28,7 @@
 
 - **正常状态**：返回 HTTP `200` 与 `{"status":"ok"}`。
 - **等待平滑重启**：`restart_pending` 期间不关闭接单，新消息自动推迟重启。仅最终空闲检查期间 `draining_for_restart: true`，租约最多 15 秒。等待审批的子任务不占计算槽；更新事务仍等待审批。子任务只能建议重启，需由有权限的用户操作。
+- **子任务重启提示**：未经批准的子任务运行 `server_ctl restart`，只会发出网页顶部的重启提示。返回 `restart_suggested` 表示提示已发出，而非已排程或已生效；子任务带 `--delay` 仍会以非零状态退出。代码修改通过必要的本地测试与构建后即可交付，不必等待新进程验证。
 - **优雅关机中**：仍可接收的探针返回 HTTP `503` 与 `{"status":"draining"}`。
 - **详细信息**：持有效主令牌的请求，或符合 `local_bypass_allowed` 的本机回环直连探针（例如无主令牌，或自动令牌模式下 `NEKO_LOCAL_NO_AUTH=0`），会返回版本、PID、主聊/子任务活动与 `codex_resident` / `claude_resident` 槽位状态；更新验证未放行时不发送 `X-Neko-Build`，其余时候详情与该响应头一起返回。不符合条件的请求只返回 `status`，不发送该响应头。
 - **反向代理提示**：经由反代转发请求时请透传 `Host` 以及 `Forwarded` 或 `X-Forwarded-For`，以免被误判为本机回环直连。
@@ -130,6 +131,20 @@ bash install.sh --service runit
 
 更新前会自动等待主会话、后台子任务、审批和简报等操作排空；排队（`downloading` / `staged` / `draining`）期间可随时在网页取消。
 
+原生 Windows 的 Release 安装执行手动回滚时，请从安装根目录运行（不要进入 `current` 或 `releases`）。如服务使用自定义数据目录，请先将 `PERSONAL_AGENT_HOME` 设为相同目录。使用共享环境的实际路径，避免 PowerShell 或 Python 启动器占用待移除的版本目录：
+
+```powershell
+$slot = (Get-Item -LiteralPath .\current).Target
+$venv = (Get-Item -LiteralPath (Join-Path $slot '.venv')).Target
+$savedPythonPath = $env:PYTHONPATH
+try {
+    $env:PYTHONPATH = $slot
+    & (Join-Path $venv 'Scripts\python.exe') -P -m backend.ops.updater rollback
+} finally {
+    $env:PYTHONPATH = $savedPythonPath
+}
+```
+
 ### 不同部署方式的要求
 
 - **Release 安装**：需从固定入口 `current/start.sh` 启动，持久化数据目录位于 Release 槽位目录（`releases/`）之外。
@@ -223,7 +238,8 @@ bash install.sh --service runit
 | `CODEX_SANDBOX` | `danger-full-access` | 普通执行任务的 Codex 沙箱设置，另可选 `workspace-write` 或 `read-only`。只读任务与独立工作树的限制见下文 |
 | `SUBTASK_CONCURRENCY` | `16` | 可同时运行的后台子任务上限（限制在 `1`–`16`） |
 | `PERSONAL_AGENT_PLUGIN_REGISTRY` | 官方 `neko-plugins` 索引 | 自定义插件市场 HTTPS 索引地址或本地索引路径 |
-| `NEKO_PLUGIN_SANDBOX_IMAGE` | 空 | `python_process` 默认使用 Linux bubblewrap；指定本地可信 Python 镜像后用 Podman 或 Docker 隔离，不自动拉取。隔离不可用时不会退回普通 Python |
+| `NEKO_PLUGIN_SANDBOX_REQUIRED` | 空 | 设为 `1` 禁止 Windows 原生进程插件，要求使用容器沙箱 |
+| `NEKO_PLUGIN_SANDBOX_IMAGE` | 未设置 | `python_process` 默认使用 Linux bubblewrap；指定本地可信 Python 镜像后用 Podman 或 Docker 隔离，不自动拉取。配置镜像后失败不降级 |
 | `NEKO_PLUGIN_ALLOW_ENV_PROXY` | `0` | 设为 `1` 允许插件 HTTP 客户端使用环境代理；也可对单个插件授权，不授予额外网络权限 |
 | `NEKO_STRICT_PLUGIN_SDK` | `0` | 设为 `1` 时，存在 SDK 导入边界审计警告的插件不能加载 |
 | `NEKO_PAIRED_DEVICE_RESTART` | `when_pending` | 已配对设备默认仅可处理待重启状态；`never` 禁止、`always` 允许主动重启。该项不授予更新权限，优先于 `server.paired_device_restart` |
@@ -340,3 +356,9 @@ sudo apt update && sudo apt install -y python3-venv
 2. 执行 `python -m scripts.build_release --check --tag vX.Y.Z` 校验版本号与构建清单。
 3. 推送对应的 annotated tag 后，GitHub Actions Release 工作流会自动运行前后端检查、打包预构建归档，从 `CHANGELOG.md` 提取当版正文用作 Release 说明，并发布 `SHA256SUMS.txt`、含更新要点的 `release-manifest.json` 与 `install.sh`。
 4. 如需提前演练，可在 GitHub Actions 页面手动触发工作流并下载构建制品验证。
+
+## 原生 Windows 执行边界
+
+- `run_command` 使用无交互 PowerShell，从工作区内的非联接目录启动。标准权限下原本无需确认的命令也必须逐条确认，不能设为全局放行。命令不继承宿主凭据环境，使用独立的私有 NTFS 用户配置和临时目录。
+- 未配置容器时，`python_process` 只运行官方或已审批且没有待确认权限升级的插件。若必须使用文件系统沙箱，设置 `NEKO_PLUGIN_SANDBOX_REQUIRED=1` 并配置本地可信容器镜像。
+- Windows Job Object 限制进程资源并负责清理进程树，不隔离文件系统或网络。PowerShell 和原生插件仍以 Neko 账户运行；命令检查与配置目录重定向不能替代操作系统沙箱。禁止用 LocalSystem 运行 Neko 服务；DSH 仍要求受支持的系统沙箱，不会降级。

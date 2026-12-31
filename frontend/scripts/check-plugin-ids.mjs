@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
@@ -41,7 +41,8 @@ export function checkPluginIds(path, text) {
   return errors;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+const norm = p => process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p);
+if (process.argv[1] && norm(process.argv[1]) === norm(fileURLToPath(import.meta.url))) {
   const names = execFileSync(
     "git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "frontend/src"],
     { cwd: root, encoding: "utf8" },

@@ -24,6 +24,10 @@ class RuntimeFailure(ValueError):
     """Raised when a runtime adapter fails to complete a turn."""
 
 
+class RuntimeSessionUnavailable(RuntimeFailure):
+    """A bound native session could not be opened before submitting input."""
+
+
 class RuntimeIndeterminateTurn(RuntimeFailure):
     """The turn may have executed; callers must not automatically replay it."""
 
@@ -131,6 +135,8 @@ class RuntimeTurn:
     web_mcp: bool = False
     # Main chat can reuse its app MCP; plugin-only subprocesses use a separate server.
     app_mcp_web: bool = False
+    owner_tools: bool = False
+    owner_web: bool = False
     trust_turn_id: int | None = None
     subtask_id: int | None = None
     isolated_checkout: bool = False
@@ -159,7 +165,7 @@ class RuntimeTurn:
 
     @property
     def shell_network_enabled(self) -> bool:
-        if not self.allow_native_tools or self.sandbox != "read-only" or self.auxiliary:
+        if not self.allow_native_tools or self.sandbox != "read-only" or self.auxiliary or self.owner_tools:
             return False
         # Workers use the host sandbox policy. Only a chat turn needs verified direct input.
         if self.subtask_id is not None:
@@ -206,7 +212,7 @@ class RuntimeEvent:
       - "message_phase": late phase classification for meta["message_id"] (str)
       - "replace_text": authoritative final text replacing prior delta chunks
       - "live_delta": draft incremental preview chunk (does not alter final response)
-      - "progress": human-readable background step status (str)
+      - "progress": human-readable background status (str), optionally tagged with a public phase
       - "step": structured redacted step dict (item_id, kind, status, title, summary, output_preview, duration_ms)
       - "turn_boundary": marker when a live multi-turn subtask switches to the next user message
       - "tool_calls": list of OpenAI-format tool calls at round end
@@ -232,6 +238,7 @@ class RuntimeHealth:
 
 class RuntimeAdapter(Protocol):
     name: str
+    observes_native_web: bool = False
 
     def is_configured(self) -> bool: ...
 

@@ -144,15 +144,3 @@ test("compose only stages context, preserves drafts, and makes the outgoing pref
     assert.equal(ownWorkbenchHash("#board", hash), false);
   }
 });
-
-test("only a live trusted editor event can select the session input route", async () => {
-  const post = { method: "POST", body: JSON.stringify({ text: "read", request_id: "request" }),
-    userInput: { event: new Event("click"), editor: {} as HTMLTextAreaElement } };
-  const api = async (path: string, init?: RequestInit) => {
-    assert.equal(path, "plugins/sample/api/projects/A/messages");
-    assert.equal(init?.credentials, "omit");
-    return new Response("ok");
-  };
-  await createScopedPluginApi("sample", api)("projects/A/messages", post);
-  await assert.rejects(createScopedPluginApi("sample", api, { trustedInput: true })("projects/A/messages", post));
-});

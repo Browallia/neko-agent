@@ -79,6 +79,7 @@ export type DecisionData = {
   card_id?: string;
   state_version?: number;
   preference_conflict?: string;
+  preference_confirm?: boolean;
   preference_write?: { tool: string; action: string; content: string; replacement?: string };
   title: string;
   allow_custom?: boolean;
@@ -181,6 +182,7 @@ export function DecisionCard<Id extends number | string>({
   const checklistDraft = (id: string) => checklistDrafts[id] ?? { ids: [], note: "" };
 
   const singleQ = questions[0];
+  const directPreferenceChoice = decision.preference_confirm === true && !isMulti && !hasChecklist;
   const singleCustomVisible = !isMulti && !hasChecklist && singleQ && Boolean(customOpen[singleQ.id]);
 
   useEffect(() => {
@@ -233,6 +235,15 @@ export function DecisionCard<Id extends number | string>({
   }).length : 0;
   const allAnswered = answeredCount === questions.length;
 
+  function optionLabel(opt: DecisionOption) {
+    if (directPreferenceChoice) {
+      if (opt.id === "remember") return tr("确认写入（推荐）");
+      if (opt.id === "once") return tr("仅本次生效");
+      if (opt.id === "keep") return tr("暂不写入");
+    }
+    return opt.label;
+  }
+
   function submitSingleOption(q: DecisionQuestion, opt: DecisionOption) {
     if (locked || !onSubmit) return;
     setCustomOpen({});
@@ -250,7 +261,7 @@ export function DecisionCard<Id extends number | string>({
         },
       ],
     };
-    onSubmit(tr("选择：{0}", opt.label), payload);
+    onSubmit(tr("选择：{0}", optionLabel(opt)), payload);
   }
 
   function submitSingleCustom(q: DecisionQuestion) {
@@ -340,6 +351,10 @@ export function DecisionCard<Id extends number | string>({
 
   function selectOption(q: DecisionQuestion, opt: DecisionOption, dismissMode?: DismissMode) {
     if (dismissMode ? dismissLocked : locked) return;
+    if (directPreferenceChoice && !dismissMode) {
+      submitSingleOption(q, opt);
+      return;
+    }
     setCustomOpen((prev) => ({ ...prev, [q.id]: false }));
     setDrafts((prev) => ({
       ...prev,
@@ -425,13 +440,14 @@ export function DecisionCard<Id extends number | string>({
         (resolved ? " resolved" : " pending") +
         (submitting ? " submitting" : "")
       }
-      aria-label={decision.title || tr("确认选项卡")}
+      aria-label={decision.preference_confirm ? tr("确认写入长期偏好") : decision.title || tr("确认选项卡")}
     >
       <div className="dc-head">
         <div className="dc-head-title">
           <ListChecks aria-hidden="true" />
           <span className={decision.preference_write ? "dc-exact-preference" : undefined}>
-            {(!isMulti && singleQ.prompt) || decision.title || tr("请确认")}
+            {directPreferenceChoice ? `${tr("确认写入长期偏好")}\n${singleQ.prompt}`
+              : (!isMulti && singleQ.prompt) || decision.title || tr("请确认")}
           </span>
         </div>
         {(!inbox || submitting || isMulti) && statusPill}
@@ -478,7 +494,7 @@ export function DecisionCard<Id extends number | string>({
 
               <div
                 className="dc-options"
-                role="radiogroup"
+                role={directPreferenceChoice ? "group" : "radiogroup"}
                 aria-label={q.prompt}
               >
                 {q.options.map((opt) => {
@@ -493,14 +509,14 @@ export function DecisionCard<Id extends number | string>({
                     draftAns.option_id === opt.id;
                   const isHighlighted = isChosenResolved || isSelectedDraft;
                   const isDimmed = resolved && !isChosenResolved;
-                  const showConfirm = canInteract && isSelectedDraft && (!isMulti || Boolean(dismissMode));
+                  const showConfirm = !directPreferenceChoice && canInteract && isSelectedDraft && (!isMulti || Boolean(dismissMode));
 
                   return (
                     <div key={opt.id} className="dc-option-row">
                       <button
                         type="button"
-                        role="radio"
-                        aria-checked={isHighlighted}
+                        role={directPreferenceChoice ? undefined : "radio"}
+                        aria-checked={directPreferenceChoice ? undefined : isHighlighted}
                         disabled={dismissMode ? dismissLocked : locked}
                         className={
                           "dc-option" +
@@ -519,7 +535,7 @@ export function DecisionCard<Id extends number | string>({
                         </span>
                         <span className="dc-option-body">
                           <span className="dc-option-top">
-                            <span className="dc-option-label">{opt.label}</span>
+                            <span className="dc-option-label">{optionLabel(opt)}</span>
                             {opt.recommended && (
                               <span className="dc-rec-badge">{tr("推荐")}</span>
                             )}

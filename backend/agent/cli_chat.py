@@ -20,6 +20,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from backend.agent import taint_policy
 from backend.agent.harness import (
     BEHAVIOR_HEADING,
     DYNAMIC_SEP,
@@ -30,6 +31,8 @@ from backend.agent.harness import (
     context_delta,
     context_hash,
 )
+from backend.agent.mcp_audit import drain_events as _drain_mcp_events
+from backend.agent.mcp_audit import watermark as _mcp_audit_watermark
 from backend.agent.native_context import _cold_stats_header, _wrap_turn_context
 from backend.agent.reply_sanitizer import sanitize_reply
 from backend.core import config, media, storage, telemetry
@@ -281,7 +284,7 @@ def _collect_pending_callbacks(
         with storage.database() as db:
             rows = [dict(row) for row in db.execute(
                 f"""SELECT m.id, m.reply, m.quoted_text, m.callback_subtask_id, m.callback_revision,
-                          m.decision, m.created_at, s.report_path
+                          m.decision, m.created_at, s.report_path, s.owner, s.task_mode, s.runner_meta
                    FROM messages m LEFT JOIN subtasks s ON s.id=m.callback_subtask_id
                    WHERE m.id < ?
                      AND (m.id > ? OR m.id IN (SELECT value FROM json_each(?)))
@@ -391,12 +394,15 @@ def _collect_pending_callbacks(
     # Defer normal new deliveries on a burst; never hide a failure or a decision.
     remaining = 2400 if compact else 4800
     deferred = []
+    tainted_callbacks = {row["id"] for row in rows if row["callback_subtask_id"] is not None
+                         and taint_policy.subtask_is_externally_tainted(row)}
     for priority, mid, tid, text, old in sorted(candidates, key=lambda item: (not item[0], item[1])):
         if not priority and len(text) > remaining and callbacks:
             updated_revs[mid] = {**(old if isinstance(old, dict) else {}), "deferred": True}
             deferred.append(tid)
             continue
-        callbacks.append({"role": "assistant", "content": text})
+        callbacks.append({"role": "assistant", "content": text,
+                          **({"external_callback": True} if mid in tainted_callbacks else {})})
         remaining -= len(text)
     if deferred:
         pending = ", ".join(f"#{tid}" for tid in deferred)
@@ -415,6 +421,7 @@ class NativePrompt:
     epoch: int | None = None
     mid: int | None = None
     turn_start: int | None = None
+    external_callbacks: bool = False
 
     def current_start(self, messages):
         if self.turn_start is not None:
@@ -603,6 +610,7 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
         ledger_delta,
         _WIKI_HEADING + "\n" + wiki_delta if wiki_delta else "",
         *dict.fromkeys(str(item["content"]) for item in callbacks),
+        env.inflight,
     ))))
     seen_delta = [wiki_id for wiki_id, line in env.wiki_hits if wiki_id in new_ids and line in wiki_delta]
 
@@ -619,7 +627,7 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
         bootstrap, overflow, seen_full = _native_bootstrap(
             prompt, history, ledger, handoff=handoff, ref_profile=full_profile,
         )
-        full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow))))
+        full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow, env.inflight))))
         return bootstrap + full_delta + full_user, snapshot(seen_full), (full_profile, set(seen_full))
 
     incremental_snapshot = snapshot(seen + seen_delta)
@@ -840,38 +848,6 @@ def _write_mcp_context(mcp_turn_ctx: dict[str, Any]) -> tuple[Path, Path]:
     return ctx_path, events_path
 
 
-def _drain_mcp_events(events_path: Path | None, offset: int) -> tuple[list[dict[str, Any]], int]:
-    if events_path is None or not events_path.is_file():
-        return [], offset
-    from backend.agent.delivery import saved_card
-
-    out: list[dict[str, Any]] = []
-    try:
-        with open(events_path, encoding="utf-8") as fh:
-            fh.seek(offset)
-            while (line := fh.readline()).endswith("\n"):
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict):
-                        if mid := item.get("delivery_mid"):
-                            saved, body = saved_card(mid, wait_for_commit=True)
-                            card = item.get("decision") or {}
-                            verified = saved.get("card_id") == card.get("card_id") if saved else (
-                                not card and body == item.get("body")
-                            )
-                            if not verified:
-                                offset = fh.tell()
-                                continue
-                            item["decision"] = saved
-                        out.append(item)
-                except json.JSONDecodeError:
-                    pass
-                offset = fh.tell()
-    except (OSError, sqlite3.Error, UnicodeError):
-        pass
-    return out, offset
-
-
 def stream(
     provider: str,
     model: str,
@@ -892,7 +868,6 @@ def stream(
     trust_turn_id: int | None = None,
     ref_context=None,
     isolated_cwd=None,
-    scope=None,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
     adapter = get_adapter(provider)
@@ -916,8 +891,7 @@ def stream(
     memory_retry = memory_retry or bool((mcp_turn_ctx or {}).get("memory_delivery_retry"))
     agy_acp = (provider == "agy" and allow_tools and not memory_retry and mcp_turn_ctx is not None
                and agy_resident.selected())
-    private_session = bool(scope and scope.owner_key != "main")
-    if provider == "agy" and allow_tools and not agy_acp and not private_session:
+    if provider == "agy" and allow_tools and not agy_acp:
         # The legacy path doesn't advance an ACP thread. Don't resume across
         # a gap after a memory retry or a rollback to the legacy path.
         settings = storage.get_settings()
@@ -985,9 +959,10 @@ def stream(
         if memory_retry:
             # Same thread identity; this internal round exposes neither web channel.
             backend, web_mcp = "off", False
-        if trust_turn_id and not memory_retry and (backend in ("native", "hybrid") or
-                not backend and allow_native_tools and not agy_acp and getattr(adapter, "native_web_search", False)):
-            storage.mark_turn_tainted(trust_turn_id, "native:web_available")
+        native_backend = backend or ("native" if allow_native_tools and not agy_acp
+                                     and getattr(adapter, "native_web_search", False) else "off")
+        if trust_turn_id and not memory_retry and taint_policy.opaque_native_web(adapter, native_backend):
+            storage.mark_turn_tainted(trust_turn_id, taint_policy.OPAQUE_WEB)
         external_mcp_configured = getattr(adapter, "external_mcp_configured", None)
         mcp_snapshot = getattr(adapter, "mcp_snapshot", None) if is_codex else None
         if trust_turn_id and mcp_snapshot and codex_resident.eligible(turn):
@@ -1000,7 +975,7 @@ def stream(
             storage.mark_turn_tainted(trust_turn_id, "native:external_mcp_available")
         is_followup_round = bool(
             in_turn_session
-            and (in_turn_key == session_key or (not in_turn_key and (private_session or web_settings is None)))
+            and (in_turn_key == session_key or (not in_turn_key and web_settings is None))
         )
         settings = storage.get_settings() if native_prompt is not None else None
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
@@ -1046,8 +1021,9 @@ def stream(
                 next_cb_revs = {}
             attempted_resume = bool(turn.session_id)
             attribution_primary = 0 if attempted_resume else 1
-        if pending_callbacks and trust_turn_id:
-            storage.mark_turn_tainted(trust_turn_id, "system:callback_context")
+        if trust_turn_id and (any(item.get("external_callback") for item in pending_callbacks or ())
+                              or native_prompt and native_prompt.external_callbacks and not turn.session_id):
+            storage.mark_turn_tainted(trust_turn_id, taint_policy.CALLBACK_CONTEXT)
         if use_app_mcp:
             if native_prompt is not None:
                 payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
@@ -1064,6 +1040,13 @@ def stream(
                     cold_header=cold_header,
                     protocol=_MCP_PROTOCOL,
                 )
+            if trust_turn_id and native_prompt and native_prompt.external_callbacks and turn.session_id:
+                full_prompt = fallback
+
+                def fallback():
+                    storage.mark_turn_tainted(trust_turn_id, taint_policy.CALLBACK_CONTEXT)
+                    return full_prompt() if callable(full_prompt) else full_prompt
+
             turn = replace(turn, system_static=sys_static, system_dynamic="")
             if backend:
                 turn = prepare_turn(turn, backend)
@@ -1170,7 +1153,7 @@ def stream(
         clean = SECRET.sub("[已脱敏]", " ".join(title.splitlines())).strip()
         return clean[:96]
 
-    workdir = isolated_cwd or (scope and scope.workdir) or str(config.router_workspace())
+    workdir = isolated_cwd or str(config.router_workspace())
 
     async def bind_session(sid, resumed):
         await asyncio.to_thread(storage.bind_native_session_turn, provider, sid, trust_turn_id, resuming=resumed)
@@ -1182,9 +1165,14 @@ def stream(
             await bind_session(turn.session_id, True)
         async with aclosing(adapter.stream(turn, cancel_event)) as events:
             async for evt in events:
-                if (trust_turn_id and turn.shell_network_enabled and evt.kind == "step"
-                        and isinstance(evt.value, dict) and evt.value.get("kind") == "command"):
-                    await asyncio.to_thread(storage.mark_turn_tainted, trust_turn_id, "native:command")
+                if trust_turn_id and evt.kind == "step" and isinstance(evt.value, dict):
+                    source = taint_policy.native_step_source(
+                        evt.value, evt.meta, command_may_network=(
+                            not is_codex or turn.sandbox != "read-only" or turn.shell_network_enabled
+                        ),
+                    )
+                    if source:
+                        await asyncio.to_thread(storage.mark_turn_tainted, trust_turn_id, source)
                 if (
                     allow_tools and trust_turn_id and evt.kind == "session"
                     and isinstance(evt.value, str) and evt.value != turn.session_id
@@ -1257,7 +1245,6 @@ def stream(
                 messages=[],
                 model=model or "default",
                 workdir=workdir,
-                require_session=bool(scope and scope.require_session),
                 effort=effort,
                 sandbox="danger-full-access" if full_access else "read-only",
                 allow_native_tools=allow_native_tools,
@@ -1269,9 +1256,6 @@ def stream(
                 idle_timeout=180.0 if (agy_acp or provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
                 main_session=allow_tools and (provider in ("dsh", "copilot") or is_codex or (provider in ("agy", "claude") and not memory_retry)),
-                networked_read_only_shell=bool(
-                    allow_native_tools and is_codex and not memory_retry and direct_input
-                ),
                 trust_turn_id=trust_turn_id,
                 midloop_steer=steer_hook if provider in ("dsh", "copilot") or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
@@ -1294,18 +1278,8 @@ def stream(
                             ref_context.injected_profile.update(profile_ids)
                             ref_context.injected_wiki.update(wiki_ids)
                             reported_refs = ref_payloads[0]
-                    if trust_turn_id and evt.kind == "step" and isinstance(evt.value, dict):
-                        from backend.runtime.app_mcp import APP_MCP_NAME
-
-                        kind = evt.value.get("kind")
-                        server, tool = evt.meta.get("mcp_server"), str(evt.meta.get("tool_name") or "")
-                        external_mcp = (server and server != APP_MCP_NAME) or (
-                            tool.startswith("mcp__") and not tool.startswith(f"mcp__{APP_MCP_NAME}__")
-                        )
-                        if kind == "web" or evt.meta.get("builtin_web") or kind == "mcp" and external_mcp:
-                            await asyncio.to_thread(storage.mark_turn_tainted, trust_turn_id, f"native:{kind}")
                     # A retry can change the session key before queued events are consumed.
-                    yield evt, session_key, next_cb_revs, context_snapshots
+                    yield evt, session_key, next_cb_revs, context_snapshots, _mcp_audit_watermark(events_path)
 
         return _gen()
 
@@ -1335,8 +1309,7 @@ def stream(
     def forget_session(sid):
         if isolated_cwd:
             return
-        if not private_session:
-            _invalidate_native_session(provider, sid)
+        _invalidate_native_session(provider, sid)
         if session_state is not None and session_state.get("session_id") == sid:
             session_state.pop("session_id", None)
             session_state.pop("session_key", None)
@@ -1355,10 +1328,9 @@ def stream(
                         return broker.is_waiting_for_message(steer_hook.reply_id() if steer_hook else turn_mid)
 
                 safety_hook_url = app_mcp.safety_hook_url()
-                secret = scope.grant if private_session else broker.hook_secret
-                if safety_hook_url and secret:
+                if safety_hook_url and broker.hook_secret:
                     path = ctx_path.with_suffix(".secret")
-                    app_mcp.write_safety_secret_file(path, secret)
+                    app_mcp.write_safety_secret_file(path, broker.hook_secret)
                     safety_secret_path = path
             except Exception:
                 safety_hook_url = ""
@@ -1375,11 +1347,11 @@ def stream(
         elif provider == "claude" and allow_tools and (claude_resident.enabled() or claude_resident.has_slot()):
             loop = claude_resident.main_loop()
         runtime_events = run_async_stream(factory, event_loop=loop) if loop else run_async_stream(factory)
-        for evt, event_session_key, event_cb_revs, snapshots in runtime_events:
+        for evt, event_session_key, event_cb_revs, snapshots, audit_watermark in runtime_events:
             if cancel_token is not None and cancel_token.is_cancelled:
                 return
             if use_app_mcp and events_path is not None:
-                mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset)
+                mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset, through=audit_watermark)
                 for item in mcp_evts:
                     mcp_tool_count += 1
                     explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
@@ -1481,8 +1453,6 @@ def stream(
                 if isinstance(evt.value, int):
                     reported_tokens = evt.value
                 telemetry.usage(evt.meta)
-                if scope and scope.on_usage:
-                    scope.on_usage(reported_tokens, evt.meta)
             elif evt.kind == "progress" and isinstance(evt.value, str) and evt.value.strip():
                 status_line = SECRET.sub("[已脱敏]", evt.value.strip())[:96]
                 if status_line and status_line != last_status:
@@ -1506,10 +1476,7 @@ def stream(
                 status_line = _format_step_status(evt.value)
                 if status_line and status_line != last_status:
                     last_status = status_line
-                    step = {"title": status_line}
-                    if scope and scope.budget_scope == "lead":
-                        step["kind"] = kind
-                    yield {"status": status_line, "step": step}
+                    yield {"status": status_line}
             elif evt.kind in ("delta", "message_phase") and isinstance(evt.value, str):
                 message_id = evt.meta.get("message_id")
                 phase = evt.value if evt.kind == "message_phase" else evt.meta.get("phase")

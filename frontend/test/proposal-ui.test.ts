@@ -17,8 +17,11 @@ test("shared inbox identity, independent submission phases and resource scope", 
   assert.equal(guardFor(item, "key").expected_version, 2);
   assert.notEqual(guardKey(item, 1), guardKey({...item, state_version: 3}, 1));
   const a = { ...turn.decision!, status: "pending" as const, resource_key: "repo:a:main" };
-  assert.ok(conflicts(a, {...a}));
+  assert.ok(!conflicts(a, {...a}));
   assert.ok(!conflicts(a, {...a, resource_key: "repo:b:main"}));
+  assert.ok(conflicts({...a, plan_id: "1"}, {...a, plan_id: 1, resource_key: "repo:b:main"}));
+  const deploy = { ...a, resource_key: "deploy:example" };
+  assert.ok(conflicts(deploy, {...deploy}));
   assert.equal(submissionFor(a, {phase: "accepting"}).phase, "accepting");
   assert.equal(submissionFor(a, undefined).phase, "idle");
 });
