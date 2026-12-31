@@ -358,7 +358,7 @@ def test_read_only_cli_and_prompt(run_agy, sandbox, allow_native_tools, read_onl
     else:
         assert prompt == "检查工作区"
     assert json.loads(cmd[cmd.index("--settings") + 1]) == {
-        "permissions": {"deny": ["read_url(*)", "execute_url(*)"]},
+        "permissions": {"deny": ["read_url(*)", "execute_url(*)", "search_web(*)", "google_search(*)"]},
     }
 
 
@@ -452,7 +452,8 @@ def test_isolated_auxiliary_acp_uses_supported_logging_flag(monkeypatch, tmp_pat
         async def request(self, method, params, **_kwargs):
             calls.append(method)
             if method == "session/new":
-                assert params == {"cwd": str(tmp_path), "mcpServers": []}
+                assert params == {"cwd": str(tmp_path), "mcpServers": [],
+                                  "_meta": {"antigravity": {"disableBuiltInTools": True}}}
                 return {"sessionId": "test", "modes": {"currentModeId": "plan"}}
             if method == "session/prompt":
                 return {"text": '{"assignments":[]}'}

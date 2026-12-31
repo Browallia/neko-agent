@@ -17,7 +17,7 @@ from backend.core import event_review_context as review_context
 from backend.core import event_review_prompt as prompt_rules
 from backend.plugins import secrets
 from backend.runtime import adapters, aux_llm, budget_guard, closeout, step_summary
-from backend.runtime.adapters import codex, openai_compat
+from backend.runtime.adapters import claude, codex, copilot, dsh, openai_compat
 from backend.runtime.adapters.base import RunnerResult, RuntimeTurn
 from backend.runtime.adapters.process import wait_or_cancel
 from backend.runtime.provider_registry import ManagedAdapter
@@ -164,10 +164,11 @@ def parse_stage1_output(raw, extra_secrets=()):
 
 
 def supports_isolation(adapter):
-    # Plugin-declared capabilities alone cannot enforce a tool-free runtime.
-    return not isinstance(adapter, ManagedAdapter) or type(adapter.inner) in (
-        codex.CodexAppServerAdapter, openai_compat.OllamaAdapter, openai_compat.OpenAICompatAdapter,
-    )
+    # AGY and unknown adapters cannot attest deterministic native web shutdown.
+    transports = (codex.CodexAppServerAdapter, openai_compat.OllamaAdapter, openai_compat.OpenAICompatAdapter)
+    if isinstance(adapter, ManagedAdapter):
+        return type(adapter.inner) in transports  # Do not trust plugin-declared capabilities.
+    return type(adapter) in (*transports, claude.ClaudeBareAdapter, copilot.CopilotAcpAdapter, dsh.DshAdapter)
 
 
 def build_stage1_evidence(raw_clean, extra_secrets=()):
@@ -215,6 +216,8 @@ async def run_stage1(task, cfg, evidence, extra, cancel):
                     if ev.kind == "usage":
                         tokens, usage = ev.value, ev.meta
                     if (ev.kind in ("tool_call", "tool_calls") or ev.meta.get("exit_code", 0) != 0
+                            or (ev.kind == "step" and isinstance(ev.value, dict)
+                                and ev.value.get("kind") not in ("thinking", "reasoning", "plan"))
                             or ev.meta.get("finish_reason") in ("length", "tool_calls", "content_filter")):
                         return Stage1Decision(reason_code="stage1_runtime_error", route=provider)
             return replace(parse_stage1_output(text, extra) if done else Stage1Decision(reason_code="stage1_runtime_error"), route=provider)

@@ -3,11 +3,14 @@
 import asyncio
 import json
 import stat
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import pytest
+from test_copilot_adapter import _wire, _write_fake_copilot
 from test_event_analysis import anyio_backend as anyio_backend
 from test_event_analysis import inbox
 from test_event_analysis import source as source
@@ -26,7 +29,22 @@ from backend.runtime import (
     subtasks,
     web_routing,
 )
-from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
+from backend.runtime.adapters import (
+    agy,
+    claude,
+    codex,
+    copilot,
+    dsh,
+    dsh_config,
+    openai_compat,
+)
+from backend.runtime.adapters.base import (
+    RuntimeEvent,
+    RuntimeFailure,
+    RuntimeHealth,
+    RuntimeTurn,
+)
+from backend.runtime.provider_registry import ManagedAdapter
 
 REF = "github:github.com:org/widget:mr:7"
 SHA = "a" * 40
@@ -77,17 +95,22 @@ def fixture(source, monkeypatch, tmp_path):
     monkeypatch.setattr(event_analysis, "_has_grant", lambda *_: True)
     monkeypatch.setattr(aux_llm, "routes", lambda **_: [("fixture-api", "fast")])
     stage1, stage2 = [], []
-    responses = SimpleNamespace(first=json.dumps(PASS), second="Deep private report")
+    responses = SimpleNamespace(first=json.dumps(PASS), second="Deep private report", steps=[])
 
     async def first(turn, cancel):
         stage1.append(turn)
         if isinstance(responses.first, BaseException):
             raise responses.first
         yield RuntimeEvent("delta", responses.first)
+        for kind in responses.steps:
+            yield RuntimeEvent("step", {"kind": kind})
         yield RuntimeEvent("usage", 100, {"input_tokens": 80, "output_tokens": 20})
         yield RuntimeEvent("done", None, {"finish_reason": "stop"})
 
-    monkeypatch.setattr(runners.adapters, "get_adapter", lambda _: SimpleNamespace(stream=first))
+    real_adapter = runners.adapters.get_adapter
+    stage1_api = openai_compat.OllamaAdapter()
+    monkeypatch.setattr(stage1_api, "stream", first)
+    monkeypatch.setattr(runners.adapters, "get_adapter", lambda p: stage1_api if p == "fixture-api" else real_adapter(p))
 
     async def second(adapter, turn, settings, cancel, *, prepare=web_routing.prepare_turn, **_):
         turn = prepare(turn, settings.mode)
@@ -288,10 +311,8 @@ def test_stage2_strips_comments_and_isolates_context_and_experience(fixture, pro
 def test_stage2_locks_readonly_no_web_and_local_only_publish(fixture, monkeypatch, provider):
     fixture.route.provider = provider
     if provider == "claude":
-        adapter_factory = runners.adapters.get_adapter
-        monkeypatch.setattr(runners.adapters, "get_adapter", lambda p: SimpleNamespace(is_configured=lambda: True)
-                            if p == "claude" else adapter_factory(p))
-        monkeypatch.setattr(config, "CLAUDE_DEFAULT_MODEL", "test")
+        monkeypatch.setattr(config, "CLAUDE_BIN", "claude-test")
+        monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test")
     guards = suppress_deliveries(monkeypatch)
     row, audit = run(fixture.dispatch())
     assert row["status"] == "done" and audit["publish_policy"] == "local_only"
@@ -391,3 +412,249 @@ def test_stage2_does_not_read_context_after_trust_revoked(fixture, monkeypatch):
     row, audit = run(task)
     assert row["status"] == "done" and audit["reason_code"] == "trust_changed" and not fixture.stage2
     assert_silent(task)
+
+
+@pytest.mark.parametrize("kind", ["command", "web_search", "mcp", "file_edit", None, "thinking", "reasoning", "plan"])
+def test_stage1_rejects_cli_tool_steps_even_after_valid_json(fixture, kind):
+    fixture.responses.steps = [kind]
+    task = fixture.dispatch()
+    row, audit = run(task)
+    assert row["status"] == "done"
+    if kind in ("thinking", "reasoning", "plan"):
+        assert audit["stage2_complete"] and fixture.stage2
+    else:
+        assert audit["reason_code"] == "stage1_runtime_error" and audit["fail_closed"] and not fixture.stage2
+        assert_silent(task)
+
+
+@pytest.mark.parametrize("stage", [1, 2])
+def test_agy_is_rejected_before_launch_in_both_stages(fixture, monkeypatch, stage):
+    adapter = agy.AgyAdapter()
+    assert not two.supports_isolation(adapter) and not two.supports_isolation(object())
+    monkeypatch.setattr(adapter, "stream", Mock(side_effect=AssertionError("AGY launched")))
+    get_adapter = runners.adapters.get_adapter
+    monkeypatch.setattr(runners.adapters, "get_adapter", lambda p: adapter if p == "agy" else get_adapter(p))
+    if stage == 1:
+        fixture.settings["stage1"]["allow_cli"] = True
+        monkeypatch.setattr(aux_llm, "routes", lambda *, allow_cli: [("agy", "default")] if allow_cli else [])
+    else:
+        fixture.route.provider = "agy"
+    task = fixture.dispatch()
+    row, audit = run(task)
+    assert row["status"] == ("done" if stage == 1 else "failed")
+    assert audit["reason_code"] == ("stage1_no_route" if stage == 1 else "stage2_runtime_error")
+    assert len(fixture.stage1) == stage - 1 and not fixture.stage2
+    adapter.stream.assert_not_called()
+    assert_silent(task)
+
+
+@pytest.fixture(params=["stage1", "stage2"])
+def isolated_turn(request, tmp_path):
+    system = two.prompt_rules.STAGE1_SYSTEM.strip() if request.param == "stage1" else two.prompt_rules.STAGE2_ADDENDUM
+    return RuntimeTurn(messages=[{"role": "user", "content": "pinned diff"}], system_static=system,
+                       workdir=str(tmp_path), web_backend="off", sandbox="read-only", timeout=10,
+                       auxiliary=True, isolated_auxiliary=True, json_mode=request.param == "stage1")
+
+
+class LaunchCaptured(Exception):
+    """Stop at the native transport boundary, after building the real launch request."""
+
+
+@pytest.mark.anyio
+async def test_codex_isolation_argv_and_thread_payload(monkeypatch, tmp_path, isolated_turn):
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "config.toml").write_text('[mcp_servers.external]\nurl="https://example.org/mcp"\n')
+    adapter = codex.CodexAppServerAdapter()
+    monkeypatch.setattr(config, "CODEX_BIN", "codex-test")
+    monkeypatch.setattr(adapter, "_codex_home", lambda: home)
+    monkeypatch.setattr(adapter, "_env", dict)
+
+    @asynccontextmanager
+    async def process(argv, cwd, *_args, **_kwargs):
+        assert cwd == isolated_turn.workdir
+        assert {"shell_tool", 'web_search="disabled"', 'sandbox_mode="read-only"',
+                "mcp_servers.external.enabled=false", "features.plugins=false",
+                "features.in_app_browser=false"} <= set(argv)
+        assert argv[argv.index("shell_tool") - 1] == "--disable"
+        assert not any(arg.startswith("mcp_servers.") and arg.endswith("=true") for arg in argv)
+        yield object()
+
+    async def request(method, params, **_):
+        assert method == "thread/start" and params["sandbox"] == "read-only"
+        assert params["approvalPolicy"] == "never" and params["ephemeral"] is True
+        assert params["developerInstructions"] == isolated_turn.system_prompt
+        assert "dynamicTools" not in params
+        raise LaunchCaptured
+
+    async def initialize(*_):
+        return SimpleNamespace(request=request), False
+
+    monkeypatch.setattr(codex, "managed_process", process)
+    monkeypatch.setattr(adapter, "_initialize", initialize)
+    assert two.supports_isolation(adapter)
+    with pytest.raises(LaunchCaptured):
+        await anext(adapter.stream(isolated_turn))
+
+
+@pytest.mark.anyio
+async def test_claude_isolation_argv(monkeypatch, isolated_turn):
+    monkeypatch.setattr(config, "CLAUDE_BIN", "claude-test")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test")
+
+    @asynccontextmanager
+    async def process(argv, cwd, env, **_):
+        assert cwd == isolated_turn.workdir == env["CLAUDE_CONFIG_DIR"]
+        assert {"--bare", "--strict-mcp-config", "--no-session-persistence"} <= set(argv)
+        assert argv[argv.index("--tools") + 1] == argv[argv.index("--setting-sources") + 1] == ""
+        assert json.loads(argv[argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
+        assert not {"--allowedTools", "--resume", "--dangerously-skip-permissions"} & set(argv)
+        assert argv[argv.index("--system-prompt") + 1] == isolated_turn.system_prompt
+        raise LaunchCaptured
+        yield  # Stop before starting a subprocess.
+
+    monkeypatch.setattr(claude, "managed_process", process)
+    adapter = claude.ClaudeBareAdapter()
+    assert two.supports_isolation(adapter)
+    with pytest.raises(LaunchCaptured):
+        await anext(adapter.stream(isolated_turn))
+
+
+def test_copilot_isolation_argv_and_acp_payload(monkeypatch, tmp_path, isolated_turn):
+    record = tmp_path / "copilot-launch.json"
+    monkeypatch.setattr(config, "COPILOT_BIN", _write_fake_copilot(tmp_path, "normal", record, monkeypatch))
+    monkeypatch.setattr(config, "resolve_copilot_home", lambda: tmp_path / "copilot-home")
+    adapter = copilot.CopilotAcpAdapter()
+    assert two.supports_isolation(adapter)
+
+    async def drain():
+        return [ev async for ev in adapter.stream(isolated_turn)]
+
+    assert any(ev.kind == "done" for ev in asyncio.run(drain()))
+    argv = json.loads(record.read_text(encoding="utf-8"))["argv"]
+    assert {"--disable-builtin-mcps", "--no-custom-instructions", "--disallow-temp-dir"} <= set(argv)
+    assert not {"--additional-mcp-config", "--allow-tool", "--trust-folder"} & set(argv)
+    assert argv[argv.index("--available-tools") + 1] == "__neko_no_tools__"
+    assert {"read", "write", "shell", "url"} <= {argv[i + 1] for i, arg in enumerate(argv) if arg == "--deny-tool"}
+    wire = {packet["method"]: packet["params"] for packet in _wire(record) if "params" in packet}
+    assert wire["session/new"]["mcpServers"] == [] and "session/load" not in wire
+    assert wire["session/prompt"]["prompt"] == [{"type": "text", "text": isolated_turn.system_prompt + "\n\npinned diff"}]
+
+
+@pytest.mark.anyio
+async def test_dsh_isolation_argv_and_patch(monkeypatch, tmp_path, isolated_turn):
+    adapter = dsh.DshAdapter()
+
+    async def healthy():
+        return RuntimeHealth(True, "ready", "fixture")
+
+    monkeypatch.setattr(adapter, "probe_health", healthy)
+    monkeypatch.setattr(dsh_config, "binary", lambda: "dsh-test")
+    monkeypatch.setattr(dsh_config, "credentials", lambda: ("test", "https://example.org", "deepseek-official"))
+    monkeypatch.setattr(dsh_config, "verify_profile", lambda profile: None)
+    monkeypatch.setattr(dsh_config.dsh_catalog, "options", lambda: {"worker_profile": "acp"})
+    monkeypatch.setattr(dsh_config, "home", lambda: tmp_path / "dsh-home")
+
+    @asynccontextmanager
+    async def process(argv, cwd, env, **_):
+        assert cwd == isolated_turn.workdir and env["DSH_PERMISSION_MODE"] == "read-only"
+        assert argv[argv.index("--profile") + 1] == "headless"
+        assert argv[argv.index("--permission-mode") + 1] == "read-only"
+        assert argv[argv.index("--approval-policy") + 1] == "never"
+        path = Path(argv[argv.index("--patch") + 1])
+        rows = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
+        by_id = {row["id"]: row for row in rows}
+        assert by_id["sandbox-policy"]["config"]["additionalWritableRoots"] == []
+        assert by_id["sandbox-policy"]["config"]["mode"] == "read-only"
+        assert by_id["tool-fs"]["config"] == dict(read=False, readImage=False, write=False, edit=False, applyPatch=False)
+        assert all(by_id[k]["disabled"] for k in ("tool-fs-search", "tool-bash", "tool-pwsh", "tool-web",
+                                                "web-search-deepseek", "web-fetch-http", "tool-subagent", "remote-access"))
+        assert not any(row.get("insert") for row in rows)
+        assert by_id["system-prompt"]["config"]["personaPrefix"] == isolated_turn.system_static
+        raise LaunchCaptured
+        yield  # No subprocess is needed to verify the launch contract.
+
+    monkeypatch.setattr(dsh, "managed_process", process)
+    assert two.supports_isolation(adapter)
+    with pytest.raises(LaunchCaptured):
+        await anext(adapter.stream(isolated_turn))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("append", [True, False])
+async def test_agy_isolated_acp_shell_and_wire_contract(monkeypatch, isolated_turn, append):
+    monkeypatch.setattr(config, "AGY_BIN", "agy-test")
+    calls = {}
+
+    @asynccontextmanager
+    async def process(argv, cwd, *_args, **_kwargs):
+        assert cwd == isolated_turn.workdir and "--sandbox" in argv
+        denied = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
+        assert {"search_web(*)", "google_search(*)", "read_url(*)", "write_file(*)", "command(*)", "mcp(*)"} <= set(denied)
+        yield object()
+
+    class Rpc:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def request(self, method, params, **_):
+            calls[method] = params
+            return {
+                "initialize": {"agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": append}}}}},
+                "session/new": {"sessionId": "new", "modes": {"currentModeId": "plan"}},
+                "session/prompt": {"text": "reviewed"},
+            }.get(method, {})
+
+        def drain_notifications(self):
+            return ()
+
+    monkeypatch.setattr(agy, "managed_process", process)
+    monkeypatch.setattr(agy, "JsonRpcChannel", Rpc)
+    adapter = agy.AgyAdapter()
+    assert not two.supports_isolation(adapter)  # The legacy ACP defense is not an attestation for private reviews.
+    if not append:
+        with pytest.raises(RuntimeFailure, match="系统提示词"):
+            await anext(adapter.stream(isolated_turn))
+        assert list(calls) == ["initialize"]
+        return
+    assert "done" in [ev.kind async for ev in adapter.stream(isolated_turn)]
+    assert calls["session/new"] == {"cwd": isolated_turn.workdir, "mcpServers": [], "_meta": {"antigravity": {
+        "disableBuiltInTools": True, "systemPrompt": {"append": isolated_turn.system_prompt},
+    }}}
+    assert calls["session/set_mode"]["modeId"] == "plan"
+    assert calls["session/prompt"]["prompt"] == [{"type": "text", "text": "pinned diff"}]
+
+
+@pytest.mark.anyio
+async def test_stage2_managed_openai_compat_request_uses_deep_output_budget(source, monkeypatch, tmp_path):
+    adapter = openai_compat.OpenAICompatAdapter(url="https://example.org/chat/completions", native_web_search=True)
+    managed = ManagedAdapter(SimpleNamespace(create_runner=lambda: adapter), None)
+    managed.bind_runner()
+    provider = "fixture-api"
+    entry = SimpleNamespace(adapter=managed, plugin_id="fixture-provider", model_by_id={}, descriptor=SimpleNamespace(
+        capabilities=SimpleNamespace(supports_tools=True, execution_kind="api"), protocol="openai-compat"))
+    monkeypatch.setattr(runners.adapters, "get_adapter", lambda p: managed if p == provider else None)
+    monkeypatch.setattr(runners.runtime_registry, "get", lambda p: entry if p == provider else None)
+    storage.set_settings({"execution_permission_mode": "full_access", "web_search_mode": "auto"})
+    requests = []
+
+    def upstream(request):
+        requests.append(json.loads(request.content))
+        chunk = {"choices": [{"delta": {"content": "deep report"}, "finish_reason": "stop"}]}
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(openai_compat.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(upstream), **kw))
+    task = dict(owner="main", dispatch_key="event:1:triage", task_mode="review", workdir=str(tmp_path),
+                target_provider=provider, target_model="fixture-deep", auxiliary=True, _two_stage_stage2=True, _event_web=True)
+
+    async def progress(_):
+        pass
+
+    res = await runners.run_api_model(task, [{"role": "system", "content": "system"}, {"role": "user", "content": "diff"}],
+                                      progress, asyncio.Event())
+    assert not res.error and res.text == "deep report"
+    (payload,) = requests
+    assert payload["max_tokens"] == 2048 and payload["stream"]
+    assert not {"tools", "tool_choice", "web_search_options"} & payload.keys()
+    assert two.prompt_rules.STAGE2_ADDENDUM in payload["messages"][0]["content"]

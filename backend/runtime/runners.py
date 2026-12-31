@@ -582,6 +582,8 @@ async def run_agy(
     if isinstance(workdir, RunnerResult):
         return workdir
     adapter = adapters.get_adapter("agy")
+    if task.get("_two_stage_stage2") and not event_review_pipeline.supports_isolation(adapter):
+        return RunnerResult(text=None, error="执行器不支持隔离评审")
     assert adapter is not None
 
     search_settings = _worker_search_settings(task)
@@ -983,6 +985,8 @@ async def run_claude(
         return workdir
     provider = task.get("target_provider", "claude")
     adapter = adapters.get_adapter(provider)
+    if task.get("_two_stage_stage2") and not event_review_pipeline.supports_isolation(adapter):
+        return RunnerResult(text=None, error="执行器不支持隔离评审")
     is_dsh = provider == "dsh"
     is_copilot = provider == "copilot"
     language = task.get("_ui_locale", i18n.DEFAULT_LANGUAGE)
@@ -1296,7 +1300,7 @@ async def run_api_model(
         effort=task.get("target_effort") or "",
         provider_id=provider,
         provider_protocol=_provider_meta(provider).get("protocol", ""),
-        max_output_tokens=compat.max_tokens if compat else None,
+        max_output_tokens=compat.max_tokens if compat else (2048 if task.get("_two_stage_stage2") else None),
         timeout=180,
     )
 

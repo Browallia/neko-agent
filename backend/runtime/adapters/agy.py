@@ -218,14 +218,10 @@ def _agy_step_item(update: dict) -> dict:
 
 
 def _permission_args(turn: RuntimeTurn, *, acp: bool = False) -> list[str]:
+    deny = ["read_url(*)", "execute_url(*)", "search_web(*)", "google_search(*)"]
     if turn.auxiliary and not turn.allow_native_tools:
-        deny = [
-            "read_file(*)", "write_file(*)", "command(*)", "mcp(*)",
-            "read_url(*)", "execute_url(*)", "download_url(*)",
-        ]
-    elif not acp and turn.web_backend in ("builtin", "off"):
-        deny = ["read_url(*)", "execute_url(*)"]
-    else:
+        deny += ["read_file(*)", "write_file(*)", "command(*)", "mcp(*)", "download_url(*)"]
+    elif acp or turn.web_backend not in ("builtin", "off"):
         return []
     return ["--settings", json.dumps({"permissions": {"deny": deny}})]
 
@@ -274,11 +270,19 @@ class AgyAdapter:
                 "initialize", {"protocolVersion": 1, "clientCapabilities": {}},
                 cancel_event=cancel_event,
             )
-            if turn.images and not response.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"):
+            caps = agy_resident._dict(agy_resident._dict(response).get("agentCapabilities"))
+            if turn.images and agy_resident._dict(caps.get("promptCapabilities")).get("image") is not True:
                 raise RuntimeFailure("当前 AGY CLI 不支持图片输入")
-            session = await rpc.request(
-                "session/new", {"cwd": turn.workdir, "mcpServers": []}, cancel_event=cancel_event,
-            )
+            options = {"disableBuiltInTools": True} if turn.isolated_auxiliary else {}
+            if system := turn.system_prompt:
+                prompt_cap = agy_resident._dict(agy_resident._antigravity(caps).get("systemPrompt"))
+                if prompt_cap.get("append") is not True:
+                    raise RuntimeFailure("当前 AGY CLI 不支持 ACP 系统提示词")
+                options["systemPrompt"] = {"append": system}
+            params = {"cwd": turn.workdir, "mcpServers": []}
+            if options:
+                params["_meta"] = {"antigravity": options}
+            session = await rpc.request("session/new", params, cancel_event=cancel_event)
             session_id = session.get("sessionId")
             if not session_id:
                 raise RuntimeFailure("AGY 未返回会话编号")

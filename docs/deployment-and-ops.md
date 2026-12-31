@@ -356,7 +356,7 @@ baseline_files = ["AGENTS.md", "CONTRIBUTING.md", ".neko/review-checklist.md"]
 provider = ""  # 留空使用可用的辅助模型；可显式选 provider 和 model
 model = ""
 timeout_sec = 30  # 5–60 秒
-allow_cli = false  # 默认只用 HTTP；CLI 必须支持隔离
+allow_cli = false  # 默认只用 HTTP；CLI 必须支持隔离（两关均不允许 AGY）
 
 [event_review.repos."github:github.com:org/repo"]
 two_stage_review = true
