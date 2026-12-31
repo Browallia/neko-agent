@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from backend.core import config, fs_security
+from backend.core import config, events, fs_security
 from backend.runtime.step_summary import sanitize_peer_field
 from backend.safety.secret_detector import safe_identifier
 
@@ -42,6 +42,12 @@ _CACHED_EFFORTS: dict[str, tuple[str, ...]] = {}
 _CACHED_META: dict[str, dict[str, Any]] = {}
 _CACHED_CONTEXT_TIERS: tuple[str, ...] = CONTEXT_TIERS
 _PROMPT_IMAGES: bool | None = None
+_REVISION = 0
+
+
+def revision() -> int:
+    """Let a late readiness result detect an existing notification without waiting on disk I/O."""
+    return _REVISION
 
 
 def _model_id(value: Any) -> str:
@@ -110,11 +116,11 @@ def _vision_flag(item: dict[str, Any]) -> bool | None:
     return None
 
 
-def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None = None) -> None:
-    """Persist live model catalog and config options discovered from ACP session/new."""
-    global _PROMPT_IMAGES, _CACHED_CONTEXT_TIERS
+def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None = None) -> bool:
+    """Publish catalog changes and report whether the available model list changed."""
+    global _PROMPT_IMAGES, _CACHED_CONTEXT_TIERS, _REVISION
     if not isinstance(payload, dict):
-        return
+        return False
     models_out: list[str] = []
     meta_out: dict[str, dict[str, Any]] = {}
     models_block = payload.get("models")
@@ -167,12 +173,17 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
                 if isinstance(val, str) and val.strip() in CONTEXT_TIERS:
                     tiers_list.append(val.strip())
 
+    # Missing models (e.g. session/load) are not an explicit empty catalog.
+    has_models = bool(models_out) or (isinstance(models_block, dict) and models_block.get("availableModels") == [])
     with _LOCK:
+        prev_models = list(_CACHED_MODELS)
+        prev_efforts = dict(_CACHED_EFFORTS)
+        prev_meta = dict(_CACHED_META)
+        prev_tiers = _CACHED_CONTEXT_TIERS
+        prev_images = _PROMPT_IMAGES
         if prompt_images is not None:
             _PROMPT_IMAGES = prompt_images
-        if not models_out and not efforts_list and not tiers_list:
-            return
-        if models_out:
+        if has_models:
             _CACHED_MODELS[:] = list(dict.fromkeys(models_out))
             _CACHED_META.clear()
             _CACHED_META.update(meta_out)
@@ -186,21 +197,33 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
                 _CACHED_EFFORTS[current_model] = efforts_tuple
         if tiers_list:
             _CACHED_CONTEXT_TIERS = tuple(dict.fromkeys(tiers_list))
-        snapshot = {
-            "models": list(_CACHED_MODELS),
-            "meta": dict(_CACHED_META),
-            "efforts": {k: list(v) for k, v in _CACHED_EFFORTS.items()},
-            "context_tiers": list(_CACHED_CONTEXT_TIERS),
-        }
+        if has_models or efforts_list or tiers_list:
+            _write_cache_locked()
+        models_changed = prev_models != _CACHED_MODELS
+        changed = (
+            models_changed or prev_efforts != _CACHED_EFFORTS or prev_meta != _CACHED_META
+            or prev_tiers != _CACHED_CONTEXT_TIERS or prev_images != _PROMPT_IMAGES
+        )
+        if changed:
+            _REVISION += 1
+    if changed:
+        events.publish("providers")
+    return models_changed
 
-        try:
-            cache_file = _cache_path()
-            fs_security.ensure_private_dir(cache_file.parent)
-            fs_security.atomic_write_text(
-                cache_file, json.dumps(snapshot, ensure_ascii=False), private=True
-            )
-        except (OSError, ValueError):
-            pass
+
+def _write_cache_locked() -> None:
+    snapshot = {
+        "models": list(_CACHED_MODELS),
+        "meta": dict(_CACHED_META),
+        "efforts": {k: list(v) for k, v in _CACHED_EFFORTS.items()},
+        "context_tiers": list(_CACHED_CONTEXT_TIERS),
+    }
+    try:
+        cache_file = _cache_path()
+        fs_security.ensure_private_dir(cache_file.parent)
+        fs_security.atomic_write_text(cache_file, json.dumps(snapshot, ensure_ascii=False), private=True)
+    except (OSError, ValueError):
+        pass
 
 
 def choices() -> list[str]:

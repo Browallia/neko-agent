@@ -2005,10 +2005,12 @@ async def probe_isolated_health(
                 with suppress(JsonRpcError):
                     await rpc.request("session/close", {"sessionId": sid})
                 caps = _record(init.get("agentCapabilities"))
-                await io(
+                models_changed = await io(
                     copilot_catalog.update_from_session, res,
                     prompt_images=_record(caps.get("promptCapabilities")).get("image") is True,
                 )
+                if models_changed:
+                    retire_main_session()
         label = f"Copilot CLI {version}" if version else "Copilot CLI"
         return RuntimeHealth(available=True, status="ready", detail=f"{label} 已就绪")
     except JsonRpcError as exc:

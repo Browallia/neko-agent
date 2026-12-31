@@ -22,7 +22,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, SecretStr
 
 from backend.core import config, events, fs_security, process_control
-from backend.runtime import quotas, runners
+from backend.runtime import copilot_catalog, quotas, runners
 from backend.runtime.adapters import (
     claude_resident,
     codex_resident,
@@ -213,17 +213,16 @@ def _copilot_config_auth(home: Path) -> dict:
 class _CopilotProbe:
     key: tuple
     loop: asyncio.AbstractEventLoop | None
+    forced: bool = False
+    notify_ready: bool = False
     future: Future[dict] = field(default_factory=Future)
     task: asyncio.Task | None = None
 
-    def reusable(self, key: tuple, *, force: bool) -> bool:
+    def reusable(self, key: tuple) -> bool:
         if key != self.key:
             return False
         if self.future.done():
-            return (
-                not self.future.cancelled() and time.monotonic() < _copilot_probe_until
-                and (not force or self.future.result().get("status") == "ready")
-            )
+            return not self.future.cancelled() and time.monotonic() < _copilot_probe_until
         # A temporary CLI loop may have closed before its callback ran.
         return self.loop is None or self.loop.is_running()
 
@@ -246,24 +245,24 @@ def _current_copilot_key(*, refresh=False) -> tuple | None:
     return _copilot_account_key(exe, config.resolve_copilot_home()) if exe else None
 
 
-async def _invalidate_copilot_probe() -> None:
-    global _copilot_probe, _copilot_last_check
+async def _invalidate_copilot_probe(*, refresh: bool = False) -> None:
+    global _copilot_probe, _copilot_last_check, _copilot_probe_until
     with _copilot_probe_lock:
         _copilot_last_check = None
-        probe, _copilot_probe = _copilot_probe, None
+        _copilot_probe_until = 0.0
+        probe = _copilot_probe
+        if refresh and probe and not probe.future.done():
+            # Keep the shared future. An older automatic probe gets one fresh pass.
+            probe.forced = True
+            return
+        _copilot_probe = None
     if probe:
         probe.cancel()
         if probe.task and probe.task.get_loop() is asyncio.get_running_loop():
             await asyncio.gather(probe.task, return_exceptions=True)
 
 
-async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False) -> None:
-    global _copilot_probe_until, _copilot_last_check
-    exe, home, _ = probe.key
-    probe.task = asyncio.current_task()
-    if probe.future.cancelled() or events.is_shutting_down() or "copilot" in _sessions:
-        probe.future.cancel()
-        return
+async def _copilot_status(exe: str, home: Path, *, dedicated_thread: bool) -> dict:
     status = {}
     try:
         async with asyncio.timeout(30):
@@ -277,28 +276,42 @@ async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False
             status.update(status="logged_out", notice=health.detail)
         else:
             status.update(status="unavailable", notice=health.detail)
-    except asyncio.CancelledError:
-        probe.future.cancel()
-        raise
     except copilot_adapter.CopilotFailure as exc:
         status.update(status="unavailable", notice=exc.user_message())
         if exc.message_key == "copilot.wrapper":
             status["requires_native_cli"] = True
     except (*_PROBE_ERRORS, RuntimeError):
         status.update(status="unavailable", notice="未能完成检测，请稍后重试")
-    key = _current_copilot_key() if dedicated_thread else await asyncio.to_thread(_current_copilot_key)
-    with _copilot_probe_lock:
-        if _copilot_probe is not probe:
-            return
-        if key is None or probe.key != key or (key[-1] is None and status["status"] == "ready"):
-            # Never attest a changed account or one whose config could not be read.
-            status["status"] = "unavailable"
-            _copilot_probe_until = 0
-            _copilot_last_check = None
-        else:
-            _copilot_probe_until = time.monotonic() + _COPILOT_PROBE_TTL
-            _copilot_last_check = (key, status["status"], _copilot_probe_until + _COPILOT_PROBE_TTL)
-        probe.future.set_result(status)
+    return status
+
+
+async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False) -> None:
+    global _copilot_probe_until, _copilot_last_check
+    exe, home, _ = probe.key
+    probe.task = asyncio.current_task()
+    while not probe.future.cancelled() and not events.is_shutting_down() and "copilot" not in _sessions:
+        forced = probe.forced
+        revision = copilot_catalog.revision()
+        status = await _copilot_status(exe, home, dedicated_thread=dedicated_thread)
+        key = _current_copilot_key() if dedicated_thread else await asyncio.to_thread(_current_copilot_key)
+        with _copilot_probe_lock:
+            if _copilot_probe is not probe:
+                return
+            if key is None or probe.key != key or (key[-1] is None and status["status"] == "ready"):
+                # Never attest a changed account or one whose config could not be read.
+                status["status"] = "unavailable"
+                _copilot_probe_until = 0
+                _copilot_last_check = None
+            elif probe.forced and not forced:
+                # The old CLI is closed. Only this transition can schedule a second pass.
+                continue
+            else:
+                _copilot_probe_until = time.monotonic() + _COPILOT_PROBE_TTL
+                _copilot_last_check = (key, status["status"], _copilot_probe_until + _COPILOT_PROBE_TTL)
+            probe.future.set_result(status)
+        if probe.notify_ready and status["status"] == "ready" and revision == copilot_catalog.revision():
+            events.publish("providers")
+        return
 
 
 def _start_copilot_probe(key: tuple, *, force: bool = False) -> _CopilotProbe:
@@ -312,9 +325,9 @@ def _start_copilot_probe(key: tuple, *, force: bool = False) -> _CopilotProbe:
     # shares one refresh, even before the first callback starts.
     with _copilot_probe_lock:
         previous = _copilot_probe
-        if previous and previous.reusable(key, force=force):
+        if previous and previous.reusable(key):
             return previous
-        _copilot_probe = probe = _CopilotProbe(key, loop)
+        _copilot_probe = probe = _CopilotProbe(key, loop, forced=force)
     if previous:
         previous.cancel()
 
@@ -353,19 +366,32 @@ def copilot_ready() -> bool:
     return bool(last and last[0] == key and last[1] == "ready" and time.monotonic() < last[2])
 
 
+def refresh_copilot_catalog_if_due() -> None:
+    # Explicitly selected models bypass automatic routing, but the server still lists them.
+    if copilot_adapter.main_loop() is not None and time.monotonic() >= _copilot_probe_until:
+        copilot_ready()
+
+
 async def probe_copilot_async(*, budget_sec: float = 25.0, force: bool = False) -> dict:
-    """Explicit checks retry failures, while still sharing in-flight probes and fresh readiness."""
+    """Bypass completed checks on demand, without cancelling shared work or its waiters."""
     if login := _sessions.get("copilot"):
         return {"command": login.command, "status": "logged_out"}
+    last = _copilot_last_check
+    if force:
+        await _invalidate_copilot_probe(refresh=True)
     key = await asyncio.to_thread(_current_copilot_key, refresh=force)
     if not key:
         return {"status": "not_installed"}
     probe = _start_copilot_probe(key, force=force)
     if not probe.future.done():
         await asyncio.wait((asyncio.wrap_future(probe.future),), timeout=budget_sec)
-    if not probe.future.done() or probe.future.cancelled() or probe is not _copilot_probe:
-        return {"status": "unavailable", "probing": True}
-    return dict(probe.future.result())
+    with _copilot_probe_lock:
+        if not probe.future.done() or probe.future.cancelled() or probe is not _copilot_probe:
+            # A late sign-in can change auto-routing even when the catalog is identical.
+            if not last or last[0] != key or last[1] != "ready":
+                probe.notify_ready = True
+            return {"status": "unavailable", "probing": True}
+        return dict(probe.future.result())
 
 
 def probe(provider, *, timeout=5, check_app_server=True):
@@ -461,12 +487,12 @@ async def shutdown():
 
 
 @api.get("/auth")
-async def auth(response: Response):
+async def auth(response: Response, refresh: bool = False):
     response.headers["Cache-Control"] = "no-store"
     agy, codex, copilot, deepseek, dsh = await asyncio.gather(
         asyncio.to_thread(probe, "agy"),
         asyncio.to_thread(probe, "codex"),
-        probe_copilot_async(budget_sec=_COPILOT_PANEL_WAIT, force=True),
+        probe_copilot_async(budget_sec=_COPILOT_PANEL_WAIT, force=refresh),
         asyncio.to_thread(check_deepseek),
         dsh_config.probe_health(refresh=True),
     )

@@ -33,9 +33,13 @@ export type Connections = {
   auth?: Auth;
   checking: boolean;
   error: string;
-  check: () => Promise<void>;
+  check: (refresh?: boolean) => Promise<void>;
   send: (path: string, body?: object) => Promise<State & Partial<CodeSession>>;
 };
+
+function needsPoll(auth?: Auth) {
+  return auth?.agy.pending || auth?.codex.pending || auth?.copilot?.pending || auth?.copilot?.probing;
+}
 
 export function useConnections(
   api: AccountAPI,
@@ -46,15 +50,15 @@ export function useConnections(
   const [error, setError] = useState(false);
   const [checking, setChecking] = useState(false);
   const sequence = useRef(0);
-  const check = async () => {
+  const check = async (force = false) => {
     const n = ++sequence.current;
     setChecking(true);
     setError(false);
     try {
-      const state = await (await api("providers/auth")).json();
+      const state: Auth = await (await api(force ? "providers/auth?refresh=1" : "providers/auth")).json();
       if (n !== sequence.current) return;
       setAuth(state);
-      if (!state.agy.pending && !state.codex.pending && !state.copilot?.pending) await refresh();
+      if (!needsPoll(state)) await refresh();
     } catch {
       if (n === sequence.current) setError(true);
     } finally {
@@ -78,10 +82,8 @@ export function useConnections(
       sequence.current++;
       setChecking(false);
       setAuth((prev) => prev && { ...prev, deepseek: data });
-      void check();
-    } else {
-      void check();
     }
+    void check();
     return data;
   };
   const latest = useRef(check);
@@ -96,13 +98,7 @@ export function useConnections(
     };
   }, [enabled]);
   useEffect(() => {
-    if (
-      !enabled ||
-      checking ||
-      error ||
-      !(auth?.agy.pending || auth?.codex.pending || auth?.copilot?.pending || auth?.copilot?.probing)
-    )
-      return;
+    if (!enabled || checking || error || !needsPoll(auth)) return;
     const timer = setTimeout(() => void latest.current(), 4000);
     return () => clearTimeout(timer);
   }, [auth, checking, error, enabled]);
@@ -412,7 +408,7 @@ export function Connection({
           onClick={() => {
             say("");
             fail("");
-            void accounts.check();
+            void accounts.check(true);
           }}
         >
           <RefreshCw className={accounts.checking ? "spin" : ""} />
@@ -442,7 +438,7 @@ export function DshConnection({ accounts }: { accounts: Connections }) {
           key?.focus();
         }}>{tr("前往 DeepSeek 连接")}</button>
       )}
-      <button className="ghost" onClick={() => void accounts.check()} disabled={accounts.checking}>
+      <button className="ghost" onClick={() => void accounts.check(true)} disabled={accounts.checking}>
         <RefreshCw className={accounts.checking ? "spin" : undefined} />
         {tr("重新检测")}
       </button>

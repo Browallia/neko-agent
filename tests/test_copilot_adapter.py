@@ -9,15 +9,16 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
-from fastapi import HTTPException, Response
+from fastapi import FastAPI, HTTPException, Response
 
-from backend.core import config, file_lock, i18n, process_control, storage
+from backend.core import config, events, file_lock, i18n, process_control, storage
 from backend.runtime import (
     adapters,
     app_mcp,
@@ -57,6 +58,7 @@ def _isolate_agent_root(tmp_path, monkeypatch):
     monkeypatch.setattr(copilot_catalog, "_CACHED_MODELS", [])
     monkeypatch.setattr(copilot_catalog, "_CACHED_META", {})
     monkeypatch.setattr(copilot_catalog, "_CACHED_EFFORTS", {})
+    monkeypatch.setattr(copilot_catalog, "_CACHED_CONTEXT_TIERS", copilot_catalog.CONTEXT_TIERS)
     monkeypatch.setattr(copilot_catalog, "_PROMPT_IMAGES", None)
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.delenv(key, raising=False)
@@ -183,6 +185,7 @@ while True:
                     "availableModels": [
                         {"modelId": "auto", "name": "Auto"},
                         {"modelId": "copilot-test-model", "name": "Test model", "vision": True, "_meta": {"copilotUsage": "1x"}},
+                        *([{"modelId": "copilot-next"}] if mode == "live_catalog" and rec.with_suffix(".next").exists() else []),
                     ],
                     "currentModelId": "copilot-test-model",
                 },
@@ -552,6 +555,58 @@ def test_concurrent_catalog_publication_cannot_overwrite_a_newer_snapshot(monkey
     cache = config.resolve_copilot_home() / "catalog_cache.json"
     assert json.loads(cache.read_bytes())["models"] == ["second"]
     assert copilot_catalog.choices() == ["auto", "second"]
+
+
+def test_catalog_publishes_only_changes_after_unlocking(monkeypatch):
+    published = []
+
+    def publish(kind):
+        assert not copilot_catalog._LOCK.locked()
+        published.append(kind)
+
+    monkeypatch.setattr(events, "publish", publish)
+    updates = [
+        ({"models": {"availableModels": [{"modelId": "copilot-next"}]}}, None, True),
+        ({"models": {"availableModels": [{"modelId": "copilot-next", "vision": True}]}}, None, False),
+        ({"configOptions": [{"id": "reasoning_effort", "options": ["high"]}]}, None, False),
+        ({"configOptions": [{"id": "contextTier", "options": ["default"]}]}, None, False),
+        ({"sessionId": "existing"}, False, False),
+        ({"models": {"availableModels": []}}, None, True),
+    ]
+    for n, (payload, images, models_changed) in enumerate(updates, 1):
+        assert copilot_catalog.update_from_session(payload, prompt_images=images) is models_changed
+        assert not copilot_catalog.update_from_session(payload, prompt_images=images)
+        assert published == ["providers"] * n
+    assert copilot_catalog.choices() == ["auto"]
+
+
+def test_probe_retires_changed_models_after_active_turn_but_keeps_unchanged_resident(tmp_path, monkeypatch):
+    record = _fake(tmp_path, monkeypatch, "live_catalog")
+    adapter = adapters.get_adapter("copilot")
+    turn = _turn(tmp_path, main_session=True)
+
+    async def scenario():
+        async with asyncio.timeout(15), copilot_mod.resident_scope():
+            pool = copilot_mod._main_connection
+            await _collect(adapter.stream(turn))
+            warm = pool.current
+            proc = warm.channel.proc
+            assert (await copilot_mod.probe_isolated_health()).available
+            await asyncio.sleep(0)
+            assert pool.current is warm and not pool.retire_tasks
+            async with aclosing(adapter.stream(replace(turn, session_id=warm.session))) as stream:
+                assert (await anext(stream)).kind == "session"
+                record.with_suffix(".next").touch()
+                assert (await copilot_mod.probe_isolated_health()).available
+                await asyncio.sleep(0)
+                assert pool.retire_tasks and pool.current is warm and proc.returncode is None
+                assert any(event.kind == "delta" for event in await _collect(stream))
+            await asyncio.gather(*pool.retire_tasks)
+            assert pool.current is None and proc.returncode is not None
+            await _collect(adapter.stream(replace(turn, model="copilot-next")))
+            assert pool.current is not warm
+
+    asyncio.run(scenario())
 
 
 def test_copilot_acp_handshake_queue_subagent_isolation_and_catalog(tmp_path, monkeypatch):
@@ -2134,17 +2189,123 @@ def test_check_again_discovers_an_install_and_retries_a_repaired_shim(tmp_path, 
             shim.write_text("unsupported wrapper", encoding="utf-8")
             _set_launcher_fixture_modes(shim)
             assert (await providers.probe_copilot_async())["status"] == "not_installed"
-            blocked = (await providers.auth(Response()))["copilot"]
+            blocked = (await providers.auth(Response(), refresh=True))["copilot"]
             assert blocked["status"] == "unavailable" and blocked["requires_native_cli"]
             binary = tmp_path / "copilot.exe"
             binary.touch()
             _set_launcher_fixture_modes(binary)
             shim.write_text(r'@"%~dp0copilot.exe" %*', encoding="utf-8")
             assert (await providers.probe_copilot_async())["requires_native_cli"]
-            repaired = (await providers.auth(Response()))["copilot"]
+            repaired = (await providers.auth(Response(), refresh=True))["copilot"]
             assert repaired["status"] == "ready" and "requires_native_cli" not in repaired
         finally:
             await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
+def _panel_client(monkeypatch):
+    _stub_other_panel_probes(monkeypatch)
+    app = FastAPI()
+    app.include_router(providers.api)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost")
+
+
+@pytest.mark.parametrize("clicks", [1, 3])
+def test_auth_refresh_bypasses_ready_cache_and_shares_one_live_probe(tmp_path, monkeypatch, clicks):
+    record = _fake(tmp_path, monkeypatch, "live_catalog")
+    path = "/api/providers/auth"
+
+    def probes():
+        return sum(p.get("method") == "session/new" for p in _wire(record))
+
+    async def scenario():
+        async with _panel_client(monkeypatch) as client:
+            entry = events.subscribe()
+            try:
+                first = await client.get(path)
+                assert first.headers["cache-control"] == "no-store"
+                assert first.json()["copilot"]["status"] == "ready" and probes() == 1
+                assert (await asyncio.wait_for(entry[1].get(), 1))["type"] == "providers"
+                record.with_suffix(".next").touch()
+                assert (await client.get(path)).json()["copilot"]["status"] == "ready"
+                assert probes() == 1 and "copilot-next" not in copilot_catalog.choices()
+                results = await asyncio.gather(*(client.get(path + "?refresh=1") for _ in range(clicks)))
+                assert all(r.json()["copilot"]["status"] == "ready" for r in results)
+                assert probes() == 2 and "copilot-next" in copilot_catalog.choices()
+                cache = config.resolve_copilot_home() / "catalog_cache.json"
+                assert "copilot-next" in json.loads(cache.read_bytes())["models"]
+                assert (await asyncio.wait_for(entry[1].get(), 1))["type"] == "providers"
+                assert entry[1].empty()
+            finally:
+                events.unsubscribe(entry)
+                await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_click_during_older_automatic_probe_waits_for_one_fresh_pass(tmp_path, monkeypatch):
+    _fake(tmp_path, monkeypatch, "normal")
+    started, release = asyncio.Event(), asyncio.Event()
+    calls, published = [], []
+
+    async def health(**kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+            return RuntimeHealth(False, "not_logged_in")
+        assert release.is_set()
+        return RuntimeHealth(True, "ready")
+
+    monkeypatch.setattr(copilot_mod, "probe_isolated_health", health)
+    monkeypatch.setattr(providers, "_COPILOT_PANEL_WAIT", 0.02)
+    monkeypatch.setattr(events, "publish", published.append)
+
+    async def scenario():
+        async with asyncio.timeout(5), _panel_client(monkeypatch) as client:
+            original = asyncio.create_task(providers.probe_copilot_async())
+            try:
+                await started.wait()
+                clicks = await asyncio.gather(*(client.get("/api/providers/auth?refresh=1") for _ in range(3)))
+                assert all(r.json()["copilot"]["probing"] for r in clicks)
+                assert len(calls) == 1 and not original.done()
+                release.set()
+                assert (await original)["status"] == "ready"
+                assert published == ["providers"]
+                assert (await client.get("/api/providers/auth")).json()["copilot"]["status"] == "ready"
+                assert len(calls) == 2
+            finally:
+                release.set()
+                await providers.shutdown()
+                await asyncio.gather(original, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_late_probe_and_background_model_listing_notify_once_each(tmp_path, monkeypatch):
+    record = _fake(tmp_path, monkeypatch, "live_catalog")
+    monkeypatch.setattr(providers, "_COPILOT_PANEL_WAIT", 0)
+    published = []
+    monkeypatch.setattr(events, "publish", published.append)
+
+    async def scenario():
+        async with asyncio.timeout(10), copilot_mod.resident_scope(), _panel_client(monkeypatch) as client:
+            try:
+                result = await client.get("/api/providers/auth?refresh=1")
+                assert result.json()["copilot"]["probing"]
+                assert (await asyncio.wrap_future(providers._copilot_probe.future))["status"] == "ready"
+                assert published == ["providers"]
+                record.with_suffix(".next").touch()
+                assert "copilot-next" not in (await asyncio.to_thread(runners.available_routes))["copilot"]
+                monkeypatch.setattr(providers, "_copilot_probe_until", 0.0)
+                await asyncio.gather(*(asyncio.to_thread(runners.available_routes) for _ in range(3)))
+                await asyncio.wrap_future(providers._copilot_probe.future)
+                assert "copilot-next" in (await asyncio.to_thread(runners.available_routes))["copilot"]
+                assert sum(p.get("method") == "session/new" for p in _wire(record)) == 2
+                assert published == ["providers", "providers"]
+            finally:
+                await providers.shutdown()
 
     asyncio.run(scenario())
 

@@ -103,6 +103,9 @@ def _builtin_routes() -> dict[str, list[str]]:
         models["claude"] = list(dict.fromkeys(filter(None, claude_models)))
     copilot_adapter = adapters.get_adapter("copilot")
     if copilot_adapter is not None and copilot_adapter.is_configured():
+        from backend.runtime import providers
+
+        providers.refresh_copilot_catalog_if_due()
         models["copilot"] = copilot_catalog.choices()
     if (dsh := adapters.get_adapter("dsh")) is not None and dsh.is_configured():
         models["dsh"] = dsh_catalog.choices()
