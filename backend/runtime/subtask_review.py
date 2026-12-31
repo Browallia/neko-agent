@@ -199,9 +199,9 @@ def _is_ambiguous_or_meta_action(text: str) -> bool:
     )
 
 
-def _extract_actions(closeout_data: dict[str, Any] | None) -> list[str]:
+def _extract_actions(closeout_data: dict[str, Any] | None, *, task_mode=None) -> list[str]:
     next_steps = _iter_next_candidates((closeout_data or {}).get("next"))
-    return list(dict.fromkeys(filter(None, map(_action_label, next_steps))))
+    return list(dict.fromkeys(label for step in next_steps if (label := _action_label(step, task_mode=task_mode))))
 
 
 def _recent_failed_steps(exec_data: dict[str, Any], *, limit: int = 5) -> list[dict[str, Any]]:
@@ -224,7 +224,10 @@ def should_review(mode: str) -> bool:
     return (mode or "auto").strip().lower() != "off"
 
 
-def _action_label(value: Any) -> str:
+_REVIEW_WAIT_MERGE = re.compile(r"^(?:等待|待)\s*(.+?(?:通过|成功|绿灯|转绿)后[，,\s]*(?:再|可)?合[入并].*)$")
+
+
+def _action_label(value: Any, *, task_mode=None) -> str:
     if not isinstance(value, str):
         return ""
     text = " ".join(value.split()).strip("。；; ")
@@ -237,6 +240,13 @@ def _action_label(value: Any) -> str:
         return ""
     text = re.sub(r"^如(?:果|需|有需要)[^，,]*[，,]\s*", "", text)
     text = re.sub(r"^(?:可以|可先|建议|可(?=[在用]))", "", text).strip()
+    if task_mode == "review":
+        if match := _REVIEW_WAIT_MERGE.fullmatch(text):
+            # Keep the gate in the action itself; this is not an unconditional merge.
+            label = "待" + match[1]
+            return label if len(label) <= decisions.MAX_LABEL_LEN and not _is_ambiguous_or_meta_action(label) else ""
+        if text.startswith("待"):
+            return ""
     if not text or _NON_ACTION_RE.match(text) or _is_ambiguous_or_meta_action(text):
         return ""
     if len(text) > decisions.MAX_LABEL_LEN:
@@ -250,7 +260,7 @@ def _default_options(
 ) -> tuple[str, list[dict[str, Any]]] | None:
     status = task.get("status")
     cstatus = _closeout_status(closeout_data)
-    actions = _extract_actions(closeout_data)
+    actions = _extract_actions(closeout_data, task_mode=task.get("task_mode"))
     bk = (
         task["blocker_kind"] if "blocker_kind" in task
         else subtasks.blocker_kind(task, data=closeout_data or {})
@@ -332,7 +342,7 @@ def _allow_options(task, data, *, meta=None, waiting_auth=False, db=None):
         and closeout.has_restart_activation(data)
     )
     return not waiting_auth and not restart_handoff and (
-        not subtasks.is_async_wrapup_delivery(task, data=data, meta=meta, db=db) or bool(_extract_actions(data))
+        not subtasks.is_async_wrapup_delivery(task, data=data, meta=meta, db=db) or bool(_extract_actions(data, task_mode=task.get("task_mode")))
     )
 
 
@@ -395,7 +405,7 @@ def _should_replace_reply(current_reply: str, polished: str) -> bool:
     )
 
 
-def _model_options(data: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+def _model_options(data: dict[str, Any], *, task_mode=None) -> tuple[str, list[dict[str, Any]]] | None:
     question = _safe_text(data.get("options_prompt"))
     candidates = data.get("options")
     if not question or not isinstance(candidates, list):
@@ -406,7 +416,7 @@ def _model_options(data: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | N
     for candidate in candidates:
         if not isinstance(candidate, dict):
             continue
-        label = _action_label(_safe_text(candidate.get("label")))
+        label = _action_label(_safe_text(candidate.get("label")), task_mode=task_mode)
         key = label.casefold()
         if not label or key in seen:
             continue
@@ -457,7 +467,7 @@ def _review_payload(tid, message, delivery, data, body):
         "title": delivery.get("title"),
         "task_mode": task_mode,
         "verification_summary": verification_summary,
-        "has_explicit_next": bool(_extract_actions(data)),
+        "has_explicit_next": bool(_extract_actions(data, task_mode=task_mode)),
         "status": "waiting_auth" if delivery.get("waiting_auth") else status,
         "delivery_status": delivery.get("delivery_status") or subtasks.delivery_status(delivery, data=data),
         "blocker_kind": (
@@ -589,8 +599,12 @@ def review_subtask(
     can_polish = useful_review and not full_delivery and (
         not delivery.get("report_path") or len(review_reply) <= REPORT_PREVIEW_CHARS
     )
-    if useful_review and allow_options:
-        options = _model_options(model_data) or options
+    task_mode = delivery.get("task_mode")
+    gated_merge = task_mode == "review" and options and any(
+        _REVIEW_WAIT_MERGE.fullmatch(choice["label"]) for choice in options[1]
+    )
+    if useful_review and allow_options and not gated_merge:
+        options = _model_options(model_data, task_mode=task_mode) or options
 
     decision_card = None
     if options:

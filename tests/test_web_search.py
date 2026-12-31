@@ -408,8 +408,9 @@ def test_execution_mode_persists_across_roles(memory_trust_home):
         assert storage.web_search_settings().execution_permission_mode == permission
         for resolve in (subtask_sandbox, dsh_subtask_sandbox):
             for role in ("design", "review", "research", " Research "):
-                assert resolve({"task_mode": role}) == expected
-                assert resolve({"task_mode": role, "_isolated_checkout": True}) == expected
+                sandbox = "read-only" if role == "review" else expected
+                assert resolve({"task_mode": role}) == sandbox
+                assert resolve({"task_mode": role, "_isolated_checkout": True}) == sandbox
             assert resolve({"main": True}) == expected
             for flag in ("_lead", "auxiliary", "local_analysis"):
                 assert resolve({flag: True, "task_mode": "review"}) == "read-only"

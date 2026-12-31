@@ -457,3 +457,23 @@ def test_sandbox_diagnosis_cannot_be_polished_into_a_permission_request(task, mo
     subtask_review.review_subtask(task, _fetch(task)['id'])
     card = _fetch(task)['decision']
     assert card and not card['allow_delegate'] and '只读核验' in str(card) and '放开沙箱' not in str(card)
+
+
+@pytest.mark.parametrize("prefix", ["待", "等待"])
+def test_review_callback_keeps_conditional_merge_action(task, monkeypatch, prefix):
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET task_mode='review' WHERE id=?", (task,))
+    subtasks.finish(task, 1, "done", f"{P0}\n<closeout>\nstatus: done\nanswer: {P0}\n"
+                    f"next: {prefix} CI 检查通过后合入目标分支\n</closeout>")
+    callback = _fetch(task)
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("configured", "fast")])
+    monkeypatch.setattr(aux_llm, "complete", lambda *a, **kw: {
+        "reply": POLISHED, "options_prompt": "需要继续吗？", "options": [{"label": "立即合入目标分支"}],
+    })
+    result = subtask_review.review_subtask(task, callback["id"])
+    assert result and result["decision"]["questions"][0]["options"][0]["label"] == "待CI 检查通过后合入目标分支"
+
+
+@pytest.mark.parametrize("text", ["待检查结果", "等待检查结果", "待用户确认后合入", "等待 CI 通过后合入或回退"])
+def test_no_review_action_for_passive_or_ambiguous_wait(text):
+    assert not subtask_review._extract_actions({"next": text}, task_mode="review")

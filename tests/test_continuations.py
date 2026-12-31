@@ -1459,6 +1459,22 @@ def test_dependency_abort_collapses_to_root_without_repeating_reason(source, mon
         assert json.loads(row["meta_json"])["affected_subtask_ids"] == [child, grandchild]
 
 
+def test_dependency_abort_receipt_is_deferred_to_live_continuation(source):
+    root = task(source, status="failed")
+    child = task(source, status="queued", depends_on=[root])
+    plan = schedule(source, child)
+    assert subtasks.claim() is None
+    assert get_plan(plan["id"])["status"] == "triggered"
+    assert not callbacks(child)
+
+    plan_id, turn = continuations.next_turn()
+    assert plan_id == plan["id"]
+    delivery = continuations.finish_delivery(plan_id, turn["id"], "Review interrupted")
+    assert "Review interrupted" in delivery["reply"] and "准备材料" in delivery["reply"]
+    continuations.recover()
+    assert not callbacks(child)
+
+
 def test_dependency_root_legacy_cycle_is_bounded(source):
     first = task(source, status="failed")
     second = task(source, status="failed", depends_on=[first])
@@ -1556,7 +1572,8 @@ def test_dispatch_prompt_explains_same_role_continuation():
     fields = schema["parameters"]["properties"]
     assert "full_access" in harness.CORE_RULES and "temporary files" in harness.CORE_RULES
     assert "depends_on" in harness.CORE_RULES and "Omit `fresh_session`" in harness.CORE_RULES
-    assert "browser use" in fields["task_mode"]["description"]
+    assert "review is always read-only" in fields["task_mode"]["description"]
+    assert "retry incomplete event reviews, never use execute" in harness.CORE_RULES
     assert "omit if it was omitted" in fields["workdir"]["description"]
     assert "Omit for same-role continuations" in fields["fresh_session"]["description"]
 

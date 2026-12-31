@@ -134,7 +134,7 @@ def test_p0_05_task_mode_sandbox_persisted(harness, provider, access, monkeypatc
     ]:
         tid = harness.dispatch(target_provider=provider, task_mode=mode)
         asyncio.run(harness.step_subtask())
-        if settings.full_access:
+        if settings.full_access and mode != "review":
             expected = "danger-full-access"
         elif provider == "dsh" and mode == "execute":
             expected = "workspace-write"
@@ -143,7 +143,7 @@ def test_p0_05_task_mode_sandbox_persisted(harness, provider, access, monkeypatc
         if provider == "deepseek":
             names = {tool["function"]["name"] for tool in turn.tools or []}
             if mode != "execute":
-                assert ("run_command" in names) == settings.full_access
+                assert ("run_command" in names) == (settings.full_access and mode != "review")
                 assert not names.intersection({"edit_file", "write_file"})
         else:
             assert turn.allow_native_tools

@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from fastapi import HTTPException
 
 from backend.agent import tools
 from backend.core import config, storage
@@ -225,15 +226,16 @@ def test_followup_auth_uses_current_attempt_report_path_across_consumers(source)
     assert "waiting_auth" in subtasks.detail(downstream)["error"]
 
 
-def test_late_dependency_enqueue_uses_delivery_outcome_for_progress(source, monkeypatch):
+def test_late_dependency_enqueue_rejects_blocked_delivery(source, monkeypatch):
     upstream = add_task(source)
     subtasks.finish(upstream, 1, "done", blocked_result())
     monkeypatch.setattr(subtasks, "resolve_route", lambda *args: ("codex", "default", None))
     monkeypatch.setattr(subtasks.codex_catalog, "resolve_effort", lambda *args, **kwargs: "")
-    created = subtasks.enqueue_for_message(
-        source, "work", "检查下游", depends_on=[upstream], target_provider="codex",
-    )
-    assert f"#{upstream}" in created["progress"]
+    with pytest.raises(HTTPException) as exc:
+        subtasks.enqueue_for_message(
+            source, "work", "检查下游", depends_on=[upstream], target_provider="codex",
+        )
+    assert exc.value.status_code == 409 and f"#{upstream}" in exc.value.detail and "blocked" in exc.value.detail
 
 
 @pytest.mark.parametrize("upstream_state", ["cancelled", "missing"])
@@ -243,7 +245,7 @@ def test_claim_omits_none_reason_for_unavailable_dependency(source, upstream_sta
     assert subtasks.claim() is None
     detail = subtasks.detail(downstream)
     assert detail["status"] == "failed"
-    assert upstream_state.replace("cancelled", "failed") in detail["error"]
+    assert upstream_state in detail["error"]
     assert "：None" not in detail["error"]
 
 

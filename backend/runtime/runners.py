@@ -179,6 +179,7 @@ _REVIEW_CONTRACT = (
     "2. 按严重度（P0/P1/P2）聚焦正确性、并发与竞态、边界异常、安全权限、性能/缓存退化与测试缺口。"
     "\n3. 物理 read-only 沙箱可能限制系统调用、守护进程 IPC 和端口监听；例如 macOS Seatbelt 可拦截 IPC，"
     "Linux 受限沙箱可能无法绑定端口或访问外部受限服务。验证受此限制时，如实标注环境受限及证据，不得误报为代码 Bug。"
+    "\n缺少 PR 证据时，只使用受控只读来源；无法核实则标为部分完成，不请求切换到执行模式。"
     "\n4. 初审可检查本轮范围内的完整风险；修复后的增量门禁复审应围绕本轮 diff、关联路径与回归证据收敛。"
     "复用同一提交的已有验证证据，只对证据缺口做定向检查，不重复跑全量测试套件。"
     "不得把无法在只读沙箱内自证的外部条件无限拔高为代码 P1 阻断。"
@@ -243,9 +244,11 @@ def subtask_sandbox(task: dict, *, dsh=False) -> str:
     """Resolve physical permissions independently of the repository edit contract."""
     if _event_task(task) or task.get("_lead") or task.get("auxiliary") or task.get("local_analysis"):
         return "read-only"
+    mode = str(task.get("task_mode") or "execute").strip().lower()
+    if mode == "review":
+        return "read-only"
     if _full_access():
         return "danger-full-access"
-    mode = str(task.get("task_mode") or "execute").strip().lower()
     if task.get("main") or mode in _ANALYSIS_MODES:
         return "read-only"
     if (dsh or task.get("_isolated_checkout")) and config.CODEX_SANDBOX == "danger-full-access":
@@ -1625,7 +1628,8 @@ async def run_subtask(
         with tempfile.TemporaryDirectory(prefix="event-worker-") as cwd:
             await asyncio.to_thread(fs_security.protect_private_path, Path(cwd), is_dir=True)
             isolated = dict(task, workdir=cwd, native_session_id="", require_session=False)
-            for key in ("_plugin_mcp", "_lead", "_isolated_checkout", "_checkout_git_dir", "_event_evidence", "_event_web"):
+            for key in ("_plugin_mcp", "_lead", "_isolated_checkout", "_checkout_git_dir",
+                        "_event_evidence", "_event_web", "_handoff_prompt", "_experience_digest"):
                 isolated.pop(key, None)
             try:
                 evidence = await event_analysis.prefetch(task, cancel_event)
@@ -1635,7 +1639,13 @@ async def run_subtask(
                 return RunnerResult(text=None, error="任务已停止")
             if cancel_event.is_set():
                 return RunnerResult(text=None, error="任务已停止")
-            if evidence:
+            isolated["_event_web"] = False
+            if not evidence:
+                isolated["_event_evidence"] = (
+                    "No verified event attachment is available. Report evidence gaps and mark the review partial "
+                    "if it cannot be completed. Do not request shell access or switch to execute mode."
+                )
+            else:
                 # Materialize only bounded data under a constant name. Inline the same
                 # read-only attachment because even file-reading tools are disabled.
                 def mount():

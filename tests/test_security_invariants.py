@@ -149,7 +149,8 @@ def test_forge_event_worker_cannot_inherit_ambient_permissions(captured_codex, m
                 native_session_id=main_thread, require_session=True,
                 _plugin_mcp={"app_mcp_context": "main-context"})
     # Positive control: the global setting really grants full access elsewhere.
-    assert runners.subtask_sandbox(dict(task, dispatch_key="main:1:dispatch")) == "danger-full-access"
+    assert runners.subtask_sandbox(dict(task, dispatch_key="main:1:dispatch", task_mode="execute")) == "danger-full-access"
+    assert runners.subtask_sandbox(dict(task, dispatch_key="main:1:dispatch")) == "read-only"
     result = asyncio.run(runners.run_subtask(task, [], progress, asyncio.Event()))
     assert result.text == "Reviewed"
     (turn, settings, tools), = captured_codex

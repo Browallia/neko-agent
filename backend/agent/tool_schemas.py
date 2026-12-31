@@ -76,10 +76,7 @@ TOOLS = [
                     "task_mode": {
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
-                        "description": (
-                            "Default execute; else no repo edits. "
-                            "full_access: temp files/browser use if enabled."
-                        ),
+                        "description": "Default execute; review is always read-only.",
                     },
                     "task_kind": {
                         "type": "string",
@@ -204,7 +201,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "retry_subtask",
-            "description": "Retry a failed or cancelled subtask.",
+            "description": "Retry failed/cancelled tasks or incomplete event reviews.",
             "parameters": {
                 "type": "object",
                 "properties": {
