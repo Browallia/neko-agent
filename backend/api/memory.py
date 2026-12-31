@@ -11,20 +11,26 @@ from backend.agent import preferences
 from backend.api.settings import edit_instructions
 from backend.core import storage
 from backend.knowledge import memory_review as review
+from backend.knowledge.memory_conflicts import dismiss_conflict, entry_hash
 from backend.safety.secret_detector import SECRET
 
 router = APIRouter(prefix="/api/memory")
 Kind = Literal["profile", "behavior", "instructions"]
 EntryKind = Literal["profile", "behavior"]
+router.post("/conflicts/dismiss")(dismiss_conflict)
 
 
 def _view(db, kind):
     content = review.read(kind)
     versions = review.snapshots(db, kind, 2)
+    entries = review.entries(db, kind, content)
+    if kind in ("behavior", "profile"):
+        for entry in entries:
+            entry["entry_hash"] = entry_hash(entry["text"])
     return {
         "kind": kind,
         "content": content,
-        "entries": review.entries(db, kind, content),
+        "entries": entries,
         "latest_snapshot_id": versions[0]["id"] if versions else None,
         "can_undo": review.undo_target(versions, content) is not None,
     }

@@ -18,10 +18,10 @@ from backend.knowledge import (
     dreaming_schedule,
     echoes,
     loose_ends,
+    memory_conflicts,
     skill_discovery,
     space_discovery,
     topics,
-    wiki,
     wiki_engine,
 )
 from backend.knowledge.dreaming_report import (
@@ -92,8 +92,6 @@ def queue_summary(db, day, summary, highlights, conflicts, discovered_skills):
 def hub_cards(db, now, *, ready=None):
     from backend.knowledge.dreaming import (
         cards,
-        conflict_text,
-        memory_lines,
         meta,
         pending_proposals,
     )
@@ -174,17 +172,10 @@ def hub_cards(db, now, *, ready=None):
             "topics": summary["top_topics"], "stats": summary["stats"], "language": lang,
         })
         parts[1] = summary["headline"]
-    conflicts = json.loads(row["conflicts"])
-    if isinstance(conflicts, list) and len(conflicts) == 2 and isinstance(conflicts[1], list):
-        source = storage.read_behavior()
-        lines = memory_lines(source)
-        if wiki.digest(source) == conflicts[0] and all(isinstance(pair, list) and len(pair) == 2 and
-                all(type(n) is int and n in lines for n in pair) for pair in conflicts[1]):
-            summary["conflicts_text"] = topics.strip_markdown_plain(
-                conflict_text(conflicts[1], lines), 400
-            )
-            if summary["conflicts_text"]:
-                parts.append(i18n.t("dream.conflicts", lang) + summary["conflicts_text"])
+    locale = i18n.ui_locale(db)
+    if conflicts := memory_conflicts.briefing_items(json.loads(row["conflicts"]), summary["day"], state, locale):
+        summary["memory_conflicts"] = conflicts
+        summary["conflicts_text"] = memory_conflicts.report_summary({item["kind"] for item in conflicts}, locale)
     ids = {key for batch in json.loads(row["skills"]) for key in batch}
     pending = [
         {**p, **skill_discovery.skill_preview(p)}
@@ -415,6 +406,8 @@ def morning_briefing(db, now, scheduled_at, ready, legacy_cards):
             "active_topics": active_count,
         },
     }
+    if conflicts := summary.get("memory_conflicts"):
+        payload["memory_conflicts"] = conflicts
     if sections["loose_ends"]:
         payload["loose_ends"] = sections["loose_ends"]
     if sections.get("wiki") or sections.get("wiki_curation"):
@@ -657,6 +650,8 @@ def morning_message(db, now, *, plugin_sections: list[dict] | None = None, watch
         for kind in ("todos", "loose_ends", "topics", "echoes")
         if items.get(kind)
     ]
+    if conflicts := next((card.get("memory_conflicts") for card in available if card["kind"] == "dreaming"), None):
+        sections.append({"kind": "memory_conflicts", "items": conflicts})
     wiki_items = items.get("wiki") or []
     wiki_curation = items.get("wiki_curation")
     if wiki_items or wiki_curation:
@@ -767,6 +762,12 @@ async def briefing(date: str | None = None):
                 topics.reconcile_briefing_topics(
                     db, core.get("topics", []), now=now, snapshot_at=snapshot["updated_at"],
                 )
+                if items := core.pop("memory_conflicts", None):
+                    active = memory_conflicts.reconcile_items(
+                        items, live=memory_conflicts.ConflictState(), lang=i18n.ui_locale(db),
+                    )
+                    if active:
+                        core["memory_conflicts"] = active
                 if isinstance(items := core.pop("loose_ends", None), list):
                     section = {"items": items}
                     loose_ends.hydrate(db, [section])

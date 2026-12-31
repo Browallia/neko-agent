@@ -1,3 +1,4 @@
+import type { BriefingMemoryConflict } from "./memory-conflicts";
 import type { DreamStats, DreamTopicLink } from "./dream-types";
 
 export type BriefingCardLike = {
@@ -9,7 +10,7 @@ export type BriefingCardLike = {
   headline?: string;
   top_topics?: DreamTopicLink[];
   stats?: DreamStats;
-  conflicts_text?: string;
+  memory_conflicts?: BriefingMemoryConflict[];
 };
 
 export function isCompactBriefingCard(card: BriefingCardLike): boolean {

@@ -1061,8 +1061,15 @@ _LEGACY_TOPIC_SECTION = re.compile(
 )
 
 
-def read_report(path, state, active, now, *, live=None):
+_LEGACY_CONFLICT_LINE = re.compile(r"^(?:记忆冲突待核对[：:]|Memory conflicts to check:).*\n?", re.MULTILINE)
+
+
+def read_report(path, state, active, now, *, live=None, conflict_state=None):
     from backend.knowledge.dreaming import pending_proposals
+    from backend.knowledge.memory_conflicts import (
+        ConflictState,
+        hydrate_report_conflicts,
+    )
 
     try:
         report = json.loads(path.with_suffix(".json").read_text(encoding="utf8"))
@@ -1100,6 +1107,7 @@ def read_report(path, state, active, now, *, live=None):
         report["stats"]["proposals"] = sum(
             p["status"] == "pending" for p in report["proposals"]
         )
+        hydrate_report_conflicts(report, conflict_state or ConflictState(state))
         return {
             "day": path.stem,
             "memory": render_dream_markdown(report),
@@ -1108,16 +1116,20 @@ def read_report(path, state, active, now, *, live=None):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {
             "day": path.stem,
-            "memory": _LEGACY_TOPIC_SECTION.sub("", path.read_text(encoding="utf8")) if path.is_file() else "",
+            "memory": _LEGACY_CONFLICT_LINE.sub("", _LEGACY_TOPIC_SECTION.sub("", path.read_text(encoding="utf8"))) if path.is_file() else "",
             "report": None,
         }
 
 
-def recent_reports(folder, now):
+def recent_reports(folder, now, *, day=None):
     from backend.knowledge.dreaming import meta
+    from backend.knowledge.memory_conflicts import ConflictState
 
     days = {p.stem for suffix in ("json", "md") for p in folder.glob(f"????-??-??.{suffix}")}
-    files = [folder / (day + ".md") for day in sorted(days, reverse=True)[:14]]
+    selected = sorted(days, reverse=True)[:14]
+    if day in days and day not in selected:
+        selected.append(day)
+    files = [folder / (day + ".md") for day in selected]
     if not files:
         return []
     state = meta()
@@ -1128,7 +1140,8 @@ def recent_reports(folder, now):
             for row in db.execute("SELECT * FROM space_topics WHERE status='active'")
             if (row["id"], row["space_slug"]) in active
         }
-        entries = [read_report(path, state, active, now, live=live) for path in files]
+        conflicts = ConflictState(state)
+        entries = [read_report(path, state, active, now, live=live, conflict_state=conflicts) for path in files]
         evidence_by_id = {}
         for entry in entries:
             for item in entry["report"]["topics"] if entry["report"] else ():

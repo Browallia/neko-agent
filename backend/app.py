@@ -6,7 +6,7 @@ import re
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from typing import Annotated, Literal
 from urllib.parse import urlparse
@@ -696,8 +696,8 @@ def system_health():
 
 
 @app.get("/api/dreams")
-def dreams():
-    return dreaming.recent_reports(MEM / "dreams", datetime.now().astimezone())
+def dreams(day: date | None = None):
+    return dreaming.recent_reports(MEM / "dreams", datetime.now().astimezone(), day=day.isoformat() if day else None)
 
 
 @app.get("/api/profile")

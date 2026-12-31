@@ -2,6 +2,7 @@ import { useState } from "react";
 import { tr } from "../i18n/index.ts";
 import { ArrowUpRight, BookOpen, ChevronDown, Download, History, ListTodo, LockKeyhole, MoonStar, NotebookPen, ShieldCheck, Sparkles } from "lucide-react";
 import { digestSensitivityLabels, dreamDetailsAvailable, dreamMetrics, filterDreamReport, proposalLabels, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type DreamReport, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
+import { DreamMemoryConflicts, type DreamConflictActions } from "./dream-memory-conflicts.tsx";
 import { Markdown } from "./markdown";
 import { SkillProposalCard } from "./skill-proposal-card";
 import { ProposalActions } from "./proposal-actions";
@@ -53,8 +54,9 @@ function CrossDomainSignals({ report }: { report: DreamReport }) {
 
 export function DreamReportView({
   entries, day, select, space, spaceName, clearSpace, expanded, toggleExpanded, locate, enter, toggle, todoStates,
-  resolveProposal, resolving, updateTopic, dismissTopicAction,
+  resolveProposal, resolving, updateTopic, dismissTopicAction, conflictActions, requireDay,
 }: {
+  conflictActions?: DreamConflictActions; requireDay?: boolean;
   entries: DreamEntry[]; day?: string; select: (day: string) => void;
   space: string; spaceName?: string; clearSpace: () => void;
   expanded: boolean; toggleExpanded: () => void;
@@ -66,13 +68,15 @@ export function DreamReportView({
   updateTopic: UpdateTopic; dismissTopicAction: DismissTopicAction;
 }) {
   const [expandedDay, setExpandedDay] = useState("");
-  const entry = entries.find((item) => item.day === day) || entries[0];
+  const entry = entries.find((item) => item.day === day) || (!requireDay ? entries[0] : undefined);
   if (!entry) return null;
   const report = entry.report?.version === 2 ? filterDreamReport(entry.report, space) : null;
   const pending = report?.proposals.filter((item) => item.status === "pending") ?? [];
   const showAll = expandedDay === entry.day;
   // One allowance across both columns. Always leave conflicts visible.
-  let actionCount = report?.conflicts_text ? 1 : 0;
+  const conflicts = report?.memory_conflicts ?? [];
+  const hasConflicts = conflicts.length > 0 || Boolean(report?.conflicts_text);
+  let actionCount = Number(hasConflicts);
   function visible<T>(items: T[]) {
     const remaining = Math.max(0, 5 - actionCount);
     actionCount += items.length;
@@ -183,9 +187,10 @@ export function DreamReportView({
                   </small>
                 </li>)}</ul>
               </section>}
-              {(report.conflicts_text || review.length > 0) && <section className="dream-section dream-review">
+              {(hasConflicts || review.length > 0) && <section className="dream-section dream-review" id="dream-review-conflicts" tabIndex={-1}>
                 <h3><ShieldCheck aria-hidden="true" />{tr("待核对事项")}</h3>
-                {report.conflicts_text && <p>{tr("记忆冲突待核对 ·")} {report.conflicts_text}</p>}
+                {conflicts.length > 0 && conflictActions ? <DreamMemoryConflicts pairs={conflicts} actions={conflictActions} />
+                  : hasConflicts && <p>{tr("请核对相冲突的偏好。")}</p>}
                 {review.length > 0 && <ul>{review.map((item) => <li key={item.id}>{item.text}</li>)}</ul>}
               </section>}
             </div>

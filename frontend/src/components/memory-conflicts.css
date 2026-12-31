@@ -1,0 +1,48 @@
+button.morning-action-conflict,
+.morning-briefing button.morning-action-conflict:not(:where(.stacked-bars *)) {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--status-warn) 24%, var(--border-subtle));
+  background: var(--status-warn-surface);
+  color: var(--text-primary);
+  text-align: start;
+  line-height: 1.45;
+}
+button.morning-action-conflict:hover,
+.morning-briefing button.morning-action-conflict:not(:where(.stacked-bars *)):hover {
+  border-color: var(--status-warn);
+}
+.morning-action-conflict svg, .dream-conflict-actions svg { width: 16px; height: 16px; flex: none; }
+.morning-action-conflict > svg { color: var(--status-warn); margin-top: 2px; }
+.morning-action-conflict-copy { min-width: 0; flex: 1; }
+.morning-action-conflict-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.morning-action-conflict-head strong { min-width: 0; overflow-wrap: anywhere; }
+.morning-action-conflict-cta { display: inline-flex; align-items: center; gap: 3px; flex: none; white-space: nowrap; color: var(--status-warn); font-weight: 600; }
+.morning-action-conflict-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin-top: 3px;
+  color: var(--text-secondary);
+}
+@media (max-width: 540px) { .morning-action-conflict-summary { -webkit-line-clamp: 2; } }
+.dream-review:focus-visible, .memory-setting:focus-visible { outline-offset: 2px; }
+.dream-conflict-group h4 { margin: 10px 0 7px; color: var(--status-warn); font-size: .875rem; }
+.dream-conflict-card { padding: 10px; margin-bottom: 8px; border: 1px solid var(--border-subtle); border-radius: 12px; }
+.dream-conflict-card dl { display: grid; gap: 6px; margin: 0 0 8px; }
+.dream-conflict-card dl > div { padding: 6px 9px; border-inline-start: 2px solid var(--status-warn); border-radius: 6px; background: var(--status-warn-surface); }
+.dream-conflict-card dt { font-weight: 600; font-size: .8rem; }
+.dream-conflict-card dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.dream-conflict-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dream-conflict-actions button { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; }
+.dream-conflict-actions .dream-conflict-dismiss { margin-inline-start: auto; }
+.memory-list .memory-row.is-conflict-entry { outline: 1px solid var(--status-warn); background: var(--status-warn-surface); }
+
+.morning-section h3 + .morning-action-conflict { margin-top: 8px; }

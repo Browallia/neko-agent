@@ -129,6 +129,7 @@ import {
   type SkillSummary,
 } from "./components/skills";
 import { Gauges, type Quotas } from "./components/insights";
+import { useDreamReportJump } from "./hooks/use-dream-report-jump";
 import { DreamReportView } from "./components/dream-report";
 import { MorningBriefingCard } from "./components/morning-briefing-card";
 import { BriefingHistoryPanel } from "./components/briefing-history-panel";
@@ -573,7 +574,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
   const drawer = useRef<HTMLDialogElement>(null);
   const drawerBody = useRef<HTMLElement>(null);
-  const jumpToDreamReport = useRef(false);
+  const requestedDreamDay = useRef<string>(undefined);
   const panelRef = useRef<Panel | undefined>(panel);
   panelRef.current = panel;
   const [artifactPath, openMarkdownArtifact] = useState("");
@@ -720,6 +721,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const composeOccupied = useRef(false);
   composeOccupied.current = Boolean(draft || quote || files.length || mentions.length || pluginDraft.reference || pluginDraft.pending || followupDraft);
   const [dreams, setDreams] = useState<DreamEntry[]>([]);
+  const dreamJump = useDreamReportJump(panel === "Dreaming 记忆", dest, dreams);
   const dreamsRequest = useRef(0);
   const proposalPending = useRef(false);
   const [resolvingProposal, setResolvingProposal] = useState<ProposalResolution | null>(null);
@@ -1055,11 +1057,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const detailResource = useTopicResource<TopicDetail>(
     ready && !locked && topicRoute ? `topics/${topicRoute.id}` : null, api, subscribeEvents, topicDataRevision, true,
   );
-  useEffect(() => {
-    if (panel !== "Dreaming 记忆" || !jumpToDreamReport.current || !dreams.length) return;
-    jumpToDreamReport.current = false;
-    document.getElementById("recent-dreams")?.scrollIntoView({ block: "start" });
-  }, [panel, dest, dreams.length]);
   const refreshApprovals = useCallback(async () => {
     try {
       const data = await (await api("approvals?status=pending&limit=50")).json();
@@ -1268,7 +1265,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   async function refreshDreams() {
     const sequence = ++dreamsRequest.current;
     const generation = authGeneration.current;
-    const next: DreamEntry[] = await json("dreams");
+    const day = requestedDreamDay.current;
+    const next: DreamEntry[] = await json(day ? `dreams?day=${encodeURIComponent(day)}` : "dreams");
     if (sequence === dreamsRequest.current && generation === authGeneration.current) {
       setDreams(next);
     }
@@ -1517,11 +1515,23 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       return;
     }
     if (panel !== "Dreaming 记忆") open("Dreaming 记忆");
-    jumpToDreamReport.current = Boolean(d.dreamDay);
+    dreamJump.pending.current = Boolean(d.dreamDay);
+    requestedDreamDay.current = d.dreamDay;
+    if (panel === "Dreaming 记忆" && d.dreamDay && !dreams.some(entry => entry.day === d.dreamDay)) {
+      void refreshDreams().catch(() => {});
+    }
     setDreamDetailsOpen(Boolean(d.dreamDay));
     setDest(d);
     drawerBody.current?.scrollTo(0, 0);
   };
+  const openMemoryConflicts = (dreamDay: string, briefingDay?: string) => visit({
+    tab: "记忆", dreamDay, focus: "conflicts", history: briefingDay ? { date: briefingDay } : undefined,
+  });
+  function keepDraftOrFill(prompt: string) {
+    if (!draft) setDraft(prompt);
+    else setToast({ message: tr("已为你保留当前草稿") });
+    input.current?.focus();
+  }
   async function load() {
     const generation = authGeneration.current;
     const revision = chatRevision.current;
@@ -2195,7 +2205,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   function open(next: Panel) {
     setTaskFocus(undefined);
-    jumpToDreamReport.current = false;
+    dreamJump.pending.current = false;
+    requestedDreamDay.current = undefined;
     setScheduleJump(false);
     setProposalJump(false);
     setDreamDetailsOpen(false);
@@ -3552,6 +3563,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             date: t.morning_briefing!.date,
                             week: t.morning_briefing!.period_type === "weekly" ? t.morning_briefing!.period_key || "" : undefined,
                           } })}
+                          openMemoryConflicts={openMemoryConflicts}
                           openDreaming={() => visit({
                             tab: "记忆", dreamDay: t.morning_briefing?.date,
                           })}
@@ -3568,11 +3580,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             setDraft(prompt);
                             input.current?.focus();
                           }}
-                          askWatch={prompt => {
-                            if (!draft) setDraft(prompt);
-                            else setToast({ message: tr("已为你保留当前草稿") });
-                            input.current?.focus();
-                          }}
+                          askWatch={keepDraftOrFill}
                           openPluginDetail={(sec) => void openBriefingPluginDetail(sec)}
                           canOpenWorkbench={sec => !!workbenchLink(sec.plugin_id, sec.deep_link)}
                           openWorkbench={sec => openWorkbenchLink(sec.plugin_id, sec.deep_link)}
@@ -4723,16 +4731,24 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     const slug = item.space_slug || item.domain;
                     return !space || !slug || slug === space;
                   });
+                  const reviewingDay = dreamDetailsOpen && !space ? dest.dreamDay || dreams[0]?.day : undefined;
+                  const summaryConflictDay = cards.find(c => c.memory_conflicts?.length)?.day;
                   return <>
                     <DreamReportView
                       entries={dreams}
                       day={dest.dreamDay}
+                      requireDay={dest.focus === "conflicts"}
+                      conflictActions={{ api, refresh: refreshDreams, edit: dreamJump.edit, ask: (prompt) => {
+                        dismissDialog(drawer.current);
+                        keepDraftOrFill(prompt);
+                      } }}
                       space={space}
                       spaceName={space && scenes[space]?.name}
                       clearSpace={clearSpace}
                       expanded={dreamDetailsOpen}
                       toggleExpanded={() => setDreamDetailsOpen((open) => !open)}
                       select={(dreamDay) => {
+                        requestedDreamDay.current = dreamDay;
                         setDreamDetailsOpen(false);
                         setDest({ tab: "记忆", dreamDay });
                       }}
@@ -4750,6 +4766,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <div ref={briefingDetails} tabIndex={-1}>
                         <BriefingDetails cards={cards} resolveProposal={resolveProposal}
                           resolving={resolvingProposal} visit={visit} locate={locateDreamEvidence}
+                          reviewingDay={reviewingDay ?? (dest.history?.date === briefingDate ? summaryConflictDay : undefined)}
                           onNotify={(message) => setToast({ message })} />
                       </div>
                     )}
@@ -4823,7 +4840,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     <BriefingHistoryPanel
                       todayIso={briefingDate}
                       actOnLooseEnd={actOnLooseEnd} locateLooseEnd={locateLooseEnd} subscribeEvents={subscribeEvents}
-                      initial={dest.history}
+                      initial={dest.history} openMemoryConflicts={openMemoryConflicts}
+                      reviewingDay={reviewingDay ?? (!dest.history ? summaryConflictDay : undefined)}
                       fetchJson={json}
                       postJson={postJson}
                       onAskPrompt={(prompt) => {
@@ -4846,8 +4864,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       {tr("关于我")}
                     </h3>
                     <div className="card">
-                      <MemorySetting kind="profile" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
-                        api={api} notify={notifyMemoryPreference} changed={memoryChanged} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
+                      <MemorySetting highlightHashes={dreamJump.highlight?.kind === "profile" ? dreamJump.highlight.pair_hash : undefined} kind="profile" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
+                        api={api} notify={notifyMemoryPreference} changed={() => { dreamJump.clearHighlight(); memoryChanged(); }} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>
@@ -4860,8 +4878,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <p className="drawer-card-hint">
                         {tr("告诉 Neko 你喜欢的回复方式和提醒偏好，之后的对话都会参考。")}
                       </p>
-                      <MemorySetting kind="behavior" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
-                        api={api} notify={notifyMemoryPreference} changed={memoryChanged} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
+                      <MemorySetting highlightHashes={dreamJump.highlight?.kind === "behavior" ? dreamJump.highlight.pair_hash : undefined} kind="behavior" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
+                        api={api} notify={notifyMemoryPreference} changed={() => { dreamJump.clearHighlight(); memoryChanged(); }} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>

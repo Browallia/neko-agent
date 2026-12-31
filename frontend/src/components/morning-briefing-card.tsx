@@ -1,6 +1,8 @@
 import { tr, getLocale } from "../i18n/index.ts";
 import { useId, useRef, useState } from "react";
 import { ArrowUpRight, BookOpen, CalendarRange, ChevronDown, ChevronRight, HeartPulse, History, ListTodo, RotateCcw, Sparkles, Sunrise } from "lucide-react";
+import { BriefingMemoryConflicts } from "./briefing-memory-conflicts.tsx";
+import type { OpenMemoryConflicts } from "../lib/memory-conflicts";
 import { BriefingLooseEnds } from "./briefing-loose-ends";
 import type { ActOnLooseEnd } from "../lib/batch-d";
 import type { BriefingPluginSection, BriefingTarget, MorningBriefing } from "../lib/chat-types";
@@ -25,6 +27,7 @@ type Props = {
   openSpace: (slug: string) => void;
   openEcho: (id: number) => void;
   openDreaming: () => void;
+  openMemoryConflicts?: OpenMemoryConflicts;
   openHistory?: () => void;
   openProposals: () => void;
   resolveProposal?: ResolveProposal;
@@ -53,7 +56,7 @@ function spaceTone(slug: string): string {
 
 export function MorningBriefingCard({
   briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho, openHistory,
-  openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
+  openDreaming, openMemoryConflicts = openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
   actOnLooseEnd, locateLooseEnd, askPrompt, askWatch, openBriefingTarget, openPluginDetail, canOpenWorkbench, openWorkbench, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
 }: Props) {
   const { date, sections } = briefing;
@@ -79,6 +82,8 @@ export function MorningBriefingCard({
   const [rollingBack, setRollingBack] = useState(false);
   const [rolledBackSha, setRolledBackSha] = useState<string | null>(null);
 
+  const conflicts = sections.find(section => section.kind === "memory_conflicts")?.items ?? [];
+  const conflictRow = <BriefingMemoryConflicts key="memory_conflicts" items={conflicts} open={openMemoryConflicts} />;
   const todos = sections.find(section => section.kind === "todos")?.items ?? [];
   const plugins = sections.find(section => section.kind === "plugin_sections")?.items ?? [];
   const echoes = sections.find(section => section.kind === "echoes")?.items ?? [];
@@ -447,6 +452,8 @@ export function MorningBriefingCard({
           </section>
         );
       }
+      case "memory_conflicts":
+        return conflictRow;
       case "watch_digest":
         return hasWatchUpdates(digest) ? <WatchDigest key={section.kind} {...digest} ask={askWatch ?? askPrompt} /> : null;
       case "plugin_sections":
@@ -479,7 +486,7 @@ export function MorningBriefingCard({
   const compact = briefing.layout_version === 2 && !isWeekly;
   const overview = [];
   const updates = [];
-  const order = ["watch_digest", "todos", "loose_ends", "echoes", "proposals", "wiki", "topics", "plugin_sections"];
+  const order = ["memory_conflicts", "watch_digest", "todos", "loose_ends", "echoes", "proposals", "wiki", "topics", "plugin_sections"];
   if (compact) {
     const actions = [
       ...digest.actionable.map(({title, target}) => ({ title, open: target && (openBriefingTarget || target.kind === "echo")
@@ -492,9 +499,10 @@ export function MorningBriefingCard({
       ...(sections.find(s => s.kind === "loose_ends")?.items ?? []).filter(e => e.status === "open")
         .map(e => ({title: e.title, open: () => locateLooseEnd?.(e.source_message_id)})),
     ];
-    actionCount = actions.length;
+    actionCount = actions.length + Number(conflicts.length > 0);
     overview.push(<section className="morning-section" key="actions"><h3>{tr("今日需要处理")}</h3>
-      {actions.length ? <ul>{actions.slice(0, 5).map((a,i) => <li key={i}>{a.open ? <button type="button" className="morning-topic" onClick={a.open}>{a.title}</button> : a.title}</li>)}</ul> : tr("今早暂无需要立刻处理的事")}
+      {conflictRow}
+      {actions.length ? <ul>{actions.slice(0, 5).map((a,i) => <li key={i}>{a.open ? <button type="button" className="morning-topic" onClick={a.open}>{a.title}</button> : a.title}</li>)}</ul> : !conflicts.length && tr("今早暂无需要立刻处理的事")}
       {actions.length > 5 && openHistory && <button type="button" onClick={openHistory}>{tr("另有 {0} 条未列出", actions.length-5)}</button>}
     </section>);
     const progress = [
@@ -516,7 +524,7 @@ export function MorningBriefingCard({
   for (const section of (compact ? [] : [...sections]).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
     const content = renderSection(section);
     if (!content) continue;
-    if (["todos", "loose_ends", "echoes", "proposals"].includes(section.kind) || (isWeekly && section.kind === "topics")) {
+    if (["memory_conflicts", "todos", "loose_ends", "echoes", "proposals"].includes(section.kind) || (isWeekly && section.kind === "topics")) {
       overview.push(content);
     } else {
       updates.push(content);

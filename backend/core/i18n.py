@@ -371,6 +371,13 @@ MESSAGES = {
     "dream.accepted": ("已接受", "Accepted"),
     "dream.rejected": ("已忽略", "Dismissed"),
     "dream.unavailable": ("状态未知", "Status unknown"),
+    "memory.conflict_behavior": ("请核对相冲突的回复偏好。", "Review conflicting reply preferences."),
+    "memory.conflict_profile": ("点击查看并核对相冲突的个人记录", "Review conflicting personal notes"),
+    "memory.conflict_pair": ("「{a}」与「{b}」存在冲突", '“{a}” and “{b}” conflict'),
+    "memory.conflict_shared": ("「{a}」与另外 {n} 条规则存在冲突", '“{a}” conflicts with {n} other rules'),
+    "memory.conflict_groups": ("涉及「{a}」「{b}」等 {n} 组规则", '{n} pairs, including “{a}” and “{b}”'),
+    "memory.conflict_review": ("有几条偏好可能互相矛盾，请核对", "Check preferences that may contradict each other"),
+    "memory.conflict_changed": ("偏好已有变更，请刷新后再核对。", "Preferences changed. Refresh before reviewing again."),
     "dream.conflicts": ("记忆冲突待核对：", "Memory conflicts to check: "),
     "dream.overview": ("整理概览", "Overview"),
     "dream.summary": (

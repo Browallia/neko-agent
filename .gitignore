@@ -186,6 +186,7 @@ tests/*
 !tests/test_voice_transcribe.py
 
 !tests/test_memory_provenance_snapshots.py
+!tests/test_memory_conflicts.py
 !tests/test_memory_poisoning_guard.py
 !tests/test_taint_policy.py
 !tests/test_memory_refs_attribution.py

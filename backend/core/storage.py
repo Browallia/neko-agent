@@ -1844,6 +1844,7 @@ def hydrate_turns(db, rows):
     briefing_wikis = []
     briefing_proposals = []
     briefing_digests = []
+    briefing_conflicts = []
     for turn in turns:
         if raw_event := turn.get("delivery_event"):
             try:
@@ -1919,6 +1920,8 @@ def hydrate_turns(db, rows):
                         else:
                             section.pop("curation", None)
                         briefing_wikis.append(section)
+                    case "memory_conflicts":
+                        briefing_conflicts.append(section)
                     case "proposals":
                         if type(section.get("count")) is not int:
                             continue
@@ -1957,9 +1960,14 @@ def hydrate_turns(db, rows):
         from backend.knowledge import loose_ends
 
         loose_ends.hydrate(db, briefing_loose_ends)
+    if briefing_conflicts:
+        from backend.knowledge import memory_conflicts
+
+        memory_conflicts.reconcile_briefing_conflicts(briefing_conflicts, lang=i18n.ui_locale(db))
+    if briefing_loose_ends or briefing_conflicts:
         for turn in turns:
             if briefing := turn.get("morning_briefing"):
-                briefing["sections"] = [s for s in briefing["sections"] if s["kind"] != "loose_ends" or s["items"]]
+                briefing["sections"] = [s for s in briefing["sections"] if s["kind"] not in ("loose_ends", "memory_conflicts") or s["items"]]
     if briefing_todos:
         from backend.core import todos as _todos
 

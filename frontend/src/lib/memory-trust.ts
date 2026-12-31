@@ -10,6 +10,7 @@ export type MemoryRef =
 export type MemoryEntry = {
   text: string;
   line_no: number;
+  entry_hash?: string;
   source_type: string;
   source_message_id?: number | null;
   source_excerpt?: string;
