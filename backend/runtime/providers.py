@@ -245,10 +245,17 @@ def _current_copilot_key(*, refresh=False) -> tuple | None:
     return _copilot_account_key(exe, config.resolve_copilot_home()) if exe else None
 
 
+def _attested_copilot_key(now: float) -> tuple | None:
+    last = _copilot_last_check
+    return last[0] if last and last[1] == "ready" and last[2] > now else None
+
+
 async def _invalidate_copilot_probe(*, refresh: bool = False) -> None:
     global _copilot_probe, _copilot_last_check, _copilot_probe_until
     with _copilot_probe_lock:
-        _copilot_last_check = None
+        # Check again bypasses the probe cache, not a still-valid same-account attestation.
+        if not refresh or _attested_copilot_key(time.monotonic()) is None:
+            _copilot_last_check = None
         _copilot_probe_until = 0.0
         probe = _copilot_probe
         if refresh and probe and not probe.future.done():
@@ -297,6 +304,8 @@ async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False
         with _copilot_probe_lock:
             if _copilot_probe is not probe:
                 return
+            now = time.monotonic()
+            was_ready = key is not None and key == _attested_copilot_key(now)
             if key is None or probe.key != key or (key[-1] is None and status["status"] == "ready"):
                 # Never attest a changed account or one whose config could not be read.
                 status["status"] = "unavailable"
@@ -306,10 +315,12 @@ async def _probe_copilot(probe: _CopilotProbe, *, dedicated_thread: bool = False
                 # The old CLI is closed. Only this transition can schedule a second pass.
                 continue
             else:
-                _copilot_probe_until = time.monotonic() + _COPILOT_PROBE_TTL
+                _copilot_probe_until = now + _COPILOT_PROBE_TTL
                 _copilot_last_check = (key, status["status"], _copilot_probe_until + _COPILOT_PROBE_TTL)
+            ready = status["status"] == "ready"
+            notify = ready != was_ready or (ready and probe.notify_ready)
             probe.future.set_result(status)
-        if probe.notify_ready and status["status"] == "ready" and revision == copilot_catalog.revision():
+        if notify and revision == copilot_catalog.revision():
             events.publish("providers")
         return
 
@@ -362,8 +373,7 @@ def copilot_ready() -> bool:
         return False
     _start_copilot_probe(key)
     # Keep a fresh attestation for the same account during the bounded refresh.
-    last = _copilot_last_check
-    return bool(last and last[0] == key and last[1] == "ready" and time.monotonic() < last[2])
+    return key == _attested_copilot_key(time.monotonic())
 
 
 def refresh_copilot_catalog_if_due() -> None:
@@ -376,7 +386,6 @@ async def probe_copilot_async(*, budget_sec: float = 25.0, force: bool = False) 
     """Bypass completed checks on demand, without cancelling shared work or its waiters."""
     if login := _sessions.get("copilot"):
         return {"command": login.command, "status": "logged_out"}
-    last = _copilot_last_check
     if force:
         await _invalidate_copilot_probe(refresh=True)
     key = await asyncio.to_thread(_current_copilot_key, refresh=force)
@@ -388,7 +397,7 @@ async def probe_copilot_async(*, budget_sec: float = 25.0, force: bool = False) 
     with _copilot_probe_lock:
         if not probe.future.done() or probe.future.cancelled() or probe is not _copilot_probe:
             # A late sign-in can change auto-routing even when the catalog is identical.
-            if not last or last[0] != key or last[1] != "ready":
+            if key != _attested_copilot_key(time.monotonic()):
                 probe.notify_ready = True
             return {"status": "unavailable", "probing": True}
         return dict(probe.future.result())

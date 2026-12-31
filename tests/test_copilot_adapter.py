@@ -60,6 +60,7 @@ def _isolate_agent_root(tmp_path, monkeypatch):
     monkeypatch.setattr(copilot_catalog, "_CACHED_EFFORTS", {})
     monkeypatch.setattr(copilot_catalog, "_CACHED_CONTEXT_TIERS", copilot_catalog.CONTEXT_TIERS)
     monkeypatch.setattr(copilot_catalog, "_PROMPT_IMAGES", None)
+    monkeypatch.setattr(copilot_catalog, "_HYDRATED_PATH", None)
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.delenv(key, raising=False)
 
@@ -165,6 +166,15 @@ while True:
             continue
         if mode == "control_session":
             result(rid, sessionId="sid-1\ninjected\x1b[31m")
+            continue
+        if mode == "cached_catalog":
+            result(rid, sessionId=session_id, models={"availableModels": [
+                {"modelId": "model-a", "name": "Model A", "vision": True, "_meta": {"copilotUsage": "1x"}},
+                {"modelId": "model-b"},
+            ]}, configOptions=[
+                {"id": "reasoning_effort", "options": ["low", "high"]},
+                {"id": "contextTier", "options": ["long_context"]},
+            ])
             continue
         if mode.startswith("probe_config_"):
             config_path = Path(os.environ["COPILOT_HOME"]) / "config.json"
@@ -580,6 +590,134 @@ def test_catalog_publishes_only_changes_after_unlocking(monkeypatch):
     assert copilot_catalog.choices() == ["auto"]
 
 
+@pytest.mark.parametrize("bare_ids", [False, True])
+def test_model_option_updates_keep_metadata_and_only_notify_on_change(monkeypatch, bare_ids):
+    copilot_catalog.update_from_session({"models": {"availableModels": [
+        {"modelId": "model-a", "name": "Model A", "vision": True,
+         "_meta": {"copilotUsage": "1x", "copilotPriceCategory": "standard"}},
+        {"modelId": "model-b"},
+    ]}}, prompt_images=True)
+    published = []
+    monkeypatch.setattr(events, "publish", published.append)
+    ids = ["model-a", "model-b", "model-c"]
+    options = ids if bare_ids else [{"value": mid} for mid in ids]
+    update = {"configOptions": [{"id": "model", "options": options}]}
+    assert copilot_catalog.update_from_session(update)
+    assert copilot_catalog.choices() == ["auto", "model-a", "model-b", "model-c"]
+    assert copilot_catalog.supports_vision("model-a")
+    expected = {"name": "Model A", "usage": "1x", "price_category": "standard", "supports_vision": True}
+    assert copilot_catalog.model_meta()["model-a"] == expected
+    cache = config.resolve_copilot_home() / "catalog_cache.json"
+    assert json.loads(cache.read_bytes())["meta"]["model-a"] == expected
+    assert published == ["providers"]
+    published.clear()
+    assert not copilot_catalog.update_from_session(update)
+    assert published == []
+
+
+def test_model_options_fill_missing_fields_but_snapshot_wins():
+    options = [{"id": "model", "options": [
+        {"value": "model-a", "vision": True, "name": "Model\x00 A"},
+        {"value": "model-b", "vision": True},
+    ]}]
+    copilot_catalog.update_from_session({
+        "models": {"availableModels": [
+            {"modelId": "model-a", "vision": False}, {"modelId": "model-b"}, {"modelId": "removed"},
+        ]},
+        "configOptions": options,
+    })
+    assert not copilot_catalog.supports_vision("model-a")
+    assert copilot_catalog.supports_vision("model-b")
+    copilot_catalog.update_from_session({"configOptions": options})
+    assert copilot_catalog.model_meta() == {
+        "model-a": {"name": "Model A", "supports_vision": False}, "model-b": {"supports_vision": True},
+    }
+    copilot_catalog.update_from_session({"models": {"availableModels": []}, "configOptions": options})
+    assert copilot_catalog.choices() == ["auto"] and not copilot_catalog.model_meta()
+
+
+@pytest.fixture
+def cached_catalog():
+    cache = copilot_mod.ensure_isolated_home() / "catalog_cache.json"
+    cache.write_text(json.dumps({
+        "models": ["model-a", "model-b"],
+        "meta": {"model-a": {"name": "Model A", "supports_vision": True, "usage": "1x"}},
+        "efforts": {"*": ["low", "high"]},
+        "context_tiers": ["long_context"],
+    }), encoding="utf-8")
+    return cache
+
+
+@pytest.mark.parametrize("read_choices_first", [False, True])
+def test_identical_cold_probe_neither_retires_nor_notifies(tmp_path, monkeypatch, cached_catalog, read_choices_first):
+    _fake(tmp_path, monkeypatch, "cached_catalog")
+    published, changes = [], []
+    update = copilot_catalog.update_from_session
+
+    def observe(*args, **kwargs):
+        changed = update(*args, **kwargs)
+        changes.append(changed)
+        return changed
+
+    monkeypatch.setattr(copilot_catalog, "update_from_session", observe)
+    monkeypatch.setattr(copilot_mod, "retire_main_session", lambda: pytest.fail("unchanged catalog retired session"))
+    monkeypatch.setattr(events, "publish", published.append)
+    if read_choices_first:
+        assert copilot_catalog.choices() == ["auto", "model-a", "model-b"]
+        assert copilot_catalog.efforts("model-a") == ("low", "high")
+        assert copilot_catalog.context_tiers() == ("long_context",)
+        assert not copilot_catalog.supports_vision("auto")
+    assert asyncio.run(copilot_mod.probe_isolated_health()).available
+    assert changes == [False] and published == []
+    assert copilot_catalog.supports_vision("auto")
+
+
+def test_cold_full_revocation_publishes_and_clears_disk(monkeypatch, cached_catalog):
+    published = []
+    monkeypatch.setattr(events, "publish", published.append)
+    assert copilot_catalog.update_from_session({"models": {"availableModels": []}}) is True
+    assert published == ["providers"]
+    disk = json.loads(cached_catalog.read_bytes())
+    assert disk["models"] == [] and disk["meta"] == {}
+    assert copilot_catalog.choices() == ["auto"]
+    assert not copilot_catalog.supports_vision("model-a")
+
+
+def test_cold_effort_only_load_preserves_disk_catalog(cached_catalog):
+    before = json.loads(cached_catalog.read_bytes())
+    assert not copilot_catalog.update_from_session({
+        "sessionId": "existing", "configOptions": [{"id": "reasoning_effort", "options": ["medium"]}],
+    })
+    assert json.loads(cached_catalog.read_bytes()) == {**before, "efforts": {"*": ["medium"]}}
+    assert copilot_catalog.choices() == ["auto", "model-a", "model-b"]
+    assert copilot_catalog.supports_vision("model-a")
+    assert not copilot_catalog.supports_vision("auto")
+
+
+def test_catalog_home_switch_drops_live_capabilities_and_validates_disk(tmp_path, monkeypatch, cached_catalog):
+    copilot_catalog.update_from_session({}, prompt_images=True)
+    assert copilot_catalog.supports_vision("auto")
+    home = tmp_path / "other-home"
+    monkeypatch.setenv("PERSONAL_AGENT_COPILOT_HOME", str(home))
+    cache = copilot_mod.ensure_isolated_home() / "catalog_cache.json"
+    cache.write_text(json.dumps({
+        "models": ["model-c", None, "bad id", "model-c"],
+        "meta": {"model-c": {"name": "Model\x00 C", "supports_vision": "true", "unknown": "ignore"},
+                 "model-a": {"supports_vision": True}},
+        "efforts": {"*": ["medium", None, "unknown"], "bad id": ["high"]},
+        "context_tiers": ["default", "bad", 1],
+        "prompt_images": True,
+    }), encoding="utf-8")
+    assert not copilot_catalog.supports_vision("auto")
+    assert copilot_catalog.choices() == ["auto", "model-c"]
+    assert copilot_catalog.model_meta() == {"model-c": {"name": "Model C"}}
+    assert copilot_catalog.efforts("model-c") == ("medium",)
+    assert copilot_catalog.context_tiers() == ("default",)
+    monkeypatch.setenv("PERSONAL_AGENT_COPILOT_HOME", str(cached_catalog.parent))
+    assert copilot_catalog.supports_vision("model-a")
+    assert not copilot_catalog.supports_vision("auto")
+
+
 def test_probe_retires_changed_models_after_active_turn_but_keeps_unchanged_resident(tmp_path, monkeypatch):
     record = _fake(tmp_path, monkeypatch, "live_catalog")
     adapter = adapters.get_adapter("copilot")
@@ -988,8 +1126,10 @@ def test_vision_uses_model_metadata_and_live_capabilities(tmp_path, monkeypatch)
     assert not registry.supports_vision("copilot", "no-capabilities")
     assert not registry.supports_vision("copilot", "legacy")
     assert not registry.supports_vision("copilot", "unlisted")
-    monkeypatch.setattr(copilot_catalog, "_CACHED_META", {})
+    monkeypatch.setattr(copilot_catalog, "_HYDRATED_PATH", None)
     assert not registry.supports_vision("copilot", "copilot-test-model")  # Persisted cache.
+    assert registry.supports_vision("copilot", "byok")
+    assert not registry.supports_vision("copilot", "auto")
     copilot_catalog.update_from_session({"configOptions": [
         {"id": "model", "options": [{"value": "auto", "_meta": {"supportsVision": True}}]},
     ]}, prompt_images=False)
@@ -2244,6 +2384,48 @@ def test_auth_refresh_bypasses_ready_cache_and_shares_one_live_probe(tmp_path, m
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("outcome", ["new_model", "unchanged", "logged_out"])
+def test_slow_check_again_preserves_ready_until_probe_finishes(tmp_path, monkeypatch, outcome):
+    record = _fake(tmp_path, monkeypatch, "live_catalog")
+    health = copilot_mod.probe_isolated_health
+    release = asyncio.Event()
+    published = []
+
+    async def delayed(**kwargs):
+        await release.wait()
+        if outcome == "logged_out":
+            return RuntimeHealth(False, "not_logged_in")
+        return await health(**kwargs)
+
+    def publish(kind):
+        assert not providers._copilot_probe_lock.locked()
+        published.append(kind)
+
+    async def scenario():
+        async with asyncio.timeout(10), _panel_client(monkeypatch) as client:
+            try:
+                assert (await client.get("/api/providers/auth")).json()["copilot"]["status"] == "ready"
+                assert providers.copilot_ready()
+                monkeypatch.setattr(copilot_mod, "probe_isolated_health", delayed)
+                monkeypatch.setattr(events, "publish", publish)
+                if outcome == "new_model":
+                    record.with_suffix(".next").touch()
+                result = await client.get("/api/providers/auth?refresh=1")
+                assert result.json()["copilot"]["probing"]
+                assert providers.copilot_ready() and published == []
+                release.set()
+                status = await asyncio.wrap_future(providers._copilot_probe.future)
+                assert status["status"] == ("logged_out" if outcome == "logged_out" else "ready")
+                assert providers.copilot_ready() is (outcome != "logged_out")
+                assert ("copilot-next" in copilot_catalog.choices()) is (outcome == "new_model")
+                assert published == ([] if outcome == "unchanged" else ["providers"])
+            finally:
+                release.set()
+                await providers.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_click_during_older_automatic_probe_waits_for_one_fresh_pass(tmp_path, monkeypatch):
     _fake(tmp_path, monkeypatch, "normal")
     started, release = asyncio.Event(), asyncio.Event()
@@ -2349,6 +2531,8 @@ def test_worker_readiness_schedules_one_server_probe_when_cold_or_expired(tmp_pa
     _fake(tmp_path, monkeypatch, "normal")
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(providers, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    published = []
+    monkeypatch.setattr(events, "publish", published.append)
 
     async def scenario():
         calls = []
@@ -2373,6 +2557,7 @@ def test_worker_readiness_schedules_one_server_probe_when_cold_or_expired(tmp_pa
                     finish.set()
                     await asyncio.wrap_future(providers._copilot_probe.future)
                     assert await asyncio.to_thread(providers.copilot_ready)
+                    assert published == ["providers"] * attempt
                     clock.now += 61
             finally:
                 await providers.shutdown()

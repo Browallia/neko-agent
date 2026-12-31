@@ -37,6 +37,7 @@ DEFAULT_REASONING_EFFORTS: tuple[str, ...] = (
 CONTEXT_TIERS: tuple[str, ...] = ("default", "long_context")
 
 _LOCK = threading.Lock()
+_HYDRATED_PATH: Path | None = None
 _CACHED_MODELS: list[str] = []
 _CACHED_EFFORTS: dict[str, tuple[str, ...]] = {}
 _CACHED_META: dict[str, dict[str, Any]] = {}
@@ -87,8 +88,7 @@ def _usage_stats_path() -> Path:
     return config.resolve_copilot_home() / "usage_stats.json"
 
 
-def _load_disk_cache() -> dict[str, Any]:
-    path = _cache_path()
+def _load_disk_cache(path: Path) -> dict[str, Any]:
     try:
         if fs_security.is_symlink_or_reparse(path) or not path.is_file():
             return {}
@@ -116,93 +116,123 @@ def _vision_flag(item: dict[str, Any]) -> bool | None:
     return None
 
 
+def _model_metadata(item: dict[str, Any], *, cached: bool = False) -> dict[str, Any]:
+    fields = {"name": item.get("name"), "description": item.get("description")}
+    if cached:
+        fields.update(usage=item.get("usage"), price_category=item.get("price_category"))
+    elif isinstance(extra := item.get("_meta"), dict):
+        fields.update(usage=extra.get("copilotUsage"), price_category=extra.get("copilotPriceCategory"))
+    meta: dict[str, Any] = {k: sanitize_peer_field(v) for k, v in fields.items() if isinstance(v, str)}
+    vision = item.get("supports_vision") if cached else _vision_flag(item)
+    if type(vision) is bool:
+        meta["supports_vision"] = vision
+    return meta
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _allowed_options(values: Any, allowed: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(
+        v.strip() for v in _as_list(values) if isinstance(v, str) and v.strip() in allowed
+    ))
+
+
+def _hydrate_from_disk_locked() -> Path:
+    global _HYDRATED_PATH, _CACHED_CONTEXT_TIERS, _PROMPT_IMAGES
+    path = _cache_path()
+    if path == _HYDRATED_PATH:
+        return path
+    disk = _load_disk_cache(path)
+    _CACHED_MODELS[:] = list(dict.fromkeys(
+        mid for value in _as_list(disk.get("models")) if (mid := _model_id(value))
+    ))
+    _CACHED_META.clear()
+    if isinstance(meta := disk.get("meta"), dict):
+        for mid in _CACHED_MODELS:
+            if isinstance(item := meta.get(mid), dict):
+                _CACHED_META[mid] = _model_metadata(item, cached=True)
+    _CACHED_EFFORTS.clear()
+    if isinstance(efforts := disk.get("efforts"), dict):
+        for mid, values in efforts.items():
+            if (mid == "*" or _model_id(mid)) and (valid := _allowed_options(values, ALL_REASONING_EFFORTS)):
+                _CACHED_EFFORTS[mid] = valid
+    _CACHED_CONTEXT_TIERS = _allowed_options(disk.get("context_tiers"), CONTEXT_TIERS) or CONTEXT_TIERS
+    _PROMPT_IMAGES = None  # Only a live handshake can attest the connection's capabilities.
+    _HYDRATED_PATH = path
+    return path
+
+
 def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None = None) -> bool:
     """Publish catalog changes and report whether the available model list changed."""
     global _PROMPT_IMAGES, _CACHED_CONTEXT_TIERS, _REVISION
     if not isinstance(payload, dict):
         return False
-    models_out: list[str] = []
     meta_out: dict[str, dict[str, Any]] = {}
     models_block = payload.get("models")
-    if isinstance(models_block, dict):
-        for item in models_block.get("availableModels") or ():
-            if not isinstance(item, dict):
-                continue
-            mid = _model_id(item.get("modelId"))
-            if not mid:
-                continue
-            models_out.append(mid)
-            entry_meta: dict[str, Any] = {}
-            if isinstance(item.get("name"), str):
-                entry_meta["name"] = sanitize_peer_field(item["name"])
-            if isinstance(item.get("description"), str):
-                entry_meta["description"] = sanitize_peer_field(item["description"])
-            raw_meta = item.get("_meta")
-            if isinstance(raw_meta, dict):
-                if isinstance(raw_meta.get("copilotUsage"), str):
-                    entry_meta["usage"] = sanitize_peer_field(raw_meta["copilotUsage"])
-                if isinstance(raw_meta.get("copilotPriceCategory"), str):
-                    entry_meta["price_category"] = sanitize_peer_field(raw_meta["copilotPriceCategory"])
-            if (vision := _vision_flag(item)) is not None:
-                entry_meta["supports_vision"] = vision
-            meta_out[mid] = entry_meta
+    authoritative = isinstance(models_block, dict)
+    available = models_block.get("availableModels") if authoritative else None
+    for item in _as_list(available):
+        if isinstance(item, dict) and (mid := _model_id(item.get("modelId"))):
+            meta_out[mid] = _model_metadata(item)
 
-    efforts_list: list[str] = []
-    tiers_list: list[str] = []
-    for opt in payload.get("configOptions") or ():
+    efforts_list: list[Any] = []
+    tiers_list: list[Any] = []
+    for opt in _as_list(payload.get("configOptions")):
         if not isinstance(opt, dict):
             continue
         oid = str(opt.get("id") or "").strip()
+        choices = _as_list(opt.get("options"))
         if oid == "model":
-            from_options = not models_out
-            for choice in opt.get("options") or ():
-                if isinstance(choice, dict) and isinstance(choice.get("value"), str):
-                    mid = _model_id(choice["value"])
-                    if from_options and mid:
-                        models_out.append(mid)
-                    if mid in models_out and (vision := _vision_flag(choice)) is not None:
-                        meta_out.setdefault(mid, {}).setdefault("supports_vision", vision)
-        elif oid in ("reasoning_effort", "reasoningEffort"):
-            for choice in opt.get("options") or ():
-                val = choice.get("value") if isinstance(choice, dict) else choice
-                if isinstance(val, str) and val.strip() in ALL_REASONING_EFFORTS:
-                    efforts_list.append(val.strip())
-        elif oid in ("contextTier", "context_tier"):
-            for choice in opt.get("options") or ():
-                val = choice.get("value") if isinstance(choice, dict) else choice
-                if isinstance(val, str) and val.strip() in CONTEXT_TIERS:
-                    tiers_list.append(val.strip())
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    choice = {"value": choice}
+                if not (mid := _model_id(choice.get("value"))):
+                    continue
+                if not authoritative:
+                    meta_out.setdefault(mid, {}).update(_model_metadata(choice))
+                elif mid in meta_out and (vision := _vision_flag(choice)) is not None:
+                    meta_out[mid].setdefault("supports_vision", vision)
+        elif oid in ("reasoning_effort", "reasoningEffort", "contextTier", "context_tier"):
+            target = tiers_list if oid in ("contextTier", "context_tier") else efforts_list
+            target.extend(choice.get("value") if isinstance(choice, dict) else choice for choice in choices)
 
     # Missing models (e.g. session/load) are not an explicit empty catalog.
-    has_models = bool(models_out) or (isinstance(models_block, dict) and models_block.get("availableModels") == [])
+    model_ids = list(meta_out)
+    has_models = bool(model_ids) or available == []
+    efforts_tuple = _allowed_options(efforts_list, ALL_REASONING_EFFORTS)
+    tiers = _allowed_options(tiers_list, CONTEXT_TIERS)
     with _LOCK:
-        prev_models = list(_CACHED_MODELS)
+        path = _hydrate_from_disk_locked()
+        if not authoritative:
+            # Model options list the surviving IDs but only fill gaps in their metadata.
+            for mid, fields in meta_out.items():
+                fields.update(_CACHED_META.get(mid, {}))
+        models_changed = has_models and model_ids != _CACHED_MODELS
+        meta_changed = any(fields != _CACHED_META.get(mid, {}) for mid, fields in meta_out.items())
         prev_efforts = dict(_CACHED_EFFORTS)
-        prev_meta = dict(_CACHED_META)
         prev_tiers = _CACHED_CONTEXT_TIERS
         prev_images = _PROMPT_IMAGES
         if prompt_images is not None:
             _PROMPT_IMAGES = prompt_images
         if has_models:
-            _CACHED_MODELS[:] = list(dict.fromkeys(models_out))
+            _CACHED_MODELS[:] = model_ids
             _CACHED_META.clear()
             _CACHED_META.update(meta_out)
-        if efforts_list:
-            efforts_tuple = tuple(dict.fromkeys(efforts_list))
+        if efforts_tuple:
             _CACHED_EFFORTS["*"] = efforts_tuple
-            current_model = ""
-            if isinstance(models_block, dict):
-                current_model = _model_id(models_block.get("currentModelId"))
-            if current_model:
+            if authoritative and (current_model := _model_id(models_block.get("currentModelId"))):
                 _CACHED_EFFORTS[current_model] = efforts_tuple
-        if tiers_list:
-            _CACHED_CONTEXT_TIERS = tuple(dict.fromkeys(tiers_list))
-        if has_models or efforts_list or tiers_list:
-            _write_cache_locked()
-        models_changed = prev_models != _CACHED_MODELS
+        if tiers:
+            _CACHED_CONTEXT_TIERS = tiers
+        if has_models or efforts_tuple or tiers:
+            _write_cache_locked(path)
+        # The first handshake confirming an identical snapshot is not a catalog change.
+        images_changed = prev_images != _PROMPT_IMAGES and (prev_images is not None or not has_models)
         changed = (
-            models_changed or prev_efforts != _CACHED_EFFORTS or prev_meta != _CACHED_META
-            or prev_tiers != _CACHED_CONTEXT_TIERS or prev_images != _PROMPT_IMAGES
+            models_changed or meta_changed or prev_efforts != _CACHED_EFFORTS
+            or prev_tiers != _CACHED_CONTEXT_TIERS or images_changed
         )
         if changed:
             _REVISION += 1
@@ -211,7 +241,7 @@ def update_from_session(payload: dict[str, Any], *, prompt_images: bool | None =
     return models_changed
 
 
-def _write_cache_locked() -> None:
+def _write_cache_locked(cache_file: Path) -> None:
     snapshot = {
         "models": list(_CACHED_MODELS),
         "meta": dict(_CACHED_META),
@@ -219,7 +249,6 @@ def _write_cache_locked() -> None:
         "context_tiers": list(_CACHED_CONTEXT_TIERS),
     }
     try:
-        cache_file = _cache_path()
         fs_security.ensure_private_dir(cache_file.parent)
         fs_security.atomic_write_text(cache_file, json.dumps(snapshot, ensure_ascii=False), private=True)
     except (OSError, ValueError):
@@ -229,55 +258,33 @@ def _write_cache_locked() -> None:
 def choices() -> list[str]:
     settings = options()
     default = _model_id(settings.get("model") or config.COPILOT_DEFAULT_MODEL) or "auto"
-    configured = settings.get("models")
-    base = [mid for m in configured if (mid := _model_id(m))] if isinstance(configured, list) else []
-    if not base:
-        with _LOCK:
-            cached = list(_CACHED_MODELS)
-        if not cached:
-            disk = _load_disk_cache()
-            disk_models = disk.get("models")
-            if isinstance(disk_models, list):
-                cached = [mid for m in disk_models if (mid := _model_id(m))]
-                with _LOCK:
-                    if cached and not _CACHED_MODELS:
-                        _CACHED_MODELS[:] = cached
-        base = cached or list(DEFAULT_MODELS)
+    base = [mid for m in _as_list(settings.get("models")) if (mid := _model_id(m))]
+    with _LOCK:
+        _hydrate_from_disk_locked()
+        if not base:
+            base = list(_CACHED_MODELS or DEFAULT_MODELS)
     return list(dict.fromkeys([default, *base]))
 
 
 def efforts(model: str) -> tuple[str, ...]:
     m = (model or "").strip().lower()
-    if m == "auto":
-        return DEFAULT_REASONING_EFFORTS
     with _LOCK:
-        if m in _CACHED_EFFORTS:
-            return _CACHED_EFFORTS[m]
-        if "*" in _CACHED_EFFORTS:
-            return _CACHED_EFFORTS["*"]
-    disk = _load_disk_cache()
-    disk_efforts = disk.get("efforts")
-    if isinstance(disk_efforts, dict):
-        selected = disk_efforts.get(m) or disk_efforts.get("*")
-        if isinstance(selected, list) and selected:
-            return tuple(str(x) for x in selected if str(x) in ALL_REASONING_EFFORTS)
-    return DEFAULT_REASONING_EFFORTS
+        _hydrate_from_disk_locked()
+        if m == "auto":
+            return DEFAULT_REASONING_EFFORTS
+        return _CACHED_EFFORTS.get(m) or _CACHED_EFFORTS.get("*") or DEFAULT_REASONING_EFFORTS
 
 
 def context_tiers() -> tuple[str, ...]:
     with _LOCK:
+        _hydrate_from_disk_locked()
         return _CACHED_CONTEXT_TIERS
 
 
 def model_meta() -> dict[str, dict[str, Any]]:
     with _LOCK:
-        if _CACHED_META:
-            return dict(_CACHED_META)
-    disk = _load_disk_cache()
-    raw = disk.get("meta")
-    if not isinstance(raw, dict):
-        return {}
-    return {k: v for k, v in raw.items() if _model_id(k) and isinstance(v, dict)}
+        _hydrate_from_disk_locked()
+        return {mid: dict(meta) for mid, meta in _CACHED_META.items()}
 
 
 def supports_vision(model: str = "") -> bool:
@@ -285,12 +292,13 @@ def supports_vision(model: str = "") -> bool:
     if mid in ("", "default"):
         mid = choices()[0]
     with _LOCK:
+        _hydrate_from_disk_locked()
         if _PROMPT_IMAGES is False:
             return False
+        vision = _CACHED_META.get(mid, {}).get("supports_vision")
         if mid == "auto":
-            return _PROMPT_IMAGES is True and _vision_flag(_CACHED_META.get(mid, {})) is not False
-    entry = model_meta().get(mid)
-    return isinstance(entry, dict) and _vision_flag(entry) is True
+            return _PROMPT_IMAGES is True and vision is not False
+        return vision is True
 
 
 def record_usage_sample(sample: dict[str, Any]) -> None:
