@@ -1522,15 +1522,15 @@ def test_tool_free_cli_turn(agent_home, monkeypatch, provider):
     assert turn.auxiliary and not turn.allow_native_tools and turn.web_backend == "off"
 
 
-AGY_DENY = {
-    "read_file(*)", "write_file(*)", "command(*)", "mcp(*)",
-    "read_url(*)", "execute_url(*)", "download_url(*)",
+AGY_WEB_DENY = {"read_url(*)", "execute_url(*)", "search_web(*)", "google_search(*)"}
+AGY_DENY = AGY_WEB_DENY | {
+    "read_file(*)", "write_file(*)", "command(*)", "mcp(*)", "download_url(*)",
 }
 
 
 @pytest.mark.parametrize("auxiliary,web,expected", [
     (True, "off", AGY_DENY),
-    (False, "off", {"read_url(*)", "execute_url(*)"}),
+    (False, "off", AGY_WEB_DENY),
     (False, "native", set()),
 ])
 def test_agy_text_permissions(monkeypatch, auxiliary, web, expected):
