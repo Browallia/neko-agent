@@ -1,5 +1,21 @@
 # 更新日志
 
+## [1.8.7] - 2026-12-31
+
+### 简体中文
+
+- **评审编排与恢复**：评审始终使用只读权限，重复事件不再派发在途评审。修复 Watchdog 终态结算、依赖回执和部分完成后的重试流程。
+- **PR 评审**：使用宿主校验的基线规范和固定版本证据，改进评审模型路由和检查单。保留 CI、完整 diff 与增量 diff，证据不足时明确标注。
+- **两段式私密评审**：为明确启用的可信仓库自动执行初筛和深度复审。隔离主聊、工具和网络，不自动发布 PR 评论；强化 AGY 原生联网禁用规则，对无法确认隔离的路线拒绝执行。
+- **宿主设置**：在「外部事件评审」中按仓库配置两段式评审、本地回执、Git 基线和 Wiki 白名单。
+
+### English
+
+- **Review orchestration and recovery**: Keep reviews read-only and suppress duplicate dispatches while a review is active. Fix Watchdog terminal settlement, dependency receipts, and retries after partial completion.
+- **PR review**: Use host-verified baseline rules and pinned evidence, with improved review routing and checklists. Preserve CI results and both full and incremental diffs; call out evidence gaps.
+- **Two-stage private review**: Run screening and deeper review automatically for explicitly enabled, trusted repositories. Isolate chat history, tools, and network access without posting PR comments. Strengthen AGY native web denies and reject routes that cannot verify isolation.
+- **Host settings**: Configure two-stage review, local receipts, Git baselines, and Wiki allowlists per repository in External Event Review settings.
+
 ## [1.8.6] - 2026-12-31
 
 ### 简体中文
