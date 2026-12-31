@@ -325,7 +325,13 @@ def _default_options(
 
 
 def _allow_options(task, data, *, meta=None, waiting_auth=False, db=None):
-    return not waiting_auth and (
+    # Activation already has a control in the restart banner; neither fallback
+    # options nor model-generated options should duplicate it.
+    restart_handoff = (
+        task.get("status") == "done" and task.get("blocker_kind") in (None, "none")
+        and closeout.has_restart_activation(data)
+    )
+    return not waiting_auth and not restart_handoff and (
         not subtasks.is_async_wrapup_delivery(task, data=data, meta=meta, db=db) or bool(_extract_actions(data))
     )
 

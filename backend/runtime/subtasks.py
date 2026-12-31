@@ -2712,8 +2712,22 @@ def finish(
                 continue
         error = safe_detail(error, workdir)
         parsed_closeout, visible_result = closeout.extract_closeout(result, workdir=workdir)
+        merged_meta = _json_object(row["runner_meta"])
+        suggestion_attempt = merged_meta.pop("restart_suggested_attempt", None)
+        if isinstance(meta, dict):
+            merged_meta.update({k: v for k, v in meta.items() if k not in {
+                "resumed_from_subtask_id", "taint_checked", "taint_sources", "restart_suggested_attempt",
+            }})
         if parsed_closeout:
             parsed_closeout.pop("images", None)
+            if "activation" in parsed_closeout:
+                closeout.normalize_restart_activation(
+                    parsed_closeout,
+                    suggested=type(suggestion_attempt) is int and suggestion_attempt == attempt,
+                    blocked=(status != "done" or row["status"] == "waiting_approval" or bool(error)
+                             or merged_meta.get("blocker_override") == "human_gate" or _approval_blocked(db, row)),
+                    sandbox=task_sandbox(row, meta=merged_meta),
+                )
         if visible_result:
             visible_result = reply_sanitizer.sanitize_reply(visible_result)
         result = visible_result if result is not None else None
@@ -2731,9 +2745,6 @@ def finish(
         stored_report_path = new_report_path or row["report_path"]
         stored_report_chars = new_report_chars if new_report_path else row["report_chars"]
 
-        merged_meta = _json_object(row["runner_meta"])
-        if isinstance(meta, dict):
-            merged_meta.update({k: v for k, v in meta.items() if k not in {"resumed_from_subtask_id", "taint_checked", "taint_sources"}})
         subtask_provenance.complete(merged_meta, observed=provenance_observed)
         delivery_reply = closeout.delivery_reply(
             parsed_closeout or {}, result or "", error=error,

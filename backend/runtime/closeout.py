@@ -12,11 +12,21 @@ from typing import Any
 from backend.agent import taint_policy
 from backend.core.reply_limits import LONG_REPLY_REPORT_CHARS, REPORT_PREVIEW_CHARS
 from backend.knowledge.router import SECRET
+from backend.ops import restart_suggestion
 from backend.runtime import step_summary
 
 ANALYSIS_TASK_MODES = frozenset({"review", "design", "research"})
+RESTART_ACTIVATION_NOTE = (
+    "修改正在运行的 Neko 后端或前端时，以必要的本地测试及构建为验收；不要自行重启、使用 --delay 或等待新实例验证。"
+    "如需提醒用户，可不带 --delay 运行 `python -m backend.ops.server_ctl restart`。"
+    "`restart_suggested` 表示已发出网页顶部重启提示，不表示重启已安排或已生效。"
+    "若仅剩用户点击重启生效，填 status: done / blocker_kind: none，在 answer 说明待生效；"
+    "已发出提示时加 `activation: restart_suggested`，不要把重启写入 risk 或 next。"
+    "有其他阻塞或必要验证未通过时，照实报告，不加 activation。\n"
+)
 # Independent sessions consume the same receipt fields without the main chat's presentation rules.
 OWNED_CLOSEOUT_CONTRACT = (
+    f"{RESTART_ACTIVATION_NOTE}"
     "向负责会话报告结果和证据，末尾附以下结项信息。status 表示本次任务的交付程度。"
     "关键资料缺失或必要验证受阻时说明缺口；同类修复连续两次无效时先重查前提，不盲目叠加补丁。块内可按需补充 did、artifacts、images、pitfalls、next。\n"
     "<closeout>\n"
@@ -28,11 +38,12 @@ OWNED_CLOSEOUT_CONTRACT = (
     "</closeout>"
 )
 ASYNC_ACCEPTANCE_NOTE = (
-    "若任务只要求提交脱离式异步操作（如延迟平滑重启），确认已受理（退出码 0、状态 scheduled/draining）后，"
+    "若任务只要求提交已授权的脱离式异步操作，确认确实已调度（状态 scheduled/draining）后，"
     "填 status: done / blocker_kind: none；异步待确认项写 pitfalls，不写 risk。"
 )
 CLOSEOUT_PROMPT_CONTRACT = (
     "任务结束时，请在回复最末尾附一段轻量结构化结项块（系统会自动解析沉淀，用户聊天区不会展示原始标签；无内容字段写“无”或省略）：\n"
+    f"{RESTART_ACTIVATION_NOTE}"
     f"{ASYNC_ACCEPTANCE_NOTE}\n"
     "若同类修复连续两次无效，先重查前提与根因再继续。\n"
     "<closeout>\n"
@@ -65,6 +76,7 @@ _KEY_ALIASES: dict[str, str] = {
     "status": "status",
     "状态": "status",
     **dict.fromkeys(("blocker_kind", "blocker_type", "block_kind", "阻塞类型", "阻塞分类"), "blocker_kind"),
+    "activation": "activation",
     "answer": "answer",
     "takeaways": "answer",
     "key_findings": "answer",
@@ -661,6 +673,30 @@ def has_material_gap(data: dict[str, Any]) -> bool:
     return bool(_MATERIAL_GAP_RE.search(_wrapup_notes(data)))
 
 
+def normalize_restart_activation(
+    data: dict[str, str], *, suggested: bool, blocked: bool, sandbox: str | None,
+) -> None:
+    """Resolve only an explicitly declared, host-observed activation-only handoff."""
+    if data.pop("activation", None) != restart_suggestion.STATUS or not suggested or blocked:
+        return
+    status = data.get("status")
+    kind = data.get("blocker_kind")
+    if (data.get("risk") or data.get("next") or has_material_gap(data)
+            or verification_failed(data, sandbox=sandbox)):
+        return
+    if status == "partial" and kind in (None, "none", "human_gate"):
+        if not verification_passed(data, sandbox=sandbox):
+            return
+        data.update(status="done", blocker_kind="none")
+    elif status != "done" or kind not in (None, "none"):
+        return
+    data["activation"] = restart_suggestion.STATUS
+
+
+def has_restart_activation(data: dict[str, str]) -> bool:
+    return data.get("status") == "done" and data.get("activation") == restart_suggestion.STATUS
+
+
 def has_async_wrapup(data: dict[str, Any], *, sandbox: str | None = None) -> bool:
     return (
         data.get("status") == "partial"
@@ -871,6 +907,9 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
             if val and val != "[已隐藏]":
                 merged[key] = val
                 break
+    # Only the latest receipt can say activation is the sole remaining item.
+    if activation := valid[-1].get("activation"):
+        merged["activation"] = activation
 
     for item in reversed(current_turns):
         if declared := normalize_blocker_kind(item.get("blocker_kind")):
@@ -887,7 +926,10 @@ def format_closeout_block(data: dict[str, str]) -> str:
     if not data:
         return ""
     lines = ["<closeout>"]
-    ordered_keys = ("status", "blocker_kind", "answer", "did", "artifacts", "images", "verified", "pitfalls", "risk", "next")
+    ordered_keys = (
+        "status", "blocker_kind", "activation", "answer", "did", "artifacts",
+        "images", "verified", "pitfalls", "risk", "next",
+    )
     for key in ordered_keys:
         val = (data.get(key) or "").strip()
         if val:
