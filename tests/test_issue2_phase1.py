@@ -229,7 +229,7 @@ def test_followup_auth_uses_current_attempt_report_path_across_consumers(source)
 def test_late_dependency_enqueue_rejects_blocked_delivery(source, monkeypatch):
     upstream = add_task(source)
     subtasks.finish(upstream, 1, "done", blocked_result())
-    monkeypatch.setattr(subtasks, "resolve_route", lambda *args: ("codex", "default", None))
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *args, task_mode=None: ("codex", "default", None))
     monkeypatch.setattr(subtasks.codex_catalog, "resolve_effort", lambda *args, **kwargs: "")
     with pytest.raises(HTTPException) as exc:
         subtasks.enqueue_for_message(

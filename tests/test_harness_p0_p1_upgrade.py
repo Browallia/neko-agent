@@ -635,6 +635,7 @@ def test_p0_2_semantic_default_effort_mapping_and_toml_override(isolated_env, mo
             "default": ("low", "medium", "high", "xhigh"),
             "lite-model": ("low", "medium"),
             "no-medium-model": ("low", "high"),
+            "no-high-model": ("medium", "xhigh"),
             "no-effort-model": (),
         },
     )
@@ -645,9 +646,11 @@ def test_p0_2_semantic_default_effort_mapping_and_toml_override(isolated_env, mo
     assert codex_catalog.resolve_effort("codex", "default", "high", task_kind="code", task_mode="execute") == "high"
     assert codex_catalog.resolve_effort("codex", "default", task_kind="complex", task_mode="execute") == "xhigh"
     assert codex_catalog.resolve_effort("codex", "default", task_mode="design") == "xhigh"
-    for mode in ("review", "research"):
-        assert codex_catalog.resolve_effort("codex", "default", task_kind="complex", task_mode=mode) == "medium"
-        assert codex_catalog.resolve_effort("codex", "no-medium-model", task_mode=mode) == "high"
+    for model, expected in (("default", "high"), ("no-medium-model", "high"),
+                            ("no-high-model", "xhigh"), ("lite-model", "medium")):
+        assert codex_catalog.resolve_effort("codex", model, task_kind="complex", task_mode="review") == expected
+    assert codex_catalog.resolve_effort("codex", "default", task_kind="complex", task_mode="research") == "medium"
+    assert codex_catalog.resolve_effort("codex", "no-medium-model", task_mode="research") == "high"
     for kind in (None, "code"):
         assert codex_catalog.resolve_effort("codex", "no-medium-model", task_kind=kind, task_mode="execute") == "low"
     # Graceful degradation when model only supports up to medium
@@ -658,10 +661,11 @@ def test_p0_2_semantic_default_effort_mapping_and_toml_override(isolated_env, mo
 
     # User override via config.toml [subtasks.default_effort]
     (isolated_env / "config.toml").write_text(
-        '[subtasks.default_effort]\nsimple = "medium"\ndesign = "ultra"\n',
+        '[subtasks.default_effort]\nsimple = "medium"\ndesign = "ultra"\nreview = "medium"\n',
         encoding="utf-8",
     )
     assert codex_catalog.resolve_effort("codex", "default", task_kind="simple", task_mode="execute") == "medium"
+    assert codex_catalog.resolve_effort("codex", "default", task_mode="review") == "medium"
     # ultra gracefully aligns to xhigh on default model
     assert codex_catalog.resolve_effort("codex", "default", task_mode="design") == "xhigh"
 

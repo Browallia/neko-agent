@@ -47,7 +47,7 @@ def test_resolve_route_defaults_analysis_to_complex(analysis_routes, mode, kind)
     [
         ("execute", "", "code-model"),
         ("execute", None, "code-model"),
-        ("review", "code", "code-model"),
+        ("design", "code", "code-model"),
         ("research", "simple", "simple-model"),
     ],
 )
@@ -81,7 +81,7 @@ def test_resolve_route_preserves_explicit_provider(analysis_routes):
         ("research", "", "complex", ("agy", "analysis-model")),
         ("research", None, "complex", ("agy", "analysis-model")),
         ("execute", "", "", ("ollama", "code-model")),
-        ("review", "code", "code", ("ollama", "code-model")),
+        ("review", "code", "code", ("agy", "analysis-model")),
     ],
 )
 def test_enqueue_for_message_defaults_only_unspecified_analysis_kind(
@@ -118,3 +118,15 @@ def test_create_defaults_analysis_to_complex(analysis_routes, mode, kind):
 def test_execute_dispatch_still_rejects_explicit_empty_kind():
     with pytest.raises(ValidationError, match="task_kind"):
         subtasks.Dispatch(prompt=CODE_HEAVY_PROMPT, task_mode="execute", task_kind="")
+
+
+@pytest.mark.parametrize(("rules", "expected"), [
+    ("代码评审：ollama code-model\n复杂分析：agy analysis-model", ("ollama", "code-model")),
+    ("复杂分析：agy analysis-model", ("agy", "analysis-model")),
+    ("写代码：ollama code-model", ("ollama", "simple-model")),
+    ("", ("ollama", "simple-model")),
+])
+def test_review_preference_precedence(analysis_routes, monkeypatch, rules, expected):
+    monkeypatch.setattr(preferences, "read", lambda: rules)
+    assert subtasks.resolve("auto", prompt=CODE_HEAVY_PROMPT, kind="code", task_mode="review") == expected
+    assert subtasks.resolve("auto", task_mode="review") == expected

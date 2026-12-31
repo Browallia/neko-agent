@@ -54,7 +54,8 @@ async function open(t, { width, height, colorScheme, existingWatch = false, brie
     budget_preset: "balanced", budget_daily_tokens: "120000000", budget_daily_runs: "900", budget_dreaming_tokens: "4500000", budget_dreaming_calls: "90",
     delivery_daily_preset: "balanced", delivery_daily_limit: "30", delivery_dedup_hours: "24", delivery_urgent_reserve: "9",
     delivery_suppress_when_web_active: "true" };
-  const calls = { create: [], patch: [], delete: [], run: 0, history: 0, settings: [], messages: [] };
+  const calls = { create: [], patch: [], delete: [], run: 0, history: 0, settings: [], messages: [], review: [] };
+  let eventReview = { revision: "initial", repos: [] };
   const liveMessages = new Map();
   function resolveBriefing() {
     const updated = structuredClone(messages[0]);
@@ -116,6 +117,14 @@ async function open(t, { width, height, colorScheme, existingWatch = false, brie
     if (pathname === "/api/schedules/7/runs") {
       calls.history++;
       return route.fulfill({ json: job.last_run ? [{ id: 12, started_at: now, status: "done", outcome: job.result, summary: "" }] : [] });
+    }
+    if (pathname === "/api/settings/event-review") {
+      if (method === "PUT") {
+        const body = request.postDataJSON();
+        calls.review.push(body);
+        eventReview = { revision: "saved", repos: body.repos };
+      }
+      return route.fulfill({ json: eventReview });
     }
     if (pathname === "/api/settings" && method === "PUT") {
       const data = request.postDataJSON();
@@ -184,6 +193,35 @@ async function checkFit(page, dialog, locator) {
 async function shot(page, name) {
   if (process.env.NEKO_WATCH_SHOTS) await page.screenshot({ path: `${process.env.NEKO_WATCH_SHOTS}/${name}.png` });
 }
+
+test("host can edit external event review settings on desktop and mobile in both themes", async t => {
+  for (const width of [1440, 390]) for (const colorScheme of ["light", "dark"]) {
+    const { page, calls } = await open(t, { width, height: width === 390 ? 844 : 900, colorScheme });
+    const dialog = await openPanel(page, "模型与额度");
+    const section = dialog.locator("#settings-event-review");
+    await section.locator("summary").press("Enter");
+    await section.getByRole("button", { name: "添加仓库" }).click();
+    assert.equal(await section.getByLabel("启用两段式评审").isChecked(), false);
+    assert.equal(await section.getByLabel("复审回执").inputValue(), "silent");
+    await section.getByRole("textbox", { name: "评审仓库", exact: true }).fill("github:github.com:org/repo");
+    await section.getByLabel("启用两段式评审").check();
+    await section.getByLabel("复审回执").selectOption("summary");
+    await section.getByLabel("非私密 Wiki 白名单（逗号或换行分隔）").fill("eng/standards,eng/red-lines");
+    await section.getByRole("button", { name: "保存评审设置" }).click();
+    await section.getByRole("status").filter({ hasText: "评审设置已保存。" }).waitFor();
+    assert.deepEqual(calls.review, [{ revision: "initial", repos: [{
+      repo: "github:github.com:org/repo", two_stage_review: true, delivery: "summary", path: "",
+      wiki_pages: ["eng/standards", "eng/red-lines"],
+    }] }]);
+    await checkFit(page, dialog, section);
+    await section.evaluate(el => el.scrollIntoView({ block: "start" }));
+    await shot(page, `event-review-${width}-${colorScheme}`);
+    await section.getByRole("button", { name: "移除仓库" }).click();
+    await section.getByRole("button", { name: "保存评审设置" }).click();
+    await section.getByRole("status").filter({ hasText: "评审设置已保存。" }).waitFor();
+    assert.deepEqual(calls.review[1], { revision: "saved", repos: [] });
+  }
+});
 
 test("models and limits fits search, budget and delivery controls across drawer widths", async t => {
   for (const { width, height, colorScheme } of [

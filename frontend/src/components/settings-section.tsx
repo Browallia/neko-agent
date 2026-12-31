@@ -8,10 +8,10 @@ export function enabledText(enabled: boolean) {
 }
 
 // Leave the form mounted: closing a section must not discard a draft or reset a save.
-export function SettingsSection({ id, label, value, children }: {
-  id: string; label: string; value: string; children: ReactNode;
+export function SettingsSection({ id, label, value, children, onOpen }: {
+  id: string; label: string; value: string; children: ReactNode; onOpen?: () => void;
 }) {
-  return <details className="settings-section" id={`settings-${id}`}>
+  return <details className="settings-section" id={`settings-${id}`} onToggle={event => { if (event.currentTarget.open) onOpen?.(); }}>
     <summary>
       <b>{label}</b>
       <span title={value}>{value}</span>

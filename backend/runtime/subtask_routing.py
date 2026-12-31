@@ -26,9 +26,12 @@ def normalize_task_kind(raw: str | None, *, task_mode: str | None = None) -> str
     return kind if kind in TASK_KINDS else ""
 
 
-def dispatch_preference(prompt, kind=None):
+def dispatch_preference(prompt, kind=None, *, task_mode=None):
     """Resolve only an already requested subtask, never a main chat message."""
     rules = preferences.parse(preferences.read())
+    if normalize_task_mode(task_mode) == "review":
+        return rules.get("review") or rules.get("complex")
+    kind = default_task_kind(kind, task_mode)
     if kind in TASK_KINDS:
         return rules.get(kind)
     if re.search(

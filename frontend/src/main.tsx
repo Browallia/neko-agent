@@ -193,6 +193,7 @@ import {
 import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
 import { BudgetSettings, type BudgetPreferences } from "./components/budget-settings";
+import { EventReviewSettings } from "./components/event-review-settings";
 import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
 import { OpenTask } from "./components/task-lineage";
 import { SubtaskBoard } from "./components/subtask-board";
@@ -4530,6 +4531,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 busy={changing || composerPermissions?.busy === true}
                 save={(patch) => mutate("settings", patch, "PUT")}
               />}
+              {stats.settings && <EventReviewSettings api={api} />}
               <SettingsSection id="privacy" label={tr("对话内容与隐私")}
                 value={stats.settings?.include_profile_in_cloud === "true" ? tr("云端资料已开启") : tr("云端资料已关闭")}>
                 <div className="card">

@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.agent import compaction, preferences
+from backend.api import event_review_settings
 from backend.core import (
     config,
     delivery_gate,
@@ -19,6 +20,7 @@ from backend.runtime import adapters, budget_guard, codex_catalog, subtasks
 from backend.runtime.provider_registry import registry as runtime_registry
 
 router = APIRouter()
+router.include_router(event_review_settings.router)
 
 
 def _provider_models(settings):

@@ -451,7 +451,8 @@ def is_untrusted_route(route):
     return _untrusted_adapter(route) is not None
 
 
-def external_data(tag, data):
-    """Escape delimiters so evidence cannot close its own untrusted block."""
+def external_data(tag, data, *, trusted=False):
+    """Escape delimiters; only host-assembled baselines may opt into a trusted label."""
+    attribute = "trusted" if trusted else "untrusted"
     encoded = json.dumps(data, ensure_ascii=False).replace('<', '\\u003c').replace('>', '\\u003e')
-    return f'<{tag} untrusted="true">\n{encoded}\n</{tag}>'
+    return f'<{tag} {attribute}="true">\n{encoded}\n</{tag}>'

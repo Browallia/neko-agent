@@ -27,6 +27,7 @@ from pydantic import (
 
 from backend.agent import decisions, reply_sanitizer
 from backend.core import config, delivery_gate, events, i18n, media, storage, telemetry
+from backend.core import event_review_pipeline as private_review
 from backend.core.reply_limits import LONG_REPLY_REPORT_CHARS
 from backend.core.storage import (
     TURN_SQL,
@@ -336,8 +337,8 @@ def resolve_route(
     task_mode: str | None = None, allow_quota_fallback=True,
 ):
     available = routes()
-    if provider == "auto" and prompt:
-        rule = dispatch_preference(prompt, default_task_kind(kind, task_mode))
+    if provider == "auto" and (prompt or normalize_task_mode(task_mode) == "review"):
+        rule = dispatch_preference(prompt, kind, task_mode=task_mode)
         if rule:
             provider, selected = rule
             model = model or selected or None
@@ -493,7 +494,8 @@ def enqueue_for_message(
     norm_mode = normalize_task_mode(task_mode)
     norm_kind = normalize_task_kind(task_kind, task_mode=norm_mode)
     provider, model, fallback = resolve_route(
-        target_provider, target_model, "" if project else prompt, norm_kind or None, target_effort
+        target_provider, target_model, "" if project else prompt, norm_kind or None, target_effort,
+        task_mode=None if project else norm_mode,
     )
     resolved_effort = codex_catalog.resolve_effort(
         provider,
@@ -550,7 +552,7 @@ def enqueue_for_message(
                 return existing
         else:
             message_id = storage.reply_anchor(db, message_id)
-        event_pipeline = None
+        event_pipeline = two_stage = None
         reference = None
         event_source = event_analysis.origin(db, message_id) if not project else None
         if not project and (event_source or db.execute(
@@ -569,10 +571,11 @@ def enqueue_for_message(
                 db, event_source, reference,
             ):
                 return None  # Deterministic triage treats duplicate reviews as silent.
+            two_stage = private_review.is_two_stage_configured(reference)
             event_pipeline = f"chain:{message_id}"
             count = db.execute("SELECT count(*) FROM subtasks WHERE message_id=?", (message_id,)).fetchone()[0]
             tier = budget_guard.classify_billing_tier(provider, model)
-            if count >= 3 or budget_guard.check(db, tier, pipeline=event_pipeline):
+            if count >= 3 or (not two_stage and budget_guard.check(db, tier, pipeline=event_pipeline)):
                 raise HTTPException(429, i18n.ui_text(db, "chat.event_limit"))
         elif not project and (existing := main_dispatch(_dispatch_key, db)):
             return existing
@@ -606,7 +609,8 @@ def enqueue_for_message(
                 initial_progress,
                 _owner,
                 _dispatch_key,
-                json.dumps(subtask_provenance.seed(db, _owner, norm_mode, message_id)),
+                json.dumps({**subtask_provenance.seed(db, _owner, norm_mode, message_id),
+                            **({"two_stage": {"publish_policy": "local_only"}} if two_stage else {})}),
             ),
         ).fetchone()
         if project:
@@ -615,6 +619,9 @@ def enqueue_for_message(
                 (_owner, _dispatch_key, _dispatch_fingerprint,
                  json.dumps({"instruction": _instruction}, ensure_ascii=False) if _instruction else ""),
             )
+        if two_stage:
+            db.execute("UPDATE messages SET reply='',context_kind='silent_event' WHERE id=?", (message_id,))
+            storage.sync_message_fts(db, message_id)
         if reference:
             db.execute("INSERT INTO event_context_selections VALUES(?,?)", (row["id"], reference))
         dag.bind_task(db, row, workspace, dep_ids, shared_key=shared_key)
@@ -672,7 +679,8 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
     workspace = subtask_workspaces.request(body.workdir, body.base_ref, norm_mode, norm_kind)
     shared_key = subtask_workspaces.shared_write_key(body.workdir, norm_mode, workspace)
     provider, model, fallback = resolve_route(
-        body.target_provider, body.target_model, body.prompt, norm_kind or None, effort=body.target_effort
+        body.target_provider, body.target_model, body.prompt, norm_kind or None,
+        effort=body.target_effort, task_mode=norm_mode,
     )
     resolved_effort = codex_catalog.resolve_effort(
         provider,
@@ -1225,6 +1233,8 @@ def send_message(
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         if not row or (source == "main_chat" and row["owner"] != "main"):
             raise HTTPException(404, "子任务不存在")
+        if private_review.is_private(row):
+            raise HTTPException(409, "私密评审不接受追加指令，请手动重试。")
         if row['local_analysis']:
             raise HTTPException(409, '本机触发分析不接受追加指令')
         if row["status"] == "paused_budget":
@@ -1985,7 +1995,8 @@ def notify_terminal_plugin_hooks(
     handled_by_continuation=False, delivery_deferred=False,
     is_cascade_abort=False, root_subtask_id=None,
 ):
-    if row["owner"] != "main" or row["local_analysis"] or not events.has_domain_listeners():
+    if (row["owner"] != "main" or row["local_analysis"] or private_review.is_private(row)
+            or not events.has_domain_listeners()):
         return
     status = row["status"]
     event_type = "subtask.completed" if status == "done" else "subtask.failed"
@@ -2237,6 +2248,9 @@ def _settle_upstream_delivery(db, downstream, *, delivered, mid=None):
 
 
 def _settle_unstarted(db, row, *, reply=None, write_callback=False):
+    if private_review.is_private(row):
+        event(db, row)
+        return row
     if row["owner"] != "main" or row["local_analysis"]:
         event(db, row)
         owned_tasks.on_result(db, row)
@@ -2505,7 +2519,7 @@ def _queue_retry(
         context["previous_models"] = list(dict.fromkeys([
             *context.get("previous_models", ()), row["target_model"],
         ]))
-    handoff = changed and not fresh
+    handoff = changed and not fresh and not private_review.is_private(row)
     if handoff and not (row["owner"] == "main" and (row["dispatch_key"] or "").startswith("event:")):
         context["handoff_prompt"] = previous_handoff or _handoff_prompt(
             db, row, row["error"], row["result"], live_output
@@ -2523,7 +2537,7 @@ def _queue_retry(
     previous_meta = _json_object(row["runner_meta"])
     retained_meta = {
         key: previous_meta[key]
-        for key in ("reports", "callback_deliveries")
+        for key in ("reports", "callback_deliveries", "two_stage")
         if key in previous_meta and (key != "reports" or handoff)
     }
     retained_meta.update(subtask_provenance.retained(row))
@@ -2576,7 +2590,7 @@ def _queue_retry(
             (row["id"], next_attempt, stamp, stamp, label, label, summary[:240]),
         )
     db.notify("briefing")
-    if updated["owner"] != "main" or updated["delivery_mode"] == "callback":
+    if updated["owner"] != "main" or updated["delivery_mode"] == "callback" or private_review.is_private(updated):
         event(db, updated)
     else:
         publish(db, updated, label or i18n.ui_text(db, "subtask.retry"), context_kind="subtask_receipt")
@@ -2728,6 +2742,7 @@ def finish(
             merged_meta.update({k: v for k, v in meta.items() if k not in {
                 "resumed_from_subtask_id", "taint_checked", "taint_sources", "restart_suggested_attempt",
             }})
+        two_stage = merged_meta.get("two_stage")
         if parsed_closeout:
             parsed_closeout.pop("images", None)
             if "activation" in parsed_closeout:
@@ -2746,7 +2761,7 @@ def finish(
 
         new_report_path = None
         new_report_chars = None
-        if status == "done" and result and _long_report(result):
+        if status == "done" and result and (two_stage or _long_report(result)):
             try:
                 new_report_path = _save_report(tid, attempt, result)
                 new_report_chars = len(result)
@@ -2841,7 +2856,7 @@ def finish(
             trace.add_usage(meta)
             trace.save(db, row["target_provider"], row["target_model"],
                        "ok" if status == "done" else "failed", subtask_id=tid)
-        if status == "failed" and auto_fallback and row["status"] == "running":
+        if status == "failed" and auto_fallback and not two_stage and row["status"] == "running":
             route = _fallback_route(db, updated, error, result)
             if route:
                 event(db, updated)
@@ -2851,7 +2866,7 @@ def finish(
                 if hit:
                     budget_guard.pause_task(db, queued, hit)
                 return
-        if status == "failed" and live_output:
+        if status == "failed" and live_output and not two_stage:
             retry_context["failed_handoff"] = _handoff_prompt(db, updated, error, result, live_output)
             db.execute(
                 "UPDATE subtasks SET retry_context=? WHERE id=?",
@@ -2913,6 +2928,13 @@ def finish(
         )
         drawer_only = all_drawer and not needs_initial_main_delivery
 
+        if two_stage:
+            if status == "done" and (meta or {}).get("two_stage", {}).get("stage2_complete") and two_stage.get("delivery") == "summary":
+                _write_callback(db, updated, merged_meta, "done", "私密 PR 复审已完成。完整报告仅在本地任务抽屉查看。",
+                                new_report_path, new_report_chars, review=False)
+            else:
+                event(db, updated)
+            return
         # A successful attempt with a queued follow-up is still in progress.
         has_pending = db.execute(
             "SELECT 1 FROM subtask_messages WHERE subtask_id=? AND role='user' AND status='pending' LIMIT 1",
@@ -3012,7 +3034,8 @@ def _classify_terminal(tid):
     try:
         with database() as db:
             task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
-            if not task or task["owner"] != "main" or task["local_analysis"] or task["status"] not in continuations.TERMINAL:
+            if (not task or task["owner"] != "main" or task["local_analysis"] or private_review.is_private(task)
+                    or task["status"] not in continuations.TERMINAL):
                 return
             mid = task["anchor_message_id"] or task["message_id"]
             if semantic_router.has_active_subtasks(db, mid):
@@ -3122,9 +3145,10 @@ def _retry(
         event_review = not owned and current["task_mode"] == "review" and (
             current["dispatch_key"] or ""
         ).startswith("event:")
+        private_done = current["status"] == "done" and private_review.is_private(current)
         incomplete = current["status"] == "done" and (owned or event_review) and delivery_status(current) != "done"
         if not (current["status"] in ("cancelled", "failed")
-                or (owned and current["status"] == "paused_budget") or incomplete):
+                or (owned and current["status"] == "paused_budget") or incomplete or private_done):
             raise HTTPException(409, "当前状态不允许此操作")
         subtask_dependencies.validate(
             db, _parse_depends_on(current["depends_on_json"]), current["owner"], current["on_dep_fail"],
@@ -3472,7 +3496,7 @@ def _claim(exclude_ids, settled):
                 pipeline = budget_guard.pipeline_for_task(db, candidate)
                 tier = budget_guard.classify_billing_tier(candidate["target_provider"], candidate["target_model"])
                 hit = budget_guard.check(db, tier, pipeline=pipeline)
-                if hit:
+                if hit and not private_review.is_private(candidate):
                     budget_guard.pause_task(db, candidate, hit)
                     continue
                 if candidate["native_session_id"] and db.execute(
@@ -3508,7 +3532,7 @@ def _claim(exclude_ids, settled):
                     budget_guard.record(db, "subtask", row["target_provider"], tier, pipeline=pipeline,
                                         execution=f"subtask:{row['id']}:{row['attempt']}", runs=1)
                     event(db, row)
-                    return dict(row)
+                    return dict(row, **({"_two_stage_budget_hit": True} if hit else {}))
 
 
 def recover():
@@ -3540,6 +3564,9 @@ def recover():
             ).fetchone()
             if row["owner"] != "main":
                 _settle_unstarted(db, row)
+                continue
+            if private_review.is_private(row):
+                event(db, row)
                 continue
             claims = continuations.on_terminal(db, row["id"])
             meta = _json_object(row["runner_meta"])
@@ -3579,6 +3606,8 @@ def recover():
                               WHERE subtask_id=? AND status='processing'""", (now(), row["id"]))
                 row = _settle_unstarted(db, row, reply=row["error"])
                 meta = _json_object(row["runner_meta"])
+                if private_review.is_private(row):
+                    continue
                 deferred = has_live_deferred_delivery(db, row)
                 if row["owner"] == "main" and row["delivery_mode"] == "callback" and not deferred:
                     _, row = _write_callback(db, row, meta, "failed", row["error"])
@@ -3593,7 +3622,7 @@ def recover():
                        WHERE subtask_id=? AND role='user' AND status='processing'""",
                     (row["id"],),
                 )
-            if row["owner"] != "main" or row["local_analysis"] or row["delivery_mode"] == "callback":
+            if row["owner"] != "main" or row["local_analysis"] or row["delivery_mode"] == "callback" or private_review.is_private(row):
                 event(db, row)
             else:
                 publish(db, row, i18n.ui_text(db, "subtask.requeued"), context_kind="subtask_receipt")
@@ -4045,7 +4074,7 @@ async def execute(task: dict):
             task["target_provider"],
             task["target_model"],
             effort=task.get("target_effort", ""),
-            allow_quota_fallback=task.get("retry_context") is None,
+            allow_quota_fallback=task.get("retry_context") is None and not private_review.is_private(task),
         )
         reroute_effort = ""
         if route[2]:
@@ -4064,7 +4093,7 @@ async def execute(task: dict):
             updated = reroute(db, task, route, reroute_effort)
             if updated is None:
                 return
-            task = dict(updated)
+            task = dict(updated, _two_stage_budget_hit=task.get("_two_stage_budget_hit", False))
             subtask_provenance.begin(db, task)
             task["_track_provenance"] = True
             if task.get("resume_from_subtask_id"):

@@ -1495,7 +1495,7 @@ def test_pipeline_role_relay_with_shared_checkout(source, tmp_path, monkeypatch)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "commit", "-qm", "base", "--allow-empty"], cwd=repo, check=True)
-    monkeypatch.setattr(subtasks, "resolve_route", lambda provider, model, *_: (provider, model, None))
+    monkeypatch.setattr(subtasks, "resolve_route", lambda provider, model, *_, task_mode=None: (provider, model, None))
     monkeypatch.setattr(subtasks.codex_catalog, "resolve_effort", lambda *_a, **_kw: "")
     ids = []
     for mode, model in [("execute", "a"), ("review", "b")] * 2:
@@ -1613,7 +1613,7 @@ def test_relay_through_continuation_wake(source, monkeypatch):
     finish(parent, result="first delivery")
     pid, turn = continuations.next_turn()
     assert turn["continuation_meta"]["root_plan_id"] == pid
-    monkeypatch.setattr(subtasks, "resolve_route", lambda *_: ("codex", "test", None))
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *_, task_mode=None: ("codex", "test", None))
     monkeypatch.setattr(subtasks.codex_catalog, "resolve_effort", lambda *_a, **_kw: "")
     subtasks.enqueue_for_message(turn["id"], "work", "continue")
     node = subtasks.claim()

@@ -352,7 +352,7 @@ _SEMANTIC_DEFAULT_EFFORT: dict[str, tuple[str, ...]] = {
     "simple": ("low", "medium"),
     "execute": ("medium", "low"),
     "code": ("medium", "low"),
-    "review": ("medium", "high"),
+    "review": ("high", "xhigh", "medium"),
     "research": ("medium", "high"),
     "design": ("xhigh", "high", "medium"),
     "complex": ("xhigh", "high", "medium"),
