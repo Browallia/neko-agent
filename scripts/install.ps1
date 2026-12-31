@@ -19,7 +19,7 @@ $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8 = '1'
 
 function Find-InstallPython {
-    foreach ($name in 'py.exe', 'python.exe') {
+    foreach ($name in 'python.exe', 'py.exe') {
         $launcherArgs = @()
         if ($name -eq 'py.exe') { $launcherArgs += '-3' }
         foreach ($candidate in (Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue)) {

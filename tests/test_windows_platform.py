@@ -1497,7 +1497,12 @@ def test_powershell_offline_install_lock_and_interrupted_swap_recovery(tmp_path,
     assert not ns["_venv_runs"](venv)
     _powershell(*install)
     repaired = (slot / ".venv").resolve()
-    assert repaired != venv and ns["_venv_runs"](repaired)
+    assert repaired != venv
+    subprocess.run(
+        [repaired / "Scripts" / "python.exe", "-I", "-c", "import sys; assert sys.prefix != sys.base_prefix and sys.version_info >= (3, 11)"],
+        check=True,
+        timeout=10,
+    )
     assert ready.exists()  # No in-place deletion of a published environment.
 
 
