@@ -199,6 +199,19 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 
 ## 1.7.0 独立会话与事件回执
 
+### 本机工具与完全访问
+
+“允许独立会话使用本机工具”默认关闭。开启后适用于该插件的所有独立会话，每次调用仍受宿主工具策略限制。只对信任的同源工作台开启此项。`trusted_esm` 与宿主共享浏览器环境，交互校验不能隔离恶意同源代码。
+
+| 插件设置 | 浅色 | 深色 |
+| --- | --- | --- |
+| 桌面 1280 px | [查看设置](images/owner-tools-1280-light.png) | [查看设置](images/owner-tools-1280-dark.png) |
+| 手机 390 px | [查看设置](images/owner-tools-390-light.png) | [查看设置](images/owner-tools-390-dark.png) |
+
+插件写入操作另受审批策略约束。开启完全访问后，只有用户直发、命中显式 `full_access_plugin` 工具规则的 L1 本地写入可按该规则免确认。联网、外部写入和支持自动跟进的工具不适用此规则。“记住本次操作”不能生成此类规则。
+
+### 输入、会话与回执
+
 - 需要将已排队的多条用户消息合成一次答复时，先检查 `ctx.runtime.supports_input_batch`。向 `run_turn` 传入按登记顺序排列的 `input_batch`，每项为 `[request_id, text]`，本轮编号和正文使用最后一条。只合并同一会话未领取的用户输入。重复、乱序或任一条无法核验时整批拒绝，不消费其中任何一条。消息队列和答复提交由插件管理。
 - `ctx.runtime.supports_owner_resume(provider)` 报告原生会话续接能力。指定 `native_session_id` 和 `require_session` 后，若宿主明确报告 `meta.session_unavailable`，本次输入尚未提交到这条原生会话。清除旧绑定，等待用户新指示，避免自动重放。其他失败不能推断输入未执行。
 - 宿主的插件偏好默认关闭本机工具。启用后，受信工作台可通过 `PluginRequest.userInput` 传递原生发送事件与输入框。宿主验证同源请求、目标会话与正文，批量发送时逐条核验。普通 HTTP、主聊转达、外部事件和回执没有本机工具授权。工具使用原有目录、MCP 和审批规则，关闭后阻止后续调用。
