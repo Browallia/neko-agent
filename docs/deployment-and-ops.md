@@ -349,6 +349,8 @@ baseline_files = ["AGENTS.md", "CONTRIBUTING.md", ".neko/review-checklist.md"]
 
 ### 可选：两段式私密自动评审
 
+也可在宿主网页「模型与额度 → 外部事件评审（安全与隐私）」添加或编辑目标仓。配对设备无权读取或保存此区块；已有的 Stage 1 路由和同仓高级选项仍由 `config.toml` 管理。删除仓库会移除该仓的绑定。
+
 默认关闭。仅对显式设置布尔值 `two_stage_review = true` 的目标仓生效；请先在设置中固定 `trusted_event_source`（插件 ID 与包指纹）。支持 GitHub / GitLab 的公开或私有仓，要求事件与预取结果具有同一完整 head SHA。
 
 ```toml

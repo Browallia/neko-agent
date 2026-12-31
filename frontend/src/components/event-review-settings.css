@@ -1,0 +1,16 @@
+.event-review-repo {
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.event-review-repo textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  border: var(--hairline);
+  border-radius: var(--radius-sm);
+  resize: vertical;
+}
