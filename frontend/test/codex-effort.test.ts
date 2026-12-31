@@ -322,6 +322,7 @@ test("theme inversion follows the SVG, not the executor hosting the model", (t) 
   for (const [provider, model, mono] of [
     ["codex", "default", true], ["codex", "gemini-pro", false],
     ["agy", "default", false], ["agy", "gpt-5", true],
+    ["copilot", "default", false], ["copilot", "gpt-5", true],
   ] as const) {
     render(createElement(BrandImage, { provider, model }));
     assert.equal(container.querySelector("img")?.hasAttribute("data-mono-brand"), mono);
