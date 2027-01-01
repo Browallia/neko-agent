@@ -136,9 +136,19 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
 
     from backend.core import config
     from backend.plugins.sdk import CodexProfileSpec, ModelDescriptor
+    from backend.runtime import app_mcp
     from backend.runtime.adapters.registry import _ADAPTERS
     from backend.runtime.codex_profiles import HostCodexProfileFactory
 
+    # Reproduce an MCP provider slower than CLI startup. No external endpoint.
+    original = app_mcp.app_mcp_server
+
+    def delayed(*args, **kwargs):
+        server = original(*args, **kwargs)
+        server["args"] = ["-c", "import time,runpy;time.sleep(1.8);runpy.run_module('backend.runtime.app_mcp',run_name='__main__')"]
+        return server
+
+    monkeypatch.setattr(app_mcp, "app_mcp_server", delayed)
     monkeypatch.setenv("HOME", str(memory_trust_home))
     monkeypatch.setattr(config, "CODEX_BIN", os.environ["NEKO_TEST_CODEX_BIN"])
     requests = []
@@ -164,9 +174,8 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
         for prompt, preference in zip(("first-project-input", "next-project-input", "clear-project-input"), preferences, strict=True):
             monkeypatch.setattr(storage, "read_behavior", lambda value=preference: value)
             rid = str(uuid4())
-            if not sessions:
-                with session_input.incoming(port._owners.generation.package, {"request_id": rid, "text": prompt}, ["p"]):
-                    assert port.bind_session_input("p", rid, prompt)
+            with session_input.incoming(port._owners.generation.package, {"request_id": rid, "text": prompt}, ["p"]):
+                assert port.bind_session_input("p", rid, prompt)
             result = await port.run_turn(
                 dict(task, request_id=rid, prompt=prompt, input_text=prompt), [], progress, asyncio.Event(),
                 on_session=session,
@@ -174,11 +183,15 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
             assert result.error and not result.text
             assert sessions and result.meta.get("thread_id") == sessions[0], result.error
             task.update(native_session_id=sessions[0], require_session=True)
+        rid = str(uuid4())
+        with session_input.incoming(port._owners.generation.package, {"text": "do-not-send"}, ["p"]):
+            assert port.bind_session_input("p", rid, "do-not-send")
         missing = await port.run_turn(
-            dict(task, native_session_id=str(uuid4()), request_id=str(uuid4()), prompt="do-not-send"),
+            dict(task, native_session_id=str(uuid4()), request_id=rid, prompt="do-not-send", input_text="do-not-send"),
             [], progress, asyncio.Event(), on_session=session,
         )
         assert missing.error and not missing.meta.get("thread_id")
+        assert missing.meta.get("session_unavailable"), missing.error
         assert len(sessions) == 3 and len(set(sessions)) == 1
         assert len(requests) == 3
         assert "first-project-input" in json.dumps(requests[0]["input"])
@@ -194,7 +207,7 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
             tools = json.dumps(request["tools"])
             assert "neko_app" in tools
             assert {name for name in TASK_TOOLS if name in tools} == (
-                set(TASK_TOOLS) if i == 0 else {"get_subtask_result"}
+                set(TASK_TOOLS)
             )
             assert "invoke_app_tool" not in tools
 
@@ -340,6 +353,7 @@ def user_turn(access, owner, request, cancel, workdir):
         assert RuntimeExecutionPort(_owners=access).bind_session_input(turn.subject, rid, text)
     turn.instruction = session_input.claim(owner, rid, text).instruction
     assert turn.instruction == text
+    turn.direct_input = True
     return turn
 
 
@@ -435,6 +449,36 @@ def test_lead_subscription_turn_discounts_cached_input(memory_trust_home, provid
     assert tuple(row) == (provider, "cli_subscription", reported, 145, 950)
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_budget_competition_preserves_unstarted_input(memory_trust_home, monkeypatch, batch):
+    monkeypatch.delenv("NEKO_BUDGET_GUARD_DISABLED", raising=False)
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        port = RuntimeExecutionPort(_owners=access)
+        messages = [(str(uuid4()), text) for text in (["先检查", "只读"] if batch else ["只读"])]
+        for rid, text in messages:
+            with session_input.incoming(access.generation.package, {"text": text}, ["p"]):
+                assert port.bind_session_input("p", rid, text)
+        task = dict(owner_id="p", request_id=rid, input_text=text, target_provider="codex", prompt="检查")
+        if batch:
+            task["input_batch"] = messages
+        start = LeadTurn.start_budget
+
+        def competing_run(turn, *args):
+            with storage.database() as db:
+                budget_guard.record(db, "subtask", "codex", "cli_subscription", runs=10000)
+            return start(turn, *args)
+
+        monkeypatch.setattr(LeadTurn, "start_budget", competing_run)
+        result = await port.run_turn(task, [], None, asyncio.Event())
+        assert result.meta.get("budget_blocked") and result.error == budget_guard.LIMIT_NOTICE
+        for key, value in messages:
+            assert session_input.claim(access.owner("p"), key, value).direct
+
+    asyncio.run(run())
+
+
 def test_lead_budget_and_approval_do_not_use_main(memory_trust_home, monkeypatch):
     monkeypatch.delenv("NEKO_BUDGET_GUARD_DISABLED", raising=False)
 
@@ -446,8 +490,13 @@ def test_lead_budget_and_approval_do_not_use_main(memory_trust_home, monkeypatch
             budget_guard.record(db, "subtask", "codex", "cli_subscription", runs=10000)
             hit = budget_guard.check(db, "cli_subscription")
             assert hit and hit.reason == "runs"
+        task["input_text"] = task["prompt"]
+        with session_input.incoming(access.generation.package, {"text": task["prompt"]}, ["p"]):
+            assert port.bind_session_input("p", task["request_id"], task["prompt"])
         result = await port.run_turn(task, [], None, asyncio.Event())
+        assert session_input.claim(access.owner("p"), task["request_id"], task["prompt"]).direct
         assert result.error == budget_guard.LIMIT_NOTICE
+        assert result.meta.get("budget_blocked") is True
         turn = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
         policy, broker = get_policy_engine(), get_approval_broker()
         decision = policy.evaluate("mcp_example_write", {}, source="mcp", risk_hint="L2")
@@ -577,19 +626,23 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
             turn = user_turn(port._owners, f"{PROJECT_PLUGIN}/{pid}", uuid4(),
                             asyncio.Event(), memory_trust_home)
             names = {t.name for t in app_mcp.list_mcp_tools({"owner_tools": turn.schemas})}
-            assert names == {*TASK_TOOLS, *PROJECT_TOOLS}
+            declared = {t["name"]: t for t in package.manifest["tools"]}
+            expected = {name for name, spec in declared.items() if spec.get("owner_binding")}
+            assert set(PROJECT_TOOLS) <= expected
+            assert names == {*TASK_TOOLS, *expected}
             assert not (await turn.invoke("inspect_project", {"project_id": "other"}, "1"))["ok"]
             assert not (await turn.invoke("create_project", {}, "2"))["ok"]
             inspected = await turn.invoke("inspect_project", {}, "3")
             change = {"expected_revision": inspected["data"]["revision"], "summary": "已检查"}
             update = asyncio.create_task(turn.invoke("update_project", change, "4"))
-            broker = get_approval_broker()
-            async with asyncio.timeout(5):
-                while not (pending := broker.list_approvals(status="pending")):  # noqa: ASYNC110
-                    await asyncio.sleep(0.01)
-            (card,) = pending
-            assert card["tool_name"] == f"plugin__{PROJECT_PLUGIN}__update_project"
-            broker.resolve(card["id"], "once")
+            if declared["update_project"]["risk_level"] == "L1":
+                broker = get_approval_broker()
+                async with asyncio.timeout(5):
+                    while not (pending := broker.list_approvals(status="pending")):  # noqa: ASYNC110
+                        await asyncio.sleep(0.01)
+                (card,) = pending
+                assert card["tool_name"] == f"plugin__{PROJECT_PLUGIN}__update_project"
+                broker.resolve(card["id"], "once")
             assert (await update)["ok"]
             assert port.caller_owner() is None
             canonical = f"plugin__{PROJECT_PLUGIN}__inspect_project"
@@ -921,17 +974,23 @@ def test_native_rules_refresh_only_after_success(memory_trust_home, monkeypatch)
                               (sid, "beta"), (sid, ""), (sid, ""), (other, "")]:
             monkeypatch.setattr(storage, "read_behavior", lambda v=pref: v)
             task = dict(owner_id="p", request_id=str(uuid4()), target_provider="codex", prompt="check")
+            with session_input.incoming(access.generation.package, {"text": "check"}, ["p"]):
+                assert port.bind_session_input("p", task["request_id"], "check")
+            task["input_text"] = "check"
             if session:
                 task.update(native_session_id=session, require_session=True)
             await port.run_turn(task, [], None, asyncio.Event())
         assert ["behavior.md" in p for p in prompts] == [True, False, True, True, False, True, False, True]
         assert "beta" in prompts[3] and "beta" not in prompts[5]
-        assert all("check" in p and "仅查阅" in p for p in prompts)
+        assert all("check" in p and "按本次交办" in p for p in prompts)
 
         # The same native thread must bootstrap once for a new plugin generation.
         restarted = RuntimeExecutionPort(executor=execute, _owners=access_for(manager.PluginManager(memory_trust_home)))
         for _ in range(2):
-            await restarted.run_turn(dict(task, request_id=str(uuid4())), [], None, asyncio.Event())
+            rid = str(uuid4())
+            with session_input.incoming(restarted._owners.generation.package, {"text": "check"}, ["p"]):
+                assert restarted.bind_session_input("p", rid, "check")
+            await restarted.run_turn(dict(task, request_id=rid), [], None, asyncio.Event())
         assert "behavior.md" in prompts[-2] and "behavior.md" not in prompts[-1]
 
     asyncio.run(run())
@@ -955,6 +1014,9 @@ def test_receipt_matching_original_text_is_not_new_user_input(memory_trust_home,
 
         async def execute(task, *args):
             lead = task["_lead"]
+            assert runners.subtask_sandbox(task) == "read-only"
+            assert "dispatch_subtask" not in lead.schemas
+            assert not (await lead.invoke("dispatch_subtask", {"prompt": "更新"}, "write"))["ok"]
             seen.append((lead.instruction, lead.direct_input, runners._search_settings(lead).mode))
             return runners.RunnerResult(text="ok")
 
@@ -1249,3 +1311,170 @@ def test_event_cannot_register_owner_input_even_with_user_context(memory_trust_h
             assert session_input.claim(access.owner("p"), rid, "review").direct
 
     asyncio.run(run())
+
+
+def test_confirmed_followup_has_no_interactive_authority(memory_trust_home):
+    from backend.runtime import runners
+    from backend.runtime.adapters import resident_common
+    from backend.runtime.adapters.base import RuntimeTurn
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        storage.set_settings({"execution_permission_mode": "full_access", "web_search_mode": "builtin"})
+        ref = uuid4().hex
+        assert session_input.remember_followup(access.owner("p"), ref, "处理评论")
+        seen = []
+
+        async def model(task, *_args):
+            lead = task["_lead"]
+            assert lead.instruction == "处理评论" and not lead.direct_input
+            assert lead.context.session_key == lead.execution != f"lead:{lead.owner}"
+            assert "native_session_id" not in task and "require_session" not in task
+            assert not {"dispatch_subtask", "schedule_continuation", "send_subtask_message"} & lead.schemas.keys()
+            assert runners.subtask_sandbox(task) == "read-only"
+            assert runners._worker_search_settings(task).mode == "off"
+            assert not resident_common.main_turn(RuntimeTurn(messages=[], owner_tools=True, main_session=True))
+            seen.append(True)
+            return RunnerResult("已核对")
+
+        port = RuntimeExecutionPort(executor=model, _owners=access)
+        result = await port.run_turn(dict(
+            owner_id="p", request_id=str(uuid4()), target_provider="codex", target_model="default",
+            followup_id=ref, native_session_id=str(uuid4()), require_session=True, prompt="待核对的外部评论",
+        ), [], None, asyncio.Event())
+        assert seen and result.text == "已核对"
+
+    asyncio.run(run())
+
+
+def test_owner_batch_is_atomic_and_bound_to_each_message(memory_trust_home):
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        owner = access.owner("p")
+        seen = []
+
+        async def model(task, *_args):
+            seen.append(task["_lead"].instruction)
+            return RunnerResult("已收到更正")
+
+        port = RuntimeExecutionPort(executor=model, _owners=access)
+        messages = [(str(uuid4()), text) for text in ("检查 A", "先不修改")]
+        for key, text in messages:
+            with session_input.incoming(access.generation.package, {"text": text}, ["p"]):
+                assert port.bind_session_input("p", key, text)
+        first, last = messages
+        task = dict(owner_id="p", request_id=last[0], input_text=last[1],
+                    target_provider="ollama", prompt="核对两条消息")
+        for invalid in ([first, first], [last, first], [first, (last[0], "改为推送")]):
+            failed = await port.run_turn(dict(task, input_batch=invalid), [], None, asyncio.Event())
+            assert failed.error and not seen
+        result = await port.run_turn(dict(task, input_batch=messages), [], None, asyncio.Event())
+        assert result.text and seen == ["检查 A\n先不修改"]
+        assert all(session_input.claim(owner, key, text) is None for key, text in messages)
+        assert (await port.run_turn(dict(task, input_batch=messages), [], None, asyncio.Event())).error
+        assert len(seen) == 1
+
+    asyncio.run(run())
+
+
+def test_owner_host_tools_require_verified_opt_in_and_live_permission(memory_trust_home, monkeypatch):
+    from backend.plugins import preferences
+    from backend.runtime import mcp_tools
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        package = access.generation.package
+        storage.set_settings({"execution_permission_mode": "full_access"})
+        mounts = []
+
+        async def mount(registry):
+            from backend.runtime.local_tools import ToolSpec
+
+            registry.register(ToolSpec(
+                "mcp_fixture_probe", "offline", {"type": "object", "properties": {}},
+                lambda: "offline-fixture-ok", source="mcp", risk_hint="L0",
+            ))
+            mounts.append(registry)
+
+        monkeypatch.setattr(mcp_tools, "mount", mount)
+        seen = []
+        (memory_trust_home / "sample.txt").write_text("owner-read-probe")
+
+        async def model(task, *_args):
+            lead = task["_lead"]
+            seen.append("run_command" in lead.schemas)
+            assert ("mcp_fixture_probe" in lead.schemas) is seen[-1]
+            if seen[-1]:
+                assert lead.direct_input
+                assert {"read_skill", "search_tools", "invoke_app_tool", "list_subtasks", "cancel_subtask"} <= lead.schemas.keys()
+                assert "search_memory" not in lead.schemas
+                tasks = await lead.invoke("list_subtasks", {}, "ls")
+                assert tasks["ok"] and not tasks["data"]["count"]
+                response = await lead.invoke("mcp_fixture_probe", {}, "probe")
+                assert response["ok"] and "offline-fixture-ok" in str(response)
+                assert {"read_file", "write_file", "edit_file"} <= lead.schemas.keys()
+                out = await lead.invoke("read_file", {"path": "sample.txt"}, "read")
+                assert "owner-read-probe" in str(out), out
+                import sys
+
+                if sys.platform == "darwin":
+                    # Exercise the real sandbox in the test checkout, including
+                    # the difference between running a command and listing it.
+                    command = await lead.invoke("run_command", {"command": "printf ok > owner-check.txt"}, "smoke")
+                    assert command["ok"] and (memory_trust_home / "owner-check.txt").read_text() == "ok", command
+                    outside = memory_trust_home.parent / "outside-probe.txt"
+                    outside.write_text("not part of this checkout")
+                    denied = await lead.invoke("read_file", {"path": str(outside)}, "escape")
+                    assert not denied["ok"] and "not part of this checkout" not in str(denied)
+                preferences.update_host_preferences(package, {"owner_tools": {"enabled": False}})
+                assert not (await lead.invoke("read_file", {"path": "sample.txt"}, "revoked"))["ok"]
+            return RunnerResult("已核对")
+
+        port = RuntimeExecutionPort(executor=model, _owners=access)
+        assert not port.owner_tools_enabled
+        for enabled, selected, source in [(False, True, "ui"), (True, False, "ui"),
+                                           (True, True, "forge"), (True, True, "forward"),
+                                           (True, True, "ui")]:
+            preferences.update_host_preferences(package, {"owner_tools": {"enabled": enabled}})
+            key, text = str(uuid4()), "读取文件"
+            fields = dict(request_id=key, text=text, owner_tools=selected)
+            if source != "forge":
+                mid = 12 if source == "forward" else None
+                with session_input.incoming(package, fields, ["p"], message_id=mid,
+                                            interactive="editor" if selected else ""):
+                    assert port.bind_session_input("p", key, text)
+            task = dict(owner_id="p", request_id=key, input_text=text, owner_tools=True,
+                        target_provider="ollama", prompt=text, workdir=str(memory_trust_home))
+            assert (await port.run_turn(task, [], None, asyncio.Event())).text
+        assert seen == [False, False, False, False, True]
+        assert len(mounts) == 1
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_only_explicit_direct_local_writes_follow_full_access(memory_trust_home, monkeypatch):
+    from backend.agent.tools import local_plugin_write
+
+    engine = get_policy_engine()
+    policy = engine.load_policy()
+    tool = "plugin__fixture__link"
+    policy["allow_rules"].append({"kind": "full_access_plugin", "pattern": tool})
+    monkeypatch.setattr(engine, "load_policy", lambda: policy)
+    binding = (None, {"side_effect": "write"}, None)
+    assert local_plugin_write(binding, {})
+    assert not local_plugin_write(binding, {"continue_work": True})
+    assert not local_plugin_write((None, {"side_effect": "write", "uses_network": True}, None), {})
+    assert not local_plugin_write((None, {"side_effect": "write", "parameters": {
+        "properties": {"continue_with": {}}}}, None), {})
+
+    for adapter in ("app_tool", "project"):
+        def check(name=tool, direct=True, adapter=adapter):
+            return engine.evaluate(name, {}, adapter=adapter, source="mcp",
+                                   risk_hint="L1", direct_plugin_write=direct).level
+
+        with safety_context(SafetyContext(adapter=adapter)):
+            storage.set_settings({"execution_permission_mode": "full_access"})
+            assert check() == "L0"
+            assert check(direct=False) == check(tool + "_other") == "L1"
+            storage.set_settings({"execution_permission_mode": "default"})
+            assert check() == "L1"

@@ -135,6 +135,27 @@ def test_sdk_helpers_use_shared_validation_and_atomic_secrets(tmp_path, monkeypa
     assert sdk.RuntimeExecutionPort().available_routes() == {"codex": ["default"]}
 
 
+def test_owner_routes_share_the_executor_capability_check(monkeypatch):
+    routes = {name: ["default"] for name in ("codex", "claude", "agy", "copilot", "dsh", "api", "profile")}
+    monkeypatch.setattr(runners, "available_routes", lambda: routes)
+
+    def entry(kind):
+        caps = SimpleNamespace(execution_kind=kind, supports_tools=False)
+        return SimpleNamespace(descriptor=SimpleNamespace(capabilities=caps))
+
+    providers = {"api": entry("api"), "profile": entry("codex_profile")}
+    monkeypatch.setattr(runners.runtime_registry, "get", providers.get)
+    port = sdk.RuntimeExecutionPort()
+    assert set(port.available_owner_routes()) == {"codex", "profile"}
+    assert port.available_routes() == routes
+    providers["api"].descriptor.capabilities.supports_tools = True
+    assert "api" in port.available_owner_routes()
+    providers["api"].descriptor.capabilities.supports_tools = False
+    for name in ("api", "claude"):
+        denied = asyncio.run(runners.run_subtask({"target_provider": name, "_lead": object()}, [], None, asyncio.Event()))
+        assert denied.error and not denied.text
+
+
 def test_local_read_permissions_are_distinct_and_revocable(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     permissions = {"runtime:codex_history"}

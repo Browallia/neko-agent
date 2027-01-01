@@ -199,10 +199,31 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 
 ## 1.7.0 独立会话与事件回执
 
+### 本机工具与完全访问
+
+“允许独立会话使用本机工具”默认关闭。开启后适用于该插件的所有独立会话，每次调用仍受宿主工具策略限制。只对信任的同源工作台开启此项。`trusted_esm` 与宿主共享浏览器环境，交互校验不能隔离恶意同源代码。
+
+| 插件设置 | 浅色 | 深色 |
+| --- | --- | --- |
+| 桌面 1280 px | [查看设置](images/owner-tools-1280-light.png) | [查看设置](images/owner-tools-1280-dark.png) |
+| 手机 390 px | [查看设置](images/owner-tools-390-light.png) | [查看设置](images/owner-tools-390-dark.png) |
+
+插件写入操作另受审批策略约束。开启完全访问后，只有用户直发、命中显式 `full_access_plugin` 工具规则的 L1 本地写入可按该规则免确认。联网、外部写入和支持自动跟进的工具不适用此规则。“记住本次操作”不能生成此类规则。
+
+### 输入、会话与回执
+
+- 需要将已排队的多条用户消息合成一次答复时，先检查 `ctx.runtime.supports_input_batch`。向 `run_turn` 传入按登记顺序排列的 `input_batch`，每项为 `[request_id, text]`，本轮编号和正文使用最后一条。只合并同一会话未领取的用户输入。重复、乱序或任一条无法核验时整批拒绝，不消费其中任何一条。消息队列和答复提交由插件管理。
+- `ctx.runtime.supports_owner_resume(provider)` 报告原生会话续接能力。指定 `native_session_id` 和 `require_session` 后，若宿主明确报告 `meta.session_unavailable`，本次输入尚未提交到这条原生会话。清除旧绑定，等待用户新指示，避免自动重放。其他失败不能推断输入未执行。
+- 宿主的插件偏好默认关闭本机工具。启用后，受信工作台可通过 `PluginRequest.userInput` 传递原生发送事件与输入框。宿主验证同源请求、目标会话与正文，批量发送时逐条核验。普通 HTTP、主聊转达、外部事件和回执没有本机工具授权。工具使用原有目录、MCP 和审批规则，关闭后阻止后续调用。
+- 具备历史权限的受信工作台可在用户操作时通过 `userAction` 请求会话选择页。只有对应的交互式请求能调用 `ctx.runtime.codex_session_choices(query=..., workdirs=..., offset=...)`。元数据仅用于用户选择，预览和关联限用户指定的会话。不要把目录发给模型。旧宿主隐藏选择器。不得由此取得原会话发送权限。
+- 可选的 `supports_readonly_followup` 表示已确认的交办只能在后续事件中作为背景，不能授予交互权限。
+- 独立会话选模型时用 `ctx.runtime.available_owner_routes()`。它按执行器的能力筛选当前模型目录，不影响普通任务的 `available_routes()`。目录不授予权限，执行时仍会重新检查。
 - 需要独立会话的插件同时申请 `runtime:invoke` 和 `runtime:owner`。在 `ctx.runtime.run_turn` 的任务中传入本插件内的 `owner_id` 和稳定的请求 UUID `request_id`。宿主按插件 ID 和会话 ID 分隔任务。执行中的子任务无法再委派。插件可通过 `ctx.runtime.list_tasks(owner_id)` 查询本会话任务。
 - 独立会话和插件接口分别计数。每个插件最多同时执行 4 轮，等待确认也计入这 4 轮。同一会话按提交顺序串行处理，排队时不会消耗用户输入或模型预算。运行和排队合计达到 64 轮后，新请求返回 `meta.deferred`，调用方可稍后用原请求编号重试。停用插件会取消运行和排队中的会话。
 - 有 `runtime:owner` 权限的插件，其接口、工具调用和活动响应流共用 `max_concurrency`。上限大于 1 时，GET 和 HEAD 请求留出一个名额供停止等操作使用。超额时最多 32 个调用可等待 250 毫秒，超出等候人数或时间会收到 429。仅在处理函数开始前等待，不自动重复执行。
-- 用户在工作台发送消息或主会话转交要求时，入队前调用 `ctx.runtime.bind_session_input(owner_id, request_id, text)`。工作台用 JSON POST 提交 UUID 和正文。执行时在 `run_turn` 传入同一编号和 `input_text`。宿主核对本次调用、会话和正文，每条消息只处理一次。任务回执沿用 `delivery_id`，无需重新登记。普通事件可以汇报，不自动获得派发权。
+- 用户在工作台发送消息或主会话转交要求时，入队前调用 `ctx.runtime.bind_session_input(owner_id, request_id, text)`。工作台用 JSON POST 提交 UUID 和正文。执行时在 `run_turn` 传入同一编号和 `input_text`。宿主核对本次调用、会话和正文，每条消息只处理一次。任务回执沿用 `delivery_id`，无需重新登记。外部事件和任务回执只用于查阅和汇报。即使关联了已确认的交办，宿主也不会让这些轮次续接用户的原生会话、继承交互审批、联网、修改数据或派发任务。
+- 宿主在同一事务中处理输入领取和本轮预算预留。若预留时预算不足，`run_turn` 返回 `meta.budget_blocked = true`，原输入仍可在预算恢复后使用。其他错误不能据此推断输入未消费。
+- 用户直接交办时，`get_subtask_result` 可传 `include_in_reply=true`，表示准备在答复中汇报该结果。成功答复的 `meta.reply_results` 列出本轮已读取且有结果的已完成任务，每项是任务编号和执行次数。插件须在真正保存答复的同一事务内记录这些引用。仅对无追加指示的单任务回执按相同任务和执行次数去重，失败、取消或空答复均不计入。
 - `workdir` 是默认起点。负责人可在用户交办范围内选择其他真实目录，插件工具可用 `ctx.runtime.caller_has_input()` 检查本次调用是否关联交办。执行仍沿用宿主的工作树和审批策略。
 - 插件工具可声明 `"owner_binding": {"id": "note_id", "omit": ["folders"]}`。宿主从提供给该会话的参数中去掉这些字段，调用时注入当前会话 ID。仅限此类会话的工具再声明 `"scope": "owner"`。其他工具仍按原规则对主会话开放。
 - 结果经 `on_task_delivery(owner_id, payload)` 回传。按 `delivery_id` 去重，返回 `accepted: true` 和 `status`。处理中返回 `queued` 或 `running`，终态为 `done`、`failed` 或 `archived`。停用后暂停转发，重新启用后继续。初始化时清理超过 30 天的终态回执及调用响应，保留请求指纹避免重复执行。

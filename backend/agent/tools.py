@@ -372,6 +372,17 @@ def plugin_tool_risk(binding):
     return risk
 
 
+def local_plugin_write(binding, args):
+    if not binding:
+        return False
+    _, tool, _ = binding
+    # A tool capable of scheduling follow-up work keeps its own approval flow.
+    continuation = {"continue_work", "continue_with"}
+    return (tool.get("side_effect") == "write" and not tool.get("uses_network")
+            and continuation.isdisjoint(tool.get("parameters", {}).get("properties", {}))
+            and continuation.isdisjoint(args))
+
+
 def execute_tool(
     name: str,
     args: dict,
@@ -421,6 +432,10 @@ def execute_tool(
         return False, {"ok": False, "error": "任务来源由宿主指定"}, "任务来源无效", None
     if plugin_only and binding is None:
         return False, {"ok": False, "error": "插件工具已停用或不存在"}, "插件不可用", None
+    direct = bool(binding and main and caller.user_message_id and owns_tasks(binding[0])
+                  and caller.user_message_id == caller.message_id == turn.get("id")
+                  and "_continuation_context" not in turn and not turn.get("_background_app_mcp")
+                  and not any(turn.get(k) for k in ("system_record", "callback_subtask_id", "morning_briefing", "capture_source")))
     risk = plugin_tool_risk(binding) if binding else None
     if binding:
         args = redact_data(args)
@@ -450,7 +465,7 @@ def execute_tool(
             session_key=eff_ctx.session_key,
             adapter="app_tool",
             source="mcp" if binding else "app_tool",
-            risk_hint=risk,
+            risk_hint=risk, direct_plugin_write=direct and local_plugin_write(binding, args),
         )
         if decision.level == "L3":
             get_approval_broker().record_audit(
@@ -528,7 +543,8 @@ def execute_tool(
                     from backend.runtime import session_input
 
                     subjects = [v for k, v in args.items() if k.endswith("_id") and k != "request_id"]
-                    with session_input.incoming(package, args, subjects, message_id=caller.user_message_id):
+                    with session_input.incoming(package, args, subjects, message_id=caller.user_message_id,
+                                                direct=direct):
                         result = service.invoke_sync(name, args, binding)
                 else:
                     result = service.invoke_sync(name, args, binding)

@@ -6,8 +6,11 @@ import importlib.abc
 import importlib.util
 import inspect
 import sys
+from collections import OrderedDict
 from pathlib import PurePosixPath
+from threading import Lock
 from types import MappingProxyType
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from backend.plugins import secrets
@@ -194,6 +197,32 @@ def validate_entry(package, instance, resolve_channel):
         resolve_channel(instance, channel["id"])
 
 
+class AccessEpochs:
+    """Per generation. Eviction expires old turns and queued inputs, never revives them."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._epochs = OrderedDict()
+
+    def issue(self, owner, sid):
+        key = owner, sid
+        with self._lock:
+            if key not in self._epochs:
+                if len(self._epochs) >= 128:
+                    self._epochs.popitem(last=False)
+                self._epochs[key] = uuid4().hex
+            self._epochs.move_to_end(key)
+            return self._epochs[key]
+
+    def current(self, owner, sid):
+        with self._lock:
+            return self._epochs.get((owner, sid))
+
+    def invalidate(self, owner, sid):
+        with self._lock:
+            self._epochs.pop((owner, sid), None)
+
+
 class PluginGeneration:
     """Bind callbacks to this instance, never to the plugin ID alone on reload."""
 
@@ -207,6 +236,7 @@ class PluginGeneration:
         self._note_result = note_result
         # Long model calls (including approvals) are independent of plugin RPCs.
         self.turn_slots = asyncio.Semaphore(4)
+        self.codex_epochs = AccessEpochs()
         self.owner_locks = WeakValueDictionary()
 
     def current(self):

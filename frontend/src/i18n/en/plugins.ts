@@ -82,6 +82,8 @@ export default {
   "没设置 Dreaming 模型时，会跳过敏感记录。启用后，敏感记录也可能发给云端模型。": "Sensitive entries are skipped when no Dreaming model is set. Sensitive entries may be sent to the cloud.",
   "没设置 Dreaming 模型时，会跳过敏感记录。关闭后，仅本机模型可处理敏感记录。若使用云端模型，报告会注明跳过了哪些来源。": "Sensitive entries are skipped when no Dreaming model is set. When off, only local models can process sensitive entries. Cloud reports list skipped sources.",
   "实时预览加载失败": "Can’t load live preview",
+  "允许独立会话使用本机工具": "Allow local tools in independent sessions",
+  "适用于此插件的所有项目。仅在工作台直接发送的消息可请求执行命令、读写文件、读取技能和调用已授权的工具。外部动态和任务回执无此权限。": "Applies to all projects in this plugin. Only direct workbench messages may request commands, file access, skills, or authorized tools. External events and task results cannot use them.",
   "展示与能力偏好": "Display & features",
   "选择此插件是否参与简报和 Dreaming 夜间复盘，以及如何使用它的内置 Skill 和看板。": "Choose what appears in briefings and overnight reviews, and how skills and dashboards work.",
   "简报参与与展示": "Briefing preferences",

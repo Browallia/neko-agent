@@ -98,6 +98,21 @@ def available_routes() -> dict[str, list[str]]:
     return runtime_registry.available_routes()
 
 
+def supports_owner_resume(provider: str) -> bool:
+    return provider == "codex" or runtime_registry.is_profile(provider)
+
+
+def supports_owner(provider: str) -> bool:
+    """The same capability check applies to discovery and execution."""
+    if provider in ("agy", "claude", "copilot", "dsh"):
+        return False
+    entry = runtime_registry.get(provider)
+    if not entry:
+        return True
+    capabilities = entry.descriptor.capabilities
+    return capabilities.execution_kind == "codex_profile" or capabilities.supports_tools
+
+
 def _builtin_routes() -> dict[str, list[str]]:
     """Keep native capability probes and legacy fallback order unchanged."""
     models: dict[str, list[str]] = {}
@@ -981,6 +996,10 @@ async def run_codex(
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
         return RunnerResult(text=None, tokens=tokens, error="codex CLI 执行超时", meta=meta)
     except (RuntimeFailure, OSError, ValueError) as exc:
+        from backend.runtime.adapters.base import RuntimeSessionUnavailable
+
+        if lead and turn.require_session and isinstance(exc, RuntimeSessionUnavailable):
+            meta["session_unavailable"] = True
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
         return RunnerResult(text=None, tokens=tokens, error=str(exc), meta=meta)
 
@@ -1267,7 +1286,7 @@ async def run_api_model(
     search_settings = _worker_search_settings(task)
     entry = runtime_registry.get(provider)
     custom_tools = bool(entry and entry.descriptor.capabilities.supports_tools)
-    if lead and entry and not custom_tools:
+    if lead and not supports_owner(provider):
         return RunnerResult(text=None, error="所选模型不支持项目工具")
     mode = str(task.get("task_mode") or "execute").strip().lower()
     analysis = mode in _ANALYSIS_MODES
@@ -1615,11 +1634,18 @@ async def run_api_model(
     return RunnerResult(text=answer, tokens=reported, meta=meta)
 
 
-def mount_plugin_tools(registry):
+def mount_plugin_tools(registry, *, include_skills=False):
     from backend.agent import tool_schemas
     from backend.agent.tools import execute_tool
 
     search = next(s["function"] for s in tool_schemas.TOOLS if s["function"]["name"] == "search_tools")
+
+    if include_skills:
+        from backend.knowledge import skills
+
+        read = next(s["function"] for s in tool_schemas.TOOLS if s["function"]["name"] == "read_skill")
+        registry.register(ToolSpec("read_skill", read["description"], read["parameters"], skills.read_skill,
+                                   output_policy="exact"))
 
     def discover(query):
         found = app_mcp._search_secondary_tools(query, set(), plugin_only=True)
@@ -1704,7 +1730,7 @@ async def run_subtask(
             )
             return await runner(isolated, context_messages, on_progress, cancel_event,
                                 on_step=on_step, on_delta=on_delta, control=control)
-    if lead and provider in ("agy", "claude", "copilot", "dsh"):
+    if lead and not supports_owner(provider):
         return RunnerResult(text=None, error="项目负责人需要支持工具的 API 模型或 Codex")
     if provider == "agy":
         return await run_agy(

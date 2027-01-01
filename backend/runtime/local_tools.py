@@ -43,7 +43,7 @@ from backend.safety import policy as safety_policy
 from backend.safety.secret_detector import SECRET, redact_secrets
 
 TOOL_ERROR_PREFIX = "工具错误"
-TOOL_ERROR_PREFIXES = (TOOL_ERROR_PREFIX, "命令执行失败", "Tool error:", "Command failed:")
+TOOL_ERROR_PREFIXES = (TOOL_ERROR_PREFIX, "安全策略禁止执行：", "用户拒绝执行该操作：", "命令执行失败", "Tool error:", "Command failed:")
 COMMAND_OUTPUT_BYTES = 256 * 1024
 ENV_LIMIT = 65536
 DEFAULT_COMMAND_TIMEOUT = 30.0
@@ -229,6 +229,7 @@ class ToolRegistry:
         call: dict[str, Any],
         on_progress: ProgressCallback | None = None,
         cancel_event: asyncio.Event | None = None,
+        *, before_call=None,
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
@@ -345,6 +346,8 @@ class ToolRegistry:
                     ):
                         return self.sanitize(f"{TOOL_ERROR_PREFIX}：审批一次性令牌无效或已过期")
 
+            if before_call is not None:
+                await before_call()
             if on_progress is not None:
                 label = (
                     spec.progress(args)

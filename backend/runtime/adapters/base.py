@@ -24,6 +24,10 @@ class RuntimeFailure(ValueError):
     """Raised when a runtime adapter fails to complete a turn."""
 
 
+class RuntimeSessionUnavailable(RuntimeFailure):
+    """A bound native session could not be opened before submitting input."""
+
+
 class RuntimeIndeterminateTurn(RuntimeFailure):
     """The turn may have executed; callers must not automatically replay it."""
 

@@ -220,7 +220,7 @@ def test_owner_turn_needs_verified_direct_input_for_web(origin, captured_codex, 
         assert_no_local_execution(turn, tools)
         assert turn.owner_tools and turn.app_mcp_context and turn.owner_web is direct
         assert settings.mode == ("builtin" if direct else "off")
-        assert ("dispatch_subtask" in {tool.name for tool in tools}) is (origin != "plugin-event")
+        assert ("dispatch_subtask" in {tool.name for tool in tools}) is direct
 
     asyncio.run(scenario())
 

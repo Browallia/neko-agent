@@ -223,7 +223,7 @@ function ScopedWorkbench({ slot, plugin, api, subscribeEvents, authSignal, hash,
     const scoped = createHostBridge({
       pluginId: slot.plugin_id, pluginName: plugin.manifest.name, routeHash: slot.route_hash,
       hash: current.current.hash, signal, subscribeEvents,
-      api: createScopedPluginApi(slot.plugin_id, api, { signal, allowed: plugin.manifest.capabilities?.includes("api") === true,
+      api: createScopedPluginApi(slot.plugin_id, api, { signal, trustedInput: slot.isolation === "trusted_esm", allowed: plugin.manifest.capabilities?.includes("api") === true,
         onUnauthorized: () => controller.abort() }),
       viewIds: (plugin.manifest.views ?? []).map(view => view.id),
       actions: {

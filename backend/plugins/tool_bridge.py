@@ -124,9 +124,15 @@ class ToolBridge:
         if not Draft202012Validator(tool["parameters"]).is_valid(args):
             raise PluginError("插件工具参数无效")
         args = secrets.redact_data(args)
-        result = await perform(
-            package, instance, instance.invoke_tool, tool["name"], args
-        )
+        from backend.plugins.sdk import _invocation
+
+        entry = [getattr(package, "generation", None), tool, dict(args)]
+        token = _invocation.set(entry)
+        try:
+            result = await perform(package, instance, instance.invoke_tool, tool["name"], args)
+        finally:
+            entry.clear()
+            _invocation.reset(token)
         if not isinstance(result, dict):
             raise PluginError("插件工具返回无效", 502)
         note_result(package, bool(result.get("ok")), result.get("skipped", ""))

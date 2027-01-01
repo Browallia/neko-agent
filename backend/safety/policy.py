@@ -1055,7 +1055,7 @@ class PolicyEngine:
     # --- Core Evaluation Entry Point ---
 
     def evaluate(self, tool_name, arguments=None, *, cwd=None, session_key="main", adapter="local",
-                 source="local", risk_hint=None, sandbox: str | None = None):
+                 source="local", risk_hint=None, sandbox: str | None = None, direct_plugin_write=False):
         args = arguments if isinstance(arguments, dict) else {}
         ctx = bound_safety_context()
         worker = ctx and ctx.scope_type == "subtask"
@@ -1199,7 +1199,8 @@ class PolicyEngine:
                 and result.category in ("safe", "out_of_workspace")):
             return replace(result, level="L0", suggested_rule=None)
         # Never relax intrinsic L3, worker containment, read-only roles or plugin grants.
-        if (ctx and sandbox != "read-only" and actor != "review" and adapter != "project" and source != "mcp"
+        if (ctx and sandbox != "read-only" and actor != "review" and source != "mcp"
+                and (adapter != "project" or (source == "local" and (read or write or shell)))
                 and operation not in ("escape", "credential") and (operation or result.level != "L0")
                 and result.category not in ("credential", "secret_access")):
             from backend.core.storage import web_search_settings
@@ -1212,6 +1213,16 @@ class PolicyEngine:
                 result = replace(result, level=level, rule_id=f"matrix.{actor}.{operation}", suggested_rule=None,
                                  summary=f"{actor}: {operation} — {decision.preview[:160]}")
         if result.level == "L1":
+            # Only host-bound local writes can use an explicit full-access rule.
+            # These rules cannot be minted by "remember this action".
+            if (direct_plugin_write and ctx and source == "mcp" and adapter in ("app_tool", "project")
+                    and risk_hint == "L1" and result.rule_id == "l1.mcp_confirm"
+                    and any(r.get("kind") == "full_access_plugin" and r.get("pattern") == tool_name
+                            for r in self.load_policy()["allow_rules"])):
+                from backend.core.storage import web_search_settings
+
+                if web_search_settings().full_access:
+                    return replace(result, level="L0", rule_id="full_access.plugin", suggested_rule=None)
             # Keep remembered grants exact, scoped, and below the final matrix decision.
             key = digest([actor, adapter, result.fingerprint])
             rule = {"kind": "exact_action", "pattern": key, "match_key": f"action:{key}",

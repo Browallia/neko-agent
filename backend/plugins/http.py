@@ -20,7 +20,7 @@ from backend.plugins.secrets import redact_data
 from backend.safety.secret_detector import redact_secret_fields, redact_secrets
 
 
-async def dispatch(router, request, path, package=None):
+async def dispatch(router, request, path, package=None, interactive=""):
     scope = dict(request.scope, path=path, root_path="", path_params={})
     partial = False
     for route in router.routes:
@@ -41,7 +41,8 @@ async def dispatch(router, request, path, package=None):
                     except (ValueError, UnicodeError):
                         fields = None
                     if isinstance(fields, dict) and "request_id" in fields:
-                        with session_input.incoming(package, fields, incoming.path_params.values()):
+                        with session_input.incoming(package, fields, incoming.path_params.values(),
+                                                    interactive=interactive):
                             return await handler(incoming)
                 return await handler(incoming)
             except RequestValidationError:
@@ -200,7 +201,7 @@ class ManagedStream(StreamingResponse):
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
-async def invoke(service, package, request, subpath):
+async def invoke(service, package, request, subpath, *, interactive=""):
     if (
         not package
         or not package.enabled
@@ -216,7 +217,7 @@ async def invoke(service, package, request, subpath):
 
     try:
         response = await service.perform(
-            package, instance, dispatch, package.router, request, "/" + subpath, package,
+            package, instance, dispatch, package.router, request, "/" + subpath, package, interactive,
             read_request=request.method in {"GET", "HEAD"},
         )
     except StarletteHTTPException as exc:

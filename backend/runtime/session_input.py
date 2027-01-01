@@ -1,6 +1,7 @@
 """Verify a queued session input once. No model-supplied role confers authority."""
 
 import json
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
@@ -13,9 +14,9 @@ _current = ContextVar("session_input", default=None)
 
 
 @contextmanager
-def incoming(package, fields, subjects, *, message_id=None):
+def incoming(package, fields, subjects, *, message_id=None, interactive="", direct=False):
     """Bind one inbox item during a user request, decision or main tool call."""
-    entry = [package, dict(fields), tuple(subjects), message_id]
+    entry = [package, dict(fields), tuple(subjects), message_id, interactive, direct]
     token = _current.set(entry)
     try:
         yield
@@ -29,6 +30,28 @@ def main_caller(package):
     return bool(entry and entry[0] is package and entry[3])
 
 
+def picker(package):
+    entry = _current.get()
+    return bool(entry and entry[0] is package and entry[4] == "picker")
+
+
+def main_reference(package, sid):
+    entry = _current.get()
+    if not (entry and entry[0] is package and entry[5] and entry[3]):
+        return False
+    with storage.database() as db:
+        row = next(storage.iter_trusted_user_utterances(db, message_id=entry[3]), None)
+    return bool(row and sid in references(package.generation, None, row["content"]))
+
+
+def references(generation, subject, text):
+    """Snapshot only identifiers supplied by the user. No operation is inferred."""
+    if not generation or "runtime:codex_history" not in generation.permissions:
+        return {}
+    ids = re.findall(r"(?i)(?<![0-9a-z])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-z])", text)
+    return {sid.lower(): generation.codex_epochs.issue(subject, sid.lower()) for sid in ids[:128]}
+
+
 def _fingerprint(text):
     return sha256(text.encode()).hexdigest()
 
@@ -37,43 +60,81 @@ def register(package, owner, request_id, text):
     entry = _current.get()
     if not entry or entry[0] is not package:
         return False
-    _, fields, subjects, mid = entry
+    _, fields, subjects, mid, interactive, _ = entry
+    if interactive == "picker":
+        return False
     subject = owner.split("/", 1)[1]
     if (subjects and subject not in subjects
             or str(fields.get("request_id", request_id)).lower() != request_id
             or not any(isinstance(v, str) and redact_secrets(v.strip()) == text for k, v in fields.items()
                        if k != "request_id" and v not in subjects)):
         return False
+    # Only the host workbench bridge can bind the editor, not tool arguments.
+    editor = (interactive == "editor" and mid is None and subjects == (subject,)
+              and fields.get("request_id") == request_id and isinstance(fields.get("text"), str)
+              and redact_secrets(fields["text"].strip()) == text)
+    source = {"main": mid, "editor": editor}
+    if editor:
+        source["references"] = references(package.generation, subject, text)
     entry.clear()
     # Same durable idempotency journal as task calls, distinct input namespace.
     with storage.database() as db:
         return db.execute(
             """INSERT OR IGNORE INTO owned_calls(owner,request_id,fingerprint,response,created_at)
                VALUES(?,?,?,?,strftime('%s','now'))""",
-            (owner, "input:" + request_id, _fingerprint(text), json.dumps({"main": mid})),
+            (owner, "input:" + request_id, _fingerprint(text), json.dumps(source)),
         ).rowcount == 1
 
 
 class ClaimedInput(NamedTuple):
     instruction: str
     direct: bool
+    editor: bool = False
+    references: dict | None = None
 
 
-def claim(owner, request_id, text) -> ClaimedInput | None:
-    """A receipt can resume only the matching tasks' original instruction."""
+@contextmanager
+def _writer(db):
+    if db is not None:
+        yield db
+    else:
+        with storage.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+
+def claim_batch(owner, request_id, text, batch, *, db):
+    if (not isinstance(batch, (tuple, list)) or len(batch) < 2
+            or not all(isinstance(x, (tuple, list)) and len(x) == 2
+                       and all(isinstance(v, str) and v.strip() for v in x) for x in batch)
+            or tuple(batch[-1]) != (request_id, text)):
+        return None
+    return claim(owner, request_id, text, batch=batch, db=db)
+
+
+def claim(owner, request_id, text, *, batch=None, db=None) -> ClaimedInput | None:
+    """Verify order and all fingerprints before spending any part of a submission."""
     if not isinstance(text, str) or not text.strip():
         return None
-    with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        key = "input:" + request_id
-        row = db.execute(
-            "SELECT fingerprint,response FROM owned_calls WHERE owner=? AND request_id=?", (owner, key)
-        ).fetchone()
-        if row:
-            if not row["response"] or row["fingerprint"] != _fingerprint(text):
+    with _writer(db) as db:
+        keys, refs = [], {}
+        editor, previous = True, 0
+        for rid, value in batch or [(request_id, text)]:
+            key = "input:" + rid
+            row = db.execute("SELECT rowid,fingerprint,response FROM owned_calls WHERE owner=? AND request_id=?",
+                             (owner, key)).fetchone()
+            if not row and batch is None:
+                break
+            if not row or row["rowid"] <= previous or not row["response"] or row["fingerprint"] != _fingerprint(value):
                 return None
-            db.execute("UPDATE owned_calls SET response='' WHERE owner=? AND request_id=?", (owner, key))
-            return ClaimedInput(text, direct=True)
+            previous = row["rowid"]
+            source = json.loads(row["response"])
+            editor = editor and source.get("editor") is True
+            refs.update(source.get("references", {}))
+            keys.append((owner, key))
+        else:
+            db.executemany("UPDATE owned_calls SET response='' WHERE owner=? AND request_id=?", keys)
+            return ClaimedInput("\n".join(v for _, v in batch) if batch else text, True, editor, refs if editor else None)
         # The host generated the delivery id and checked task attempts before delivery.
         rows = db.execute(
             """SELECT c.response FROM owned_outbox o, json_each(o.payload,'$.items') i
@@ -150,12 +211,11 @@ def valid_ref(ref):
     return isinstance(ref, str) and len(ref) == 32 and all(c in "0123456789abcdef" for c in ref)
 
 
-def claim_followup(owner, request_id, ref):
+def claim_followup(owner, request_id, ref, *, db=None):
     """Reuse the owner's original instruction, never the text of an incoming event."""
     if not valid_ref(ref):
         return None
-    with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with _writer(db) as db:
         row = db.execute("SELECT response FROM owned_calls WHERE owner=? AND request_id=?",
                          (owner, "event:" + ref)).fetchone()
         if not row or not row[0]:

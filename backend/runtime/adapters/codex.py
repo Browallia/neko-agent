@@ -24,6 +24,7 @@ from backend.runtime.adapters.base import (
     RuntimeEvent,
     RuntimeFailure,
     RuntimeHealth,
+    RuntimeSessionUnavailable,
     RuntimeTurn,
 )
 from backend.runtime.adapters.process import (
@@ -750,6 +751,9 @@ class CodexAppServerAdapter:
                     yield conn, conn.rpc, conn.experimental
                 return
             cold_argv = argv + app_args(turn.app_mcp_context, turn.safety_secret_file)
+            if turn.owner_tools:
+                # Do not send the first turn before the scoped tools are ready.
+                cold_argv += ["-c", f"mcp_servers.{APP_MCP_NAME}.required=true"]
             bridge = (codex_deepseek.bridge(
                 model, cold_argv, base_env, allow_tools=allow_native_tools or turn.owner_tools or turn.web_mcp,
                 metered_request=turn.metered_request,
@@ -889,12 +893,12 @@ class CodexAppServerAdapter:
                     if isinstance(failure, RuntimeRequestRejected) and failure.invalid_history:
                         raise failure from exc
                 if turn.require_session or turn.owner_tools:
-                    raise RuntimeFailure("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
+                    raise RuntimeSessionUnavailable("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
                 thread_result = None
 
         if thread_result is None:
             if turn.require_session or (turn.owner_tools and turn.session_id):
-                raise RuntimeFailure("缺少已绑定的 Codex 会话，已停止执行")
+                raise RuntimeSessionUnavailable("缺少已绑定的 Codex 会话，已停止执行")
             if c1:
                 thread_opts["dynamicTools"] = _list_subtasks_dynamic_tools()
             try:

@@ -6,6 +6,7 @@ import re
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -368,6 +369,9 @@ async def _noop():
     pass
 
 
+_invocation = ContextVar("plugin_invocation", default=None)
+
+
 @dataclass(frozen=True)
 class RuntimeExecutionPort:
     # Legacy clients switch refs before receiving a durable confirmation.
@@ -376,6 +380,51 @@ class RuntimeExecutionPort:
     executor: Callable | None = None
     _owners: Any = field(default=None, repr=False, kw_only=True)
     _authorized: Callable[[str], bool] | None = field(default=None, repr=False, kw_only=True)
+
+    def require_codex_session_access(self, session_id: str, *, operation: str, project_id: str | None = None) -> None:
+        """Check the exact current read/link call, including the host-injected owner."""
+        from backend.runtime import session_input
+
+        if (not self._owners or not self._owners.active() or not self._authorized
+                or not self._authorized("runtime:codex_history")):
+            raise PermissionError("未授权查阅本机 Codex 会话")
+        current = _invocation.get()
+        generation = self._owners.generation
+        if current and current[0] is generation:
+            _, tool, args = current
+            owner_key = tool.get("owner_binding", {}).get("id")
+            expected = {"none": "read", "write": "link"}.get(tool.get("side_effect", "none"))
+            if (expected == operation and args.get("session_id") == session_id and isinstance(session_id, str)
+                    and owner_key and args.get(owner_key) == project_id):
+                if self._owners.caller_owner():
+                    epoch = self._owners.references().get(session_id)
+                    if epoch and generation.codex_epochs.current(project_id, session_id) == epoch:
+                        return
+                elif session_input.main_reference(generation.package, session_id):
+                    return
+        raise PermissionError("请在当前会话中提供要查阅的 Codex 会话链接或编号")
+
+    def invalidate_codex_session_access(self, session_id: str, *, project_id: str) -> None:
+        """Call on unlink, including when the change originates outside a model turn."""
+        if not self._owners or not self._authorized or not self._authorized("runtime:codex_history"):
+            raise PermissionError("未授权查阅本机 Codex 会话")
+        self._owners.owner(project_id)
+        self._owners.generation.codex_epochs.invalidate(project_id, session_id.lower())
+
+    supports_readonly_followup = True
+
+    def codex_session_choices(self, *, query="", workdirs=(), offset=0, preview=None):
+        """Metadata for an interactive picker. Never available to model tools or events."""
+        from backend.runtime import session_input
+        from backend.runtime.codex_sessions import choices
+
+        if not self._owners or not self._owners.active() or not session_input.picker(self._owners.generation.package):
+            raise PermissionError("请在工作台中选择会话")
+        home = self.codex_history_home()
+        result = choices(home, query, workdirs, offset, preview)
+        if home != self.codex_history_home() or not self._owners.active():
+            raise PermissionError("会话访问权限已变化")
+        return result
 
     def codex_history_home(self) -> Path:
         """Resolve the history directory only for a currently authorized reader."""
@@ -498,6 +547,25 @@ class RuntimeExecutionPort:
         from backend.runtime import runners
 
         return runners.available_routes()
+
+    supports_input_batch = True
+
+    @property
+    def owner_tools_enabled(self) -> bool:
+        """Whether the user permits explicit local-tool requests for this plugin."""
+        return bool(self._owners and self._owners.tools_enabled())
+
+    def supports_owner_resume(self, provider: str) -> bool:
+        """Whether independent turns can bind and resume a native thread."""
+        from backend.runtime.runners import supports_owner_resume
+
+        return supports_owner_resume(provider)
+
+    def available_owner_routes(self) -> dict[str, list[str]]:
+        """Return runnable independent-session routes, without granting execution."""
+        from backend.runtime import runners
+
+        return {key: models for key, models in self.available_routes().items() if runners.supports_owner(key)}
 
     def supported_efforts(
         self, routes: Mapping[str, Sequence[str]]
